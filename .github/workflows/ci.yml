@@ -15,16 +15,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Together these groups are the whole workspace.
   test-windows:
-    name: Test Windows
+    name: Test Windows (${{ matrix.part }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: parts
+            packages: -p buadive-core -p buadive-cursor -p buadive-providers -p buadive-uia -p buadive-voice
+          - part: agent
+            packages: -p buadive-agent
+          - part: app
+            packages: -p buadive-app
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test workspace
-        run: cargo test --locked --workspace
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: test-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Test
+        run: cargo test --locked ${{ matrix.packages }}
       - name: Run Dive Arena replay gates
+        if: matrix.part == 'app'
         run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
 
   test-macos:
