@@ -254,7 +254,7 @@ impl AgentHarness {
 
     pub fn with_confirm_handler<F>(mut self, f: F) -> Self
     where
-        F: Fn(&str, &str, &str) -> bool + Send + Sync + 'static,
+        F: Fn(&str, &str, &str) -> Consent + Send + Sync + 'static,
     {
         self.confirm_handler = Some(Arc::new(f));
         self
@@ -3179,7 +3179,7 @@ impl AgentHarness {
                     // Do NOT wrap the whole batch in BatchCursorScope: each atomic click (<2ms),
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
-                    let look_before_done = needs_a_look(&batch_steps);
+                    let look_before_done = needs_a_look(&batch_steps, task_record.steps().1);
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         // Never replay an action that already executed incrementally during streaming!
                         let step_seq = (idx + 1) as u64;
@@ -4402,14 +4402,18 @@ fn moved_on(before: &UiSnapshot, now: &UiSnapshot) -> bool {
     fewest >= 6 && a.intersection(&b).count() * 5 < fewest * 2
 }
 
-/// A plan that sends, pays, deletes or pastes cannot know yet that it worked.
-fn needs_a_look(steps: &[PlannedStep]) -> bool {
-    steps.iter().any(|s| {
+/// A plan with several actions, or one that cannot be undone, does not know yet that it worked. A
+/// single simple action stays fast: its own result says enough.
+fn needs_a_look(steps: &[PlannedStep], parts: usize) -> bool {
+    let acts = |s: &&PlannedStep| {
+        is_mutating_desktop_tool(&s.tool)
+            && !matches!(s.tool.as_str(), "screenshot" | "snippet" | "watch_dom" | "note" | "annotate_screen" | "highlight"
+                | "clear_annotations" | "memory_save" | "recycle_files")
+    };
+    let acting = steps.iter().filter(acts).count();
+    acting > 0 && (parts > 1 || acting > 2)
         // The bin command checks its own result.
-        (s.tool != "recycle_files" && buadive_providers::is_consequential_step(&s.tool, &s.args))
-            || (s.tool == "hotkey"
-                && s.args.get("keys").and_then(|v| v.as_str()).is_some_and(|k| matches!(k.to_lowercase().as_str(), "ctrl+v" | "cmd+v")))
-    })
+        || steps.iter().any(|s| s.tool != "recycle_files" && buadive_providers::is_consequential_step(&s.tool, &s.args))
 }
 
 #[test]
@@ -4432,11 +4436,17 @@ fn the_users_part_is_noticed_and_small_changes_are_not() {
 }
 
 #[test]
-fn sending_and_pasting_are_looked_at_before_done() {
+fn jobs_with_several_steps_are_looked_at_before_done() {
     let step = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
-    assert!(needs_a_look(&[step("click", serde_json::json!({"name": "Send"}))]));
-    assert!(needs_a_look(&[step("hotkey", serde_json::json!({"keys": "ctrl+v"}))]));
-    assert!(!needs_a_look(&[step("click", serde_json::json!({"name": "Play"}))]));
+    let click = |name: &str| step("click", serde_json::json!({"name": name}));
+    let typed = step("type_text", serde_json::json!({"text": "hi"}));
+    let done = step("done", serde_json::json!({}));
+    // The name of the button and its language do not matter.
+    assert!(needs_a_look(&[click("Maoni"), typed.clone(), click("Tuma"), done.clone()], 0));
+    assert!(needs_a_look(&[click("Tuma"), done.clone()], 2));
+    assert!(needs_a_look(&[click("Send"), done.clone()], 0));
+    assert!(!needs_a_look(&[click("Play"), done.clone()], 0));
+    assert!(!needs_a_look(&[step("note", serde_json::json!({})), done], 3));
 }
 
 /// Refuses "done" while parts of the job are open, so one sentence gets the whole job done.
