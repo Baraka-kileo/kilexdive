@@ -4575,7 +4575,7 @@ fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], sn
         buadive_providers::is_consequential_step(&step.tool, &step.args)
             || node(step).is_some_and(|n| buadive_providers::is_consequential_step("click", &serde_json::json!({"name": n.name})))
     };
-    let ready = |step: &PlannedStep| match step.tool.as_str() {
+    let ready = |at: usize, step: &PlannedStep| match step.tool.as_str() {
         "click" | "toggle" | "select" | "expand" => {
             !sends(step) && (since >= 2 || named(step) || is_for_a_finished_part(step, latest))
         }
@@ -4583,7 +4583,11 @@ fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], sn
         "type_text" => {
             // Enter in a search box only searches. Anywhere else it can send what is not finished.
             let enter = step.args.get("press_enter").and_then(|v| v.as_bool()) == Some(true);
-            (!enter || node(step).is_some_and(|n| n.role == "combo")) && !sends(step)
+            // Without a target it goes where the cursor was, unless an earlier step moved that.
+            let place = node(step).or_else(|| snap.filter(|_| {
+                !does_something(&steps[..at]) && step.args.get("id").is_none() && step.args.get("name").is_none()
+            }).and_then(|s| s.nodes.iter().find(|n| n.has_focus)));
+            (!enter || place.is_some_and(|n| n.role == "combo")) && !sends(step)
                 && (since >= 5 || is_for_a_finished_part(step, latest))
         }
         "hotkey" | "press" | "press_key" | "keypress" | "key" => {
@@ -4595,7 +4599,7 @@ fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], sn
         "recycle_files" => false,
         _ => true,
     };
-    steps.iter().position(|s| !ready(s)).unwrap_or(steps.len())
+    (0..steps.len()).find(|&at| !ready(at, &steps[at])).unwrap_or(steps.len())
 }
 
 fn needs_whole_sentence(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
@@ -4646,6 +4650,12 @@ fn a_long_request_is_done_part_by_part_while_the_user_speaks() {
     let (planned, latest) = ("play the song Sheep", "play the song Sheep then stop it and open Chrome");
     assert_eq!(steps_ready(&half(planned), latest, &typed("e1"), Some(&snap)), 1, "a search");
     assert_eq!(steps_ready(&half(planned), latest, &typed("e2"), Some(&snap)), 0, "perhaps a message");
+    let here = [step("type_text", serde_json::json!({"text": "Sheep", "press_enter": true}))];
+    assert_eq!(steps_ready(&half(planned), latest, &here, Some(&snap)), 0, "nobody knows where");
+    snap.nodes[0].has_focus = true;
+    assert_eq!(steps_ready(&half(planned), latest, &here, Some(&snap)), 1);
+    let moved = [step("click", serde_json::json!({"id": "e2"})), here[0].clone()];
+    assert_eq!(steps_ready(&half(planned), latest, &moved, Some(&snap)), 1, "the click moved the cursor");
 }
 
 /// The step carries out words the user has already gone on from, so nothing they say next completes them.
