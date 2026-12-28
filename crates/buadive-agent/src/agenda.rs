@@ -337,6 +337,11 @@ fn same_sentence(a: &SteerEvent, b: &SteerEvent) -> bool {
     a.session.is_some() && a.session == b.session && a.utterance.is_some() && a.utterance == b.utterance
 }
 
+/// By now it is clear what the sentence is about, so the work on it starts while the user speaks on.
+fn is_long_enough(ev: &SteerEvent) -> bool {
+    ev.text.split_whitespace().count() >= 8
+}
+
 /// The start of a spoken sentence that may turn into another job. Nothing is done with it until the
 /// sentence ends: "open my" is not enough to leave the running job, nor to change it.
 pub(crate) fn waits_for_ending(active: &SteerEvent, ev: &SteerEvent) -> bool {
@@ -352,7 +357,7 @@ pub(crate) fn waits_for_ending(active: &SteerEvent, ev: &SteerEvent) -> bool {
     let mut whole = ev.clone();
     whole.is_final = true;
     if matches!(route(active, &whole), Some(Change::Interrupt(_))) {
-        return true;
+        return !is_long_enough(ev);
     }
     // The running request still misses its own ending, and this is probably it.
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
@@ -361,7 +366,8 @@ pub(crate) fn waits_for_ending(active: &SteerEvent, ev: &SteerEvent) -> bool {
     let text = to_matchable(&ev.text);
     let text = without_leads(without_leads(&text, FILLER_LEADS), &["and", "also"]);
     let first = without_leads(text, COMMAND_LEADS).split_whitespace().next().unwrap_or("");
-    JOB_VERBS.contains(&first)
+    // A pause in the words, as after "and", is over with the next few. Beyond that it belongs to this job.
+    JOB_VERBS.contains(&first) && ev.text.split_whitespace().count() < 14
 }
 
 /// A finished sentence that changes the work already planned, such as "make it red" or "but don't
@@ -580,7 +586,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     // Half a sentence never switches jobs. See `waits_for_ending`.
-    let unfinished_voice = ev.source == SteerSource::VoicePartial && !ev.is_final;
+    let unfinished_voice = ev.source == SteerSource::VoicePartial && !ev.is_final && !is_long_enough(ev);
     if opens_new_job(text) && !unfinished_voice {
         return Some(Change::Interrupt(ev.clone()));
     }
@@ -935,6 +941,13 @@ mod tests {
         for said in ["make it red", "and add a chimney", "with a blue door", "no, open Notepad", "scratch that", "stop", "wait"] {
             assert!(!waits_for_ending(&first, &part(said)), "{said}");
         }
+        // A long one does not wait. It becomes the job while the user is still speaking, and grows.
+        let long = part("open Spotify and play Sheep and then stop");
+        assert!(!waits_for_ending(&first, &long));
+        assert!(waits_for_ending(&first, &part("open Spotify and play Sheep and then")), "a moment longer");
+        let Some(Change::Interrupt(next)) = route(&first, &long) else { panic!("not a new job") };
+        assert!(!next.is_final);
+        assert!(route(&next, &part("open Spotify and play Sheep and then stop it and open Chrome")).is_none());
         // Stop and discard act at once, even half-heard.
         assert!(matches!(route(&first, &part("stop")), Some(Change::Stop)));
         assert!(matches!(route(&first, &part("scratch that")), Some(Change::Discard)));

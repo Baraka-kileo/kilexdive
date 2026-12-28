@@ -2582,7 +2582,7 @@ impl ToolExecutor {
     }
 }
 
-fn extract_hotkey_string(args: &Value) -> String {
+pub(crate) fn extract_hotkey_string(args: &Value) -> String {
     let val = args
         .get("keys")
         .or_else(|| args.get("key"))
