@@ -403,7 +403,14 @@ impl AgentHarness {
                             prev_rec.status_report(),
                         ),
                     );
+                    prev_rec.remember_words(&input);
                 } else {
+                    // Earlier sentences still count when the last answer asked for more, when the user
+                    // says "continue", and for the rest of the same sentence. Otherwise a new job begins.
+                    let answers_a_question = resume.is_some_and(|p| !p.success) && !agenda::starts_new_job(&input);
+                    if continuation.is_none() && !answers_a_question && !agenda::is_continue(&input.text) {
+                        prev_rec.start_job(&input);
+                    }
                     prev_rec.ingest_utterance(&input);
                 }
                 prev_rec
@@ -499,6 +506,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut committed_prefix = String::new();
+        // The unfinished sentence we already waited for, so each one is held only once.
+        let mut held_for = String::new();
 
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
@@ -674,16 +683,26 @@ impl AgentHarness {
                             last_result: std::mem::take(&mut last_action_report),
                             window: last_snap.as_ref().map(|s| s.window.clone()),
                             verify: needs_visual_verify, passes: verify_passes, round,
+                            said: std::mem::take(&mut task_record.source_utterances),
+                            done: std::mem::take(&mut task_record.completed_effects),
+                            left: std::mem::take(&mut task_record.unresolved_steps),
                         });
                         // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
                         if pending.len() > 2 {
                             pending.remove(0);
                         }
                         input = next;
+                        task_record.start_job(&input);
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
                         input = next;
+                        // "No, not that one" makes no sense without the earlier sentences.
+                        if agenda::is_correction(&input.text) {
+                            task_record.remember_words(&input);
+                        } else {
+                            task_record.start_job(&input);
+                        }
                     }
                 }
                 pending_images.clear();
@@ -701,6 +720,10 @@ impl AgentHarness {
                 final_summary.clear();
                 if let Some(old) = restore {
                     input = old.input;
+                    task_record.goal = input.text.clone();
+                    task_record.source_utterances = old.said;
+                    task_record.completed_effects = old.done;
+                    task_record.unresolved_steps = old.left;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
                     last_action_report = old.last_result;
@@ -754,7 +777,7 @@ impl AgentHarness {
                         _ = self.hub.cancelled() => None,
                         snap = self.executor.uia.snapshot_window(hwnd, 90) => snap.ok(),
                     },
-                    None if last_action_report.is_empty() && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => None,
+                    None if last_action_report.is_empty() && instant_launch(&input, &self.executor.apps).is_some() => None,
                     None => tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => None,
@@ -870,7 +893,7 @@ impl AgentHarness {
             self.live_status.write().step = step;
 
             let pending_launch = if round == 1 && pinned_hwnd.is_none() {
-                crate::local::early_launch(&input, Some(&self.executor.apps))
+                instant_launch(&input, &self.executor.apps)
                     .map(|action| (input.clone(), action))
             } else { None };
             // Drain any queued 3-word user steers & coalesce DOM-change steers (keep latest 2!)
@@ -884,14 +907,19 @@ impl AgentHarness {
                         transition = Some(change);
                         continue 'planning;
                     }
-                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                 }
             }
             // Wait locally for a missing object instead of sending an incomplete drawing
             // prompt and burning model turns inspecting an unchanged window.
-            while matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial)
-                && agenda::unfinished_request(&input.text) {
-                self.live_status.write().activity = Activity::Watching;
+            // New words restart the clock, noise does not.
+            let mut hold_until = tokio::time::Instant::now() + UNFINISHED_HOLD;
+            while should_hold(&input, &held_for, pending_launch.is_some()) {
+                {
+                    let mut st = self.live_status.write();
+                    st.activity = Activity::Watching;
+                    st.status_text = "Go on…".into();
+                }
                 tokio::select! {
                     biased;
                     _ = self.hub.cancelled() => continue 'planning,
@@ -900,17 +928,25 @@ impl AgentHarness {
                             transition = Some(change);
                             continue 'planning;
                         }
-                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                        let before = input.text.clone();
+                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                        if input.text != before {
+                            hold_until = tokio::time::Instant::now() + UNFINISHED_HOLD;
+                        }
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(3000)) => break,
+                    _ = tokio::time::sleep_until(hold_until) => {
+                        held_for = input.text.clone();
+                        break;
+                    }
                 }
             }
             let dom_len = dom_steers.len();
             for ev in dom_steers.into_iter().skip(dom_len.saturating_sub(2)) {
-                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
             }
 
-            if last_action_report.is_empty() && pinned_hwnd.is_none() {
+            // The instant commands read the whole text as one request, so a corrected one goes to the model.
+            if last_action_report.is_empty() && pinned_hwnd.is_none() && !input.text.contains(CORRECTION_MARK) {
                 // DIVE3 §3.3: Zero-LLM `"Show numbers"` / `"Hide numbers"` / `"Click number 7"`
                 // voice fast-path (<20 ms). Malformed/out-of-range numbers cancel cleanly.
                 if input.is_final {
@@ -1382,18 +1418,18 @@ impl AgentHarness {
                                         transition = Some(change);
                                         continue 'planning;
                                     }
-                                    if is_explicit_correction(&ev.text) {
+                                    if is_explicit_correction(&ev.text) && !agenda::is_bare_hold(&ev.text) {
                                         let _ = emergency_release_all_inputs();
-                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                                        task_record.ingest_utterance(&input);
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                                        task_record.note_goal(&input);
                                         recovery_note = format!(
                                             "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
                                             input.text
                                         );
                                         continue 'planning;
                                     }
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                                    task_record.ingest_utterance(&input);
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                                    task_record.note_goal(&input);
                                     local_steered_in_flight = true;
                                 }
                                 res = &mut local_exec_fut => break Some(res),
@@ -1442,8 +1478,8 @@ impl AgentHarness {
                                         transition = Some(change);
                                         continue 'planning;
                                     }
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
-                                    task_record.ingest_utterance(&input);
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                                    task_record.note_goal(&input);
                                     redirected = true;
                                 }
                             }
@@ -1581,7 +1617,7 @@ impl AgentHarness {
                             }
                             transition = agenda::route(&input, &ev);
                             if transition.is_none() {
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                             }
                             continue 'planning;
                         }
@@ -1749,7 +1785,10 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            // The recent actions may already be in this request, then [DONE] is left out.
+            let mut actions_sent = !recent_actions.is_empty() && recovery_note.starts_with("[RESUMED TASK]");
             if let Some(packet) = handoff_packet.take() {
+                actions_sent |= !recent_actions.is_empty();
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
             }
@@ -1789,6 +1828,7 @@ impl AgentHarness {
                     total_actions_count,
                     needs_session || continuous_mode,
                 );
+                actions_sent |= !recent_actions.is_empty() && (needs_session || continuous_mode);
                 if !session_mem.is_empty() {
                     turn_prompt.push_str(&session_mem);
                 }
@@ -1805,7 +1845,7 @@ impl AgentHarness {
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
             }
-            let task_block = task_record.to_prompt_block();
+            let task_block = task_record.prompt_block(!actions_sent);
             if !task_block.is_empty() {
                 turn_prompt.push_str(&task_block);
             }
@@ -2178,7 +2218,7 @@ impl AgentHarness {
                                     break None;
                                 }
                                 plan_revised |= agenda::revises_plan(&planned_for, &ev);
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                 interrupted_by_steer = Some(input.clone());
                                 // Streamed actions already ran, so keep this turn and its reports.
                                 let restart_for_revision = plan_revised && streamed_batch_reports.is_empty();
@@ -2191,7 +2231,7 @@ impl AgentHarness {
                                 // before Turn 1 has executed anything, preempt the slow LLM call immediately!
                                 let preempt_for_local = last_action_report.is_empty()
                                     && pinned_hwnd.is_none()
-                                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_some();
+                                    && instant_launch(&input, &self.executor.apps).is_some();
                                 if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction, local fast-path preemption, or tiny <6w
                                     // partial superseded by full utterance: cancel obsolete turn immediately!
@@ -2453,6 +2493,7 @@ impl AgentHarness {
                                     &mut input,
                                     &mut committed_prefix,
                                     &mut steer_notes,
+                                    &mut task_record,
                                 );
                                 recovery_note = format!(
                                     "User finished speaking: \"{}\". Continue fulfilling the full goal.",
@@ -2489,7 +2530,7 @@ impl AgentHarness {
                             Some(ev) = next_user_intent(steer_rx) => {
                                 transition = agenda::route(&input, &ev);
                                 if transition.is_none() {
-                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                 }
                                 continue;
                             }
@@ -2656,7 +2697,7 @@ impl AgentHarness {
                     {
                         transition = agenda::route(&input, &ev);
                         if transition.is_none() {
-                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                         }
                     }
                     if input.is_final {
@@ -2943,7 +2984,7 @@ impl AgentHarness {
                                     continue 'planning;
                                 }
                                 plan_revised |= agenda::revises_plan(&planned_for, &ev);
-                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                 interrupted_by_steer = Some(input.clone());
                             }
                         }
@@ -2977,7 +3018,7 @@ impl AgentHarness {
                                             transition = Some(change);
                                             continue 'planning;
                                         }
-                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                     }
                                 }
                                 recovery_note = format!(
@@ -3005,7 +3046,7 @@ impl AgentHarness {
                                             transition = Some(change);
                                             continue 'planning;
                                         }
-                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                     }
                                 }
                                 recovery_note = format!(
@@ -3247,7 +3288,7 @@ impl AgentHarness {
                                         if is_watch_tool {
                                             transition = agenda::route(&input, &ev);
                                             if transition.is_none() {
-                                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                                 if let Some(ref flag) = self.dom_watch_flag {
                                                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                                                 }
@@ -3261,7 +3302,7 @@ impl AgentHarness {
                                         }
                                         if is_explicit_correction(&ev.text) {
                                             let _ = emergency_release_all_inputs();
-                                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                             recovery_note = format!(
                                                 "User redirected mid-action to: \"{}\". Act immediately on this updated goal.",
                                                 input.text
@@ -3271,7 +3312,7 @@ impl AgentHarness {
                                         // Additive mid-sentence continuation while an action runs: record it
                                         // without dropping the in-flight tool, then stop after this step if needed.
                                         plan_revised |= agenda::revises_plan(&planned_for, &ev);
-                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                        self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                         interrupted_by_steer = Some(input.clone());
                                     }
                                     r = &mut exec_fut => break Some(r),
@@ -3737,13 +3778,22 @@ impl AgentHarness {
         input: &mut SteerEvent,
         committed_prefix: &mut String,
         notes: &mut Vec<String>,
+        task: &mut TaskRecord,
     ) {
         match ev.source {
             SteerSource::VoicePartial
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
-                apply_cumulative_voice_update(input, committed_prefix, ev);
+                if !apply_cumulative_voice_update(input, committed_prefix, ev) {
+                    task.forget_words(ev);
+                    return;
+                }
+                if agenda::is_discard(&ev.text) {
+                    task.start_job(ev);
+                } else {
+                    task.remember_words(ev);
+                }
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();
                 let label = if ev.is_final {
@@ -3793,28 +3843,63 @@ async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>)
     }
 }
 
+/// Stands between the earlier words and a correction, so the planner knows which part wins.
+const CORRECTION_MARK: &str = "Correction (newer words win):";
+
+/// How long a sentence that is clearly not finished waits for its ending.
+const UNFINISHED_HOLD: Duration = Duration::from_millis(2500);
+
+/// Whether to wait for the rest of the sentence before acting. While the user is still speaking
+/// only a missing object is worth it. After the pause every unfinished ending waits, once.
+fn should_hold(input: &SteerEvent, held_for: &str, launch_ready: bool) -> bool {
+    if !matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial) {
+        return false;
+    }
+    if !input.is_final {
+        return agenda::missing_object(&input.text);
+    }
+    input.text != held_for
+        && (agenda::missing_object(&input.text) || (!launch_ready && agenda::unfinished_request(&input.text)))
+}
+
+/// `early_launch` matches the start of the text, which is the outdated part after a correction.
+fn instant_launch(input: &SteerEvent, apps: &buadive_cursor::AppCatalog) -> Option<crate::local::LocalLaunch> {
+    if input.text.contains(CORRECTION_MARK) {
+        return None;
+    }
+    crate::local::early_launch(input, Some(apps))
+}
+
+/// Adds new speech to the goal. Returns false when it was only noise and the goal kept its words.
 fn apply_cumulative_voice_update(
     input: &mut SteerEvent,
     committed_prefix: &mut String,
     ev: &SteerEvent,
-) {
+) -> bool {
     let same_session = ev.session.is_some() && ev.session == input.session;
     let same_utterance = same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
-    if is_explicit_correction(&ev.text) {
+    if same_utterance {
+        // The first guess of the recognizer may have been added already. Take it out again.
+        if !committed_prefix.is_empty() && agenda::is_noise(committed_prefix, ev) {
+            input.text = committed_prefix.clone();
+            input.word_count = input.text.split_whitespace().count();
+            input.is_final |= ev.is_final;
+            return false;
+        }
+    } else if agenda::is_noise(&input.text, ev) {
+        input.is_final |= ev.is_final;
+        return false;
+    }
+    if agenda::is_discard(&ev.text) {
         committed_prefix.clear();
         *input = ev.clone();
-        return;
+        return true;
     }
     if same_utterance {
         let effective_text = crate::agenda::strip_mid_sentence_reversal(&ev.text)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| ev.text.clone());
-        let merged = merge_voice_clauses(committed_prefix, &effective_text);
-        let wc = merged.split_whitespace().count();
-        let mut next = ev.clone();
-        next.text = merged;
-        next.word_count = wc;
-        *input = next;
+        *input = merged_input(committed_prefix, &effective_text, ev);
     } else if ev.extends(input) {
         committed_prefix.clear();
         *input = ev.clone();
@@ -3822,15 +3907,27 @@ fn apply_cumulative_voice_update(
         // New refinement (possibly typed after speaking): freeze earlier clauses in `committed_prefix`
         // so subsequent partials of this new utterance NEVER overwrite clause #1!
         *committed_prefix = input.text.clone();
-        let merged = merge_voice_clauses(committed_prefix, &ev.text);
-        let wc = merged.split_whitespace().count();
-        let mut next = ev.clone();
-        next.text = merged;
-        next.word_count = wc;
-        *input = next;
+        *input = merged_input(committed_prefix, &ev.text, ev);
     }
+    true
 }
 
+fn merged_input(earlier: &str, addition: &str, ev: &SteerEvent) -> SteerEvent {
+    let mut next = ev.clone();
+    if agenda::is_correction(addition) && !earlier.trim().is_empty() {
+        let earlier = earlier.trim();
+        let stop = if earlier.ends_with(['.', '!', '?']) { "" } else { "." };
+        next.text = format!("{earlier}{stop} {CORRECTION_MARK} {}", addition.trim());
+        // "Actually ..." is heard as a hold. With its content known it is ordinary speech.
+        next.signal = buadive_core::SteerSignal::Speech;
+    } else {
+        next.text = merge_voice_clauses(earlier, addition);
+    }
+    next.word_count = next.text.split_whitespace().count();
+    next
+}
+
+/// Speech that makes the action in progress wrong, so it is dropped at once.
 fn is_explicit_correction(text: &str) -> bool {
     let lower = text.trim().to_ascii_lowercase();
     [
@@ -3846,6 +3943,8 @@ fn is_explicit_correction(text: &str) -> bool {
     ]
     .iter()
     .any(|p| lower.starts_with(p))
+        || lower.trim_end_matches(['.', '!', '?', ',']).ends_with(" instead")
+        || agenda::is_bare_hold(text)
 }
 
 fn merge_voice_clauses(existing: &str, addition: &str) -> String {
@@ -4820,13 +4919,70 @@ mod tests {
         apply_cumulative_voice_update(&mut input, &mut prefix, &p2);
         assert_eq!(input.text, "Open Google Docs. and type heading one what's up");
 
-        // Explicit correction replaces cleanly
+        // A correction keeps the earlier words and is marked as the part that wins
         let corr = SteerEvent::voice_final("Actually open YouTube instead.", 4)
             .in_session(10)
             .in_utterance(3);
         apply_cumulative_voice_update(&mut input, &mut prefix, &corr);
-        assert_eq!(input.text, "Actually open YouTube instead.");
+        assert_eq!(
+            input.text,
+            "Open Google Docs. and type heading one what's up. Correction (newer words win): Actually open YouTube instead."
+        );
+
+        // Only a real discard clears
+        let discard = SteerEvent::voice_final("Scratch that", 2).in_session(10).in_utterance(4);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &discard);
+        assert_eq!(input.text, "Scratch that");
         assert!(prefix.is_empty());
+    }
+
+    #[test]
+    fn a_correction_keeps_the_rest_of_the_request() {
+        let mut input = SteerEvent::voice_final("Book a table for four on Friday", 7)
+            .in_session(3)
+            .in_utterance(1);
+        let mut prefix = String::new();
+        // The correction arrives in pieces and is marked once.
+        for text in ["actually make it", "actually make it Saturday"] {
+            let part = SteerEvent::voice_partial(text, text, 3).in_session(3).in_utterance(2);
+            assert!(agenda::route(&input, &part).is_none());
+            assert!(apply_cumulative_voice_update(&mut input, &mut prefix, &part));
+        }
+        assert_eq!(
+            input.text,
+            "Book a table for four on Friday. Correction (newer words win): actually make it Saturday"
+        );
+        assert!(instant_launch(&input, &buadive_cursor::AppCatalog::default()).is_none());
+    }
+
+    #[test]
+    fn filler_does_not_enter_the_goal() {
+        let mut input = SteerEvent::voice_final("Draw a house", 3).in_session(3).in_utterance(1);
+        let mut prefix = String::new();
+        for (id, text) in [(2, "Um"), (3, "Thank you."), (4, "うん。")] {
+            let ev = SteerEvent::voice_final(text, 1).in_session(3).in_utterance(id);
+            assert!(!apply_cumulative_voice_update(&mut input, &mut prefix, &ev), "{text}");
+        }
+        assert_eq!(input.text, "Draw a house");
+        // A wrong first guess is taken out again when the sentence turns out to be filler.
+        let guess = SteerEvent::voice_partial("the tank", "the tank", 2).in_session(3).in_utterance(5);
+        assert!(apply_cumulative_voice_update(&mut input, &mut prefix, &guess));
+        let fixed = SteerEvent::voice_final("Thank you", 2).in_session(3).in_utterance(5);
+        assert!(!apply_cumulative_voice_update(&mut input, &mut prefix, &fixed));
+        assert_eq!(input.text, "Draw a house");
+        assert!(input.is_final);
+    }
+
+    #[test]
+    fn unfinished_speech_is_held_once_and_only_after_the_pause() {
+        let done = SteerEvent::voice_final("make a folder called", 4);
+        assert!(should_hold(&done, "", false));
+        assert!(!should_hold(&done, "make a folder called", false), "held only once");
+        assert!(!should_hold(&SteerEvent::voice_final("open Spotify and", 3), "", true), "the app can open already");
+        assert!(!should_hold(&SteerEvent::voice_partial("check the", "check the", 2), "", false), "still speaking");
+        assert!(should_hold(&SteerEvent::voice_partial("draw a", "draw a", 2), "", false));
+        assert!(!should_hold(&SteerEvent::text_final("go to", 2), "", false), "typed text is complete");
+        assert!(!should_hold(&SteerEvent::voice_final("turn it on", 3), "", false));
     }
 
     #[test]

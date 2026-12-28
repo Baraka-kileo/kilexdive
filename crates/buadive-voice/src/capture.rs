@@ -249,6 +249,7 @@ fn run_with_config(
     speech_guard: &SpeechFeedbackGuard,
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
+    crate::ffi::set_english_only(cfg.english_only);
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
     let speaker_verifier = SpeakerVerifier::new(
         cfg.speaker_filter_enabled,

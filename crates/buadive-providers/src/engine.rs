@@ -275,6 +275,12 @@ impl ProviderEngine {
         self.readiness
             .check_coalesced(key, ttl, || async move {
                 let started = Instant::now();
+                if matches!(kind_owned, ProviderKind::Claude) {
+                    let client = engine.warm_claude.lock().await.get(&engine.account).cloned();
+                    if let Some(client) = client && client.has_answered(&model_owned, effort).await {
+                        return Ok(0);
+                    }
+                }
                 let probe = TurnRequest {
                     model: model_owned.clone(),
                     effort,

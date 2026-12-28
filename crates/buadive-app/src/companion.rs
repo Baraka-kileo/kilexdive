@@ -2814,6 +2814,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     ),
             )
             .child(toggle_row(
+                "I only speak English",
+                "Stops short sounds from being heard as another language. Turn off to speak other languages.",
+                s.cfg_snapshot.voice.english_only,
+                "sw-english-only",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.english_only = !s.cfg_snapshot.voice.english_only;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
                 s.cfg_snapshot.voice.contextual_correction,

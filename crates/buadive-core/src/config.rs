@@ -260,6 +260,9 @@ pub struct VoiceConfig {
     /// Context-aware phonetic normalization for app names & visible controls (never rewrites quoted/dictated text)
     #[serde(default = "default_true")]
     pub contextual_correction: bool,
+    /// Expect English only, so that a cough or a short word is not heard as another language
+    #[serde(default = "default_true")]
+    pub english_only: bool,
     /// Opt-in on-device speaker filtering (off by default; Stop always bypasses speaker checks)
     #[serde(default = "default_false")]
     pub speaker_filter_enabled: bool,
@@ -346,6 +349,7 @@ impl Default for VoiceConfig {
             n_threads: 4,
             use_vulkan: false,
             contextual_correction: true,
+            english_only: true,
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,

@@ -365,7 +365,22 @@ pub struct TranscribeEngine {
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
 
+static ENGLISH_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Applies to models that would otherwise guess the language of every sentence.
+pub fn set_english_only(on: bool) {
+    ENGLISH_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl TranscribeEngine {
+    fn spoken_language(&self) -> Option<&'static CStr> {
+        let english = ENGLISH_ONLY.load(std::sync::atomic::Ordering::Relaxed);
+        if english && self.model_family == SttModelFamily::CohereTranscribe2 {
+            return Some(c"en");
+        }
+        self.model_family.language()
+    }
+
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
@@ -533,7 +548,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.spoken_language() {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -568,7 +583,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language() {
+            if let Some(language) = self.spoken_language() {
                 run_params.language = language.as_ptr();
             }
 

@@ -1,5 +1,6 @@
 //! Only user events can change the stack. Each paused goal owns its progress and verification state.
-use buadive_core::SteerEvent;
+use crate::task_record::{CommittedEffect, UtteranceRecord};
+use buadive_core::{SteerEvent, SteerSource};
 use buadive_uia::WindowInfo;
 
 #[derive(Clone, Debug)]
@@ -12,6 +13,10 @@ pub(crate) struct Paused {
     pub verify: bool,
     pub passes: usize,
     pub round: usize,
+    /// The user's own sentences, the finished steps and the remaining steps of this goal.
+    pub said: Vec<UtteranceRecord>,
+    pub done: Vec<CommittedEffect>,
+    pub left: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -61,9 +66,157 @@ fn clean(s: &str) -> String {
         .replace('’', "'")
 }
 
-/// A VAD boundary after a determiner isn't a new task, even if the
-/// recognizer emitted a final transcript for the first half.
-pub(crate) fn unfinished_request(s: &str) -> bool {
+/// Words that carry no request of their own at the start of a sentence.
+const FILLER_LEADS: &[&str] = &["okay", "ok", "alright", "please", "uh", "um", "hmm", "so", "well", "bro", "yeah", "hey"];
+
+/// Openings that clearly start a separate job.
+const NEW_JOB_OPENERS: &[&str] = &[
+    "new task", "next task", "another thing", "another task", "something else", "separately", "in the meantime",
+    "meanwhile", "while that", "while that's", "while you do", "while you're doing", "while you are doing",
+];
+
+/// Verbs that start a job of their own. Verbs such as "click", "play", "search" and "scroll" are
+/// left out: spoken after another request they are nearly always its next step.
+const JOB_VERBS: &[&str] = &["open", "launch", "book", "remind", "schedule", "check"];
+
+/// Typed text is sent on purpose and complete, so more verbs count.
+const TYPED_JOB_VERBS: &[&str] = &[
+    "draw", "write", "find", "search", "create", "calculate", "send", "play", "look", "show", "tell", "go", "download",
+    "translate", "summarize", "summarise",
+];
+
+/// Words that point at something the running job already has on screen.
+const POINTS_BACK: &[&str] = &[
+    "it", "that", "this", "these", "those", "them", "there", "one", "ones", "same", "result", "results", "link", "video",
+    "menu", "tab", "button", "if", "whether",
+];
+
+/// `rest` of `text` after the whole word or phrase `lead`.
+fn after_word<'a>(text: &'a str, lead: &str) -> Option<&'a str> {
+    text.strip_prefix(lead)
+        .filter(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '\''))
+}
+
+/// Removes any of `leads` from the start, but never the whole text.
+fn without_leads<'a>(text: &'a str, leads: &[&str]) -> &'a str {
+    let mut text = text;
+    while let Some(rest) = leads.iter().find_map(|lead| after_word(text, lead)) {
+        let rest = rest.trim_start_matches([' ', ',', '.']);
+        if rest.is_empty() {
+            break;
+        }
+        text = rest;
+    }
+    text
+}
+
+/// Lower case, with a known Russian, Arabic or Indonesian opening in English.
+fn to_matchable(s: &str) -> String {
+    let raw = clean(s);
+    buadive_core::to_english(&raw).unwrap_or(raw)
+}
+
+fn spoken_words(s: &str) -> Vec<String> {
+    clean(s)
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The user takes the request back. Only this may clear what was said before.
+pub(crate) fn is_discard(s: &str) -> bool {
+    let text = to_matchable(s);
+    let text = without_leads(without_leads(&text, FILLER_LEADS), &["no", "actually", "wait", "okay", "um", "uh"]);
+    [
+        "never mind", "nevermind", "scratch that", "scratch this", "forget that", "forget this", "cancel that",
+        "cancel this",
+    ]
+    .iter()
+    .any(|phrase| after_word(text, phrase).is_some())
+}
+
+/// "actually make it Saturday", "no, the left one", "blue instead": the newer words win, and the
+/// rest of the request still holds.
+pub(crate) fn is_correction(s: &str) -> bool {
+    let text = to_matchable(s);
+    let text = without_leads(&text, FILLER_LEADS);
+    text.ends_with(" instead")
+        || [
+            "no", "wait", "actually", "instead", "i mean", "i meant", "not", "sorry", "don't", "do not",
+            "i didn't say", "i didnt say", "why did you",
+        ]
+        .iter()
+        .any(|lead| after_word(text, lead).is_some())
+}
+
+/// Only "wait" or "hold on", with nothing to change yet.
+pub(crate) fn is_bare_hold(s: &str) -> bool {
+    let text = to_matchable(s);
+    let joined = spoken_words(without_leads(&text, FILLER_LEADS)).join(" ");
+    matches!(
+        joined.as_str(),
+        "wait" | "wait wait" | "no wait" | "wait no" | "hold on" | "hold up" | "wait a second" | "wait a minute"
+            | "wait a moment" | "hold on a second" | "wait pause" | "wait pause it"
+    )
+}
+
+/// "continue", "go on", "keep going": carry on with the job there is, never another one.
+pub(crate) fn is_continue(s: &str) -> bool {
+    let text = to_matchable(s);
+    let text = without_leads(&text, FILLER_LEADS);
+    let text = without_leads(text, &["yes", "and", "now", "just", "can you", "could you", "please"]);
+    let joined = spoken_words(text).join(" ");
+    matches!(
+        joined.as_str(),
+        "go on" | "go ahead" | "go on please" | "go ahead please" | "proceed" | "next" | "next step"
+            | "do the next step" | "do the rest" | "finish it"
+    ) || ["continue", "keep going", "carry on"]
+        .iter()
+        .any(|lead| after_word(text, lead).is_some())
+}
+
+/// Speech that must not become part of the request: "um", "thank you", or a cough heard as "うん。".
+/// Text the user is dictating ("reply" ... "thank you") is kept, and so is everything typed.
+pub(crate) fn is_noise(active_text: &str, ev: &SteerEvent) -> bool {
+    if !matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal) {
+        return false;
+    }
+    // "wait" may be the start of "wait, make it blue". The finished sentence decides.
+    if !ev.is_final && is_bare_hold(&ev.text) {
+        return true;
+    }
+    let words = spoken_words(&ev.text);
+    let is_sound = |w: &str| {
+        matches!(
+            w,
+            "uh" | "um" | "umm" | "hm" | "hmm" | "mm" | "mhm" | "er" | "erm" | "ah" | "so" | "well"
+                | "うん" | "んー" | "えっと" | "あの" | "嗯" | "啊" | "음" | "어"
+        )
+    };
+    // "Okay" or "yeah" alone may be an answer, so it is not noise.
+    if words.iter().all(|w| is_sound(w) || FILLER_LEADS.contains(&w.as_str()))
+        && (words.is_empty() || words.iter().any(|w| is_sound(w)))
+    {
+        return true;
+    }
+    let pleasantry = matches!(
+        words.join(" ").as_str(),
+        "thank you" | "thanks" | "thank you so much" | "thank you very much" | "bye" | "bye bye" | "hello" | "hi"
+            | "cool" | "nice" | "awesome" | "perfect" | "great" | "can you hear me"
+    );
+    let dictating = unfinished_request(active_text)
+        || spoken_words(active_text).last().is_some_and(|w| {
+            matches!(
+                w.as_str(),
+                "comment" | "say" | "saying" | "type" | "write" | "reply" | "message" | "post" | "answer"
+            )
+        });
+    pleasantry && !dictating
+}
+
+/// The object is still missing: "draw a", "search for". Worth waiting for even mid-sentence.
+pub(crate) fn missing_object(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s) || buadive_core::arabic::is_unfinished(s) {
         return true;
     }
@@ -71,6 +224,99 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
     ["draw a", "draw an", "draw the", "paint a", "sketch a", "open the",
      "find the", "search for", "show me where", "make a", "create a", "like a"]
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
+}
+
+/// A VAD boundary after a determiner isn't a new task, even if the
+/// recognizer emitted a final transcript for the first half.
+pub(crate) fn unfinished_request(s: &str) -> bool {
+    missing_object(s) || dangling_end(s)
+}
+
+/// The last words need something after them: "go to", "a file called", "can you".
+fn dangling_end(s: &str) -> bool {
+    let raw = s.trim();
+    if raw.ends_with("...") || raw.ends_with('…') || raw.ends_with(',') {
+        return true;
+    }
+    let text = clean(s);
+    if NEW_JOB_OPENERS.contains(&text.as_str())
+        || ["can you", "could you", "i want", "i need", "let me say"]
+            .iter()
+            .any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
+    {
+        return true;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let Some(last) = words.last().copied() else {
+        return false;
+    };
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    match last {
+        "a" | "an" | "the" | "my" | "your" | "its" | "it's" | "of" | "and" | "or" | "then" | "called" | "because"
+        | "if" | "uh" | "um" => true,
+        // "what is this for" is a complete question.
+        "to" | "for" | "with" | "at" | "by" | "like" => {
+            !matches!(words[0], "what" | "what's" | "who" | "where" | "which" | "whose")
+        }
+        // "turn it on" and "log in" are complete.
+        "in" | "on" => !has(&[
+            "turn", "switch", "zoom", "log", "sign", "go", "keep", "leave", "put", "carry", "hold", "come", "move",
+            "plug", "fill", "hang", "what", "what's", "which",
+        ]),
+        // "press enter three times" and "open Disney Plus" are complete.
+        "times" | "plus" | "minus" => has(&["calculate", "compute", "multiply", "what", "what's"]),
+        _ => false,
+    }
+}
+
+/// A clear opener ("new task, ...", "in the meantime ...").
+fn opens_new_job(text: &str) -> bool {
+    let text = without_leads(text, FILLER_LEADS);
+    let text = without_leads(text, &["and", "also"]);
+    NEW_JOB_OPENERS.iter().any(|lead| after_word(text, lead).is_some())
+}
+
+/// A whole command that does not lean on the running job. Anything doubtful is not one.
+fn complete_new_command(text: &str, typed: bool) -> bool {
+    let text = without_leads(
+        text,
+        &["okay", "ok", "please", "so", "well", "hey", "can you", "could you", "will you", "would you", "just"],
+    );
+    if unfinished_request(text) {
+        return false;
+    }
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    let verb = words[0];
+    if !JOB_VERBS.contains(&verb) && !(typed && TYPED_JOB_VERBS.contains(&verb)) {
+        return false;
+    }
+    if verb == "remind" {
+        return true;
+    }
+    // "open the second ..." is about what is already on screen.
+    if verb == "open" && words[1] == "the" {
+        return false;
+    }
+    let last = words[words.len() - 1];
+    !matches!(last, "first" | "second" | "third" | "next" | "last" | "new" | "other")
+        && !words[1..].iter().any(|w| POINTS_BACK.contains(w))
+}
+
+/// Whether these words alone, without looking at the running job, ask for a separate one.
+pub(crate) fn starts_new_job(ev: &SteerEvent) -> bool {
+    if is_correction(&ev.text) || is_continue(&ev.text) {
+        return false;
+    }
+    let text = to_matchable(&ev.text);
+    let typed = matches!(ev.source, SteerSource::TextPartial | SteerSource::TextFinal);
+    opens_new_job(&text) || complete_new_command(&text, typed)
 }
 
 /// A finished sentence that changes the work already planned, such as "make it red" or "but don't
@@ -273,39 +519,51 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         next.word_count = next.text.split_whitespace().count();
         return Some(Change::Replace(next));
     }
+    // "Wait" on its own pauses the job, as a separate entry that the runtime answers with a hold.
+    if ev.is_final && is_bare_hold(&ev.text) {
+        return Some(Change::Interrupt(ev.clone()));
+    }
     if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
         return None;
     }
     if text == clean(&active.text) || raw == clean(&active.text) {
         return None;
     }
-    if text.ends_with(" instead")
-        || text.starts_with("instead ")
-        || [
-            "okay now ",
-            "okay, now ",
-            "ok now ",
-            "ok, now ",
-            "now ",
-            "i didn't say ",
-            "i didnt say ",
-            "no, not ",
-            "no not ",
-            "not the ",
-            "no, close ",
-            "no close ",
-            "go back to ",
-            "back to ",
-            "return to ",
-            "switch back to ",
-            "switch to ",
-            "why did you ",
-            "please close this",
-            "close this app",
-            "close the desktop app",
-        ]
-        .iter()
-        .any(|p| text.starts_with(p))
+    if is_continue(&ev.text) {
+        return None;
+    }
+    if opens_new_job(text) {
+        return Some(Change::Interrupt(ev.clone()));
+    }
+    // "use blue instead" changes one part. Replacing the goal would lose the rest of the request.
+    if text.ends_with(" instead") || text.starts_with("instead ") {
+        return None;
+    }
+    if [
+        "okay now ",
+        "okay, now ",
+        "ok now ",
+        "ok, now ",
+        "now ",
+        "i didn't say ",
+        "i didnt say ",
+        "no, not ",
+        "no not ",
+        "not the ",
+        "no, close ",
+        "no close ",
+        "go back to ",
+        "back to ",
+        "return to ",
+        "switch back to ",
+        "switch to ",
+        "why did you ",
+        "please close this",
+        "close this app",
+        "close the desktop app",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
     {
         return Some(Change::Replace(ev.clone()));
     }
@@ -319,6 +577,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         {
             return Some(Change::Interrupt(ev.clone()));
         }
+    }
+    if is_correction(&ev.text) {
+        return None;
     }
     if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
         return None;
@@ -356,7 +617,12 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     {
         return None;
     }
-    Some(Change::Interrupt(ev.clone()))
+    let typed = matches!(ev.source, SteerSource::TextPartial | SteerSource::TextFinal);
+    if complete_new_command(text, typed) {
+        return Some(Change::Interrupt(ev.clone()));
+    }
+    // When unsure it is the same job: a pause, a fragment or the next step.
+    None
 }
 
 #[cfg(test)]
@@ -448,9 +714,11 @@ mod tests {
         for text in ["И добавь трубу", "Сделай его красным", "Да", "Продолжай", "Нарисуй дом."] {
             assert!(route(&first, &voice(2, text)).is_none(), "{text}");
         }
-        for text in ["Открой калькулятор", "Также открой Blender", "Не надо закрывать окно"] {
+        for text in ["Открой калькулятор", "Также открой Blender"] {
             assert!(matches!(route(&first, &voice(2, text)), Some(Change::Interrupt(_))), "{text}");
         }
+        // "Don't close the window" limits the running job. It neither discards it nor starts another.
+        assert!(route(&first, &voice(2, "Не надо закрывать окно")).is_none());
         assert!(matches!(route(&first, &voice(2, "Забудь об этом")), Some(Change::Discard)));
         assert!(matches!(route(&first, &voice(2, "Отмени предыдущую задачу")), Some(Change::DropPrevious)));
         assert!(matches!(route(&first, &voice(2, "Останови всё")), Some(Change::Stop)));
@@ -552,5 +820,118 @@ mod tests {
         .in_session(9)
         .in_utterance(4);
         assert!(route(&active_after_rev, &next_part).is_none());
+    }
+
+    #[test]
+    fn pauses_and_fragments_stay_in_the_same_job() {
+        for (job, said) in [
+            ("Okay, can you help me? Um", "to change the theme"),
+            ("change the theme", "in personalization, uh,"),
+            ("go to", "Go, go Google."),
+            ("look for that repo", "Let me say"),
+            ("open the first one", "Let's go down."),
+            ("play that video", "うん。"),
+            ("play that video", "Okay, reduce the volume"),
+            ("open the chat", "Thank you."),
+            ("calculate fifty seven times", "eight"),
+            ("play take one", "No wait, take three"),
+            ("write the email", "Um"),
+            // Not from the list the rules were written with.
+            ("find a train to Lyon", "the cheapest, early morning"),
+            ("open YouTube", "search for jazz piano"),
+            ("open YouTube", "open the second result"),
+            ("compare two laptops", "can you scroll a bit"),
+            ("compare two laptops", "no, open Notepad"),
+            ("compare two laptops", "actually open Notepad"),
+            ("compare two laptops", "use the cheaper pair instead"),
+            ("compare two laptops", "check if they are in stock"),
+        ] {
+            assert!(route(&voice(1, job), &voice(2, said)).is_none(), "{job} / {said}");
+        }
+        assert!(matches!(route(&voice(1, "play take one"), &voice(2, "stop")), Some(Change::Stop)));
+    }
+
+    #[test]
+    fn clear_openers_and_complete_commands_start_a_new_job() {
+        for said in [
+            "in the meantime find me a flight to Rome",
+            "new task, open my email",
+            "Okay, separately, what is the weather",
+            "While that's loading, play some music",
+            "can you open Calculator",
+            "Check the second invoice",
+            "remind me that the rent is due",
+        ] {
+            assert!(matches!(route(&voice(1, "build the report"), &voice(2, said)), Some(Change::Interrupt(_))), "{said}");
+        }
+        // Typed text is complete, so more verbs count.
+        let typed = SteerEvent::text_final("find a flight to Rome", 5);
+        assert!(matches!(route(&voice(1, "build the report"), &typed), Some(Change::Interrupt(_))));
+        assert!(route(&voice(1, "build the report"), &voice(2, "find a flight to Rome")).is_none());
+        // The words after a bare opener belong to it.
+        assert!(route(&voice(1, "New task."), &voice(2, "open my email")).is_none());
+        assert!(route(&voice(1, "build the report"), &voice(2, "while you're at it, make it shorter")).is_none());
+    }
+
+    #[test]
+    fn continue_never_starts_a_new_job() {
+        let first = voice(1, "build the report");
+        for said in ["continue", "Go on.", "keep going", "Okay, continue with the next part", "yes, go ahead", "now carry on"] {
+            let typed = SteerEvent::text_final(said, 2);
+            assert!(is_continue(said), "{said}");
+            assert!(route(&first, &voice(2, said)).is_none() && route(&first, &typed).is_none(), "{said}");
+            assert!(!starts_new_job(&typed), "{said}");
+        }
+        assert!(!is_continue("go on YouTube") && !is_continue("open Calculator"));
+    }
+
+    #[test]
+    fn a_finished_wait_holds_but_wait_with_a_change_corrects() {
+        let first = voice(1, "draw a house");
+        assert!(matches!(route(&first, &voice(2, "Wait.")), Some(Change::Interrupt(_))));
+        assert!(route(&first, &voice(2, "Wait, make the door green")).is_none());
+        let part = SteerEvent::voice_partial("No wait", "No wait", 2).in_session(8).in_utterance(2);
+        assert!(route(&first, &part).is_none());
+        assert!(is_noise("draw a house", &part));
+    }
+
+    #[test]
+    fn only_real_discards_clear_the_request() {
+        for text in ["never mind", "Okay, scratch that.", "actually forget that", "cancel that, open Paint"] {
+            assert!(is_discard(text), "{text}");
+        }
+        for text in ["actually make it Saturday", "no, the left one", "instead use blue", "cancel the second order"] {
+            assert!(!is_discard(text), "{text}");
+        }
+        assert!(is_correction("Okay, actually make it Saturday") && is_correction("Make it green instead."));
+        assert!(!is_correction("note the price") && !is_correction("and add a chimney"));
+    }
+
+    #[test]
+    fn filler_is_noise_unless_it_is_dictated_or_typed() {
+        for text in ["Um", "Mm-hmm.", "うん。", "Thank you.", "okay so um", "..."] {
+            assert!(is_noise("draw a house", &voice(2, text)), "{text}");
+        }
+        for text in ["okay", "yes", "eight", "um, the blue one"] {
+            assert!(!is_noise("draw a house", &voice(2, text)), "{text}");
+        }
+        assert!(!is_noise("open the chat and reply", &voice(2, "Thank you.")));
+        assert!(!is_noise("draw a house", &SteerEvent::text_final("thanks", 1)));
+    }
+
+    #[test]
+    fn unfinished_and_finished_sentences_are_told_apart() {
+        for text in [
+            "search for the", "go to", "send a mail with", "open YouTube and", "make a folder called", "I want",
+            "Okay, can you", "calculate fifty seven times", "write a letter to my", "open Paint, then", "so I was thinking...",
+        ] {
+            assert!(unfinished_request(text), "{text}");
+        }
+        for text in [
+            "turn it on", "log in", "open Disney Plus", "press enter three times", "what is this for",
+            "what does it look like", "draw a house", "open Calculator.", "scroll down", "click that", "save the file",
+        ] {
+            assert!(!unfinished_request(text), "{text}");
+        }
     }
 }

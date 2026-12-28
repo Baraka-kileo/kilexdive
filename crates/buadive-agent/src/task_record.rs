@@ -179,6 +179,12 @@ impl TaskRecord {
     /// Merges an incoming utterance revision by `(session, utterance)` ID so partial updates
     /// NEVER create duplicate tasks, extracts hard constraints, and detects pending comment/message slots.
     pub fn ingest_utterance(&mut self, ev: &SteerEvent) {
+        self.remember_words(ev);
+        self.note_goal(ev);
+    }
+
+    /// Keeps what the user said, word for word. `ev` is the speech itself, not the merged goal.
+    pub(crate) fn remember_words(&mut self, ev: &SteerEvent) {
         let trimmed = ev.text.trim();
         if trimmed.is_empty() {
             return;
@@ -206,6 +212,33 @@ impl TaskRecord {
                 raw_transcript: ev.raw_transcript.clone(),
                 is_final: ev.is_final,
             });
+        }
+        if self.source_utterances.len() == 1 {
+            self.goal = trimmed.to_string();
+        }
+    }
+
+    /// Drops an utterance that turned out to be only noise.
+    pub(crate) fn forget_words(&mut self, ev: &SteerEvent) {
+        self.source_utterances.retain(|u| {
+            u.session.is_none() || u.utterance.is_none() || u.session != ev.session || u.utterance != ev.utterance
+        });
+    }
+
+    /// Another job starts: its sentences, finished steps and remaining steps are its own.
+    pub(crate) fn start_job(&mut self, ev: &SteerEvent) {
+        self.source_utterances.clear();
+        self.completed_effects.clear();
+        self.unresolved_steps.clear();
+        self.goal = ev.text.trim().to_string();
+        self.remember_words(ev);
+    }
+
+    /// Reads constraints, follow-up steps and drafts from the current goal.
+    pub(crate) fn note_goal(&mut self, ev: &SteerEvent) {
+        let trimmed = ev.text.trim();
+        if trimmed.is_empty() {
+            return;
         }
 
         // Append explicit dependency clauses ("And then open WhatsApp...")
@@ -484,7 +517,35 @@ impl TaskRecord {
 
     /// Compact structured block preserved verbatim across context compaction & provider handoffs.
     pub fn to_prompt_block(&self) -> String {
-        let mut out = String::new();
+        self.prompt_block(true)
+    }
+
+    /// `include_done` is false when the request already lists the recent actions elsewhere.
+    pub(crate) fn prompt_block(&self, include_done: bool) -> String {
+        let mut out = self.said_block();
+        if include_done {
+            let done: Vec<String> = self
+                .completed_effects
+                .iter()
+                .filter(|e| !matches!(e.tool.as_str(), "wait" | "watch_dom" | "screenshot" | "inspect" | "snippet"))
+                .map(|e| clip(&e.summary, 45))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !done.is_empty() {
+                let start = done.len().saturating_sub(6);
+                out.push_str(&format!("[DONE]: {}\n", done[start..].join("; ")));
+            }
+        }
+        // The draft lines below already tell the model about a waiting or ready draft.
+        let left: Vec<&str> = self
+            .unresolved_steps
+            .iter()
+            .map(String::as_str)
+            .filter(|s| self.draft.is_none() || !(s.starts_with("Waiting for") || s.starts_with("Draft ready")))
+            .collect();
+        if !left.is_empty() {
+            out.push_str(&format!("[LEFT]: {}\n", clip(&left.join("; "), 270)));
+        }
         if !self.constraints.is_empty() {
             out.push_str("[TASK CONSTRAINTS — MUST PRESERVE]: ");
             out.push_str(&self.constraints.join(" | "));
@@ -543,6 +604,60 @@ impl TaskRecord {
                     ry
                 ));
             }
+        }
+        out
+    }
+
+    /// The finished sentences of this job in the user's own words, at most `SAID_MAX_CHARS` long.
+    fn said_block(&self) -> String {
+        const SAID_MAX_CHARS: usize = 1500;
+        let count = self.source_utterances.len();
+        let mut said: Vec<String> = Vec::new();
+        for (i, u) in self.source_utterances.iter().enumerate() {
+            // The recognizer sends no final when it equals the last partial, so a later sentence also ends one.
+            if !u.is_final && i + 1 == count {
+                continue;
+            }
+            let text = u.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let repeated = said.last().is_some_and(|prev| same_words(prev, &text));
+            if !text.is_empty() && !repeated {
+                said.push(text);
+            }
+        }
+        if said.is_empty() || (said.len() == 1 && same_words(&said[0], &self.goal)) {
+            return String::new();
+        }
+        let mut out = String::from("[YOU SAID] (the user's exact words, oldest first, newest wins):\n");
+        // Room for the heading and the "left out" line.
+        let budget = SAID_MAX_CHARS - 120;
+        let line_len = |s: &str| s.chars().count() + 3;
+        let total: usize = said.iter().map(|s| line_len(s)).sum();
+        if total <= budget {
+            for s in &said {
+                out.push_str(&format!("- {s}\n"));
+            }
+            return out;
+        }
+        // Too long: the first two sentences, then as many of the newest as fit.
+        let last = said.len() - 1;
+        let first: Vec<String> = said.iter().take(last.min(2)).map(|s| clip(s, 250)).collect();
+        let mut newest = vec![clip(&said[last], 700)];
+        let mut used: usize = first.iter().chain(newest.iter()).map(|s| line_len(s)).sum();
+        let mut next = last;
+        while next > first.len() && used + line_len(&said[next - 1]) <= budget {
+            next -= 1;
+            used += line_len(&said[next]);
+            newest.push(said[next].clone());
+        }
+        for s in &first {
+            out.push_str(&format!("- {s}\n"));
+        }
+        let left_out = next - first.len();
+        if left_out > 0 {
+            out.push_str(&format!("({left_out} sentences left out)\n"));
+        }
+        for s in newest.iter().rev() {
+            out.push_str(&format!("- {s}\n"));
         }
         out
     }
@@ -674,6 +789,28 @@ impl SessionStateViews {
     }
 }
 
+/// One line of at most `max` characters.
+fn clip(s: &str, max: usize) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut short: String = line.chars().take(max.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+fn same_words(a: &str, b: &str) -> bool {
+    let plain = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches(['.', '!', '?', ','])
+            .to_lowercase()
+    };
+    plain(a) == plain(b)
+}
+
 fn strip_dependency_lead(s: &str) -> &str {
     let low = s.to_ascii_lowercase();
     for p in ["and then ", "after that, ", "after that ", "then "] {
@@ -796,5 +933,73 @@ mod tests {
 
         rec.clear_canvas_shapes();
         assert!(!rec.to_prompt_block().contains("RECENT CANVAS SHAPES"));
+    }
+
+    fn said(id: u64, text: &str) -> SteerEvent {
+        SteerEvent::voice_final(text, text.split_whitespace().count())
+            .in_session(5)
+            .in_utterance(id)
+    }
+
+    #[test]
+    fn one_sentence_equal_to_the_goal_is_not_sent_twice() {
+        let rec = TaskRecord::from_utterance(&said(1, "Draw a house."));
+        assert_eq!(rec.to_prompt_block(), "");
+        // A partial that became final is still the same single sentence.
+        let part = SteerEvent::voice_partial("Draw a", "Draw a", 2).in_session(5).in_utterance(1);
+        let mut rec = TaskRecord::from_utterance(&part);
+        rec.remember_words(&said(1, "Draw a house."));
+        assert_eq!(rec.to_prompt_block(), "");
+    }
+
+    #[test]
+    fn every_finished_sentence_is_sent_in_order_without_repeats() {
+        let mut rec = TaskRecord::from_utterance(&said(1, "Book a table for four"));
+        for (id, text) in [(2, "near the station"), (3, "Near the station."), (4, "actually make it six")] {
+            rec.remember_words(&said(id, text));
+        }
+        let unfinished = SteerEvent::voice_partial("and then", "and then", 2).in_session(5).in_utterance(5);
+        rec.remember_words(&unfinished);
+        let block = rec.to_prompt_block();
+        assert!(block.contains("- Book a table for four\n- near the station\n- actually make it six\n"), "{block}");
+        assert!(!block.contains("and then"));
+        rec.start_job(&said(6, "Open Calculator"));
+        assert_eq!(rec.to_prompt_block(), "");
+    }
+
+    #[test]
+    fn long_speech_keeps_the_first_two_and_the_newest_sentences() {
+        let mut rec = TaskRecord::from_utterance(&said(1, "first wish"));
+        rec.remember_words(&said(2, "second wish"));
+        for id in 3..40 {
+            rec.remember_words(&said(id, &format!("sentence number {id} über große Häuser und Bäume im Garten")));
+        }
+        let block = rec.to_prompt_block();
+        assert!(block.chars().count() <= 1500, "{}", block.chars().count());
+        assert!(block.contains("- first wish\n- second wish\n("));
+        assert!(block.contains("sentences left out)") && block.contains("sentence number 39 "));
+        assert!(!block.contains("sentence number 3 "));
+
+        // One endless sentence with characters longer than a byte must not panic.
+        let mut rec = TaskRecord::from_utterance(&said(1, &"дом ".repeat(900)));
+        rec.remember_words(&said(2, &"家を描く ".repeat(900)));
+        assert!(rec.to_prompt_block().chars().count() <= 1500);
+    }
+
+    #[test]
+    fn done_and_left_are_short_and_done_can_be_left_out() {
+        let mut rec = TaskRecord::from_utterance(&said(1, "Fill in the form"));
+        for i in 1..=9 {
+            rec.record_effect(i, "click", format!("Clicked field {i} {}", "x".repeat(200)), VerificationState::Executed);
+        }
+        rec.record_effect(10, "wait", "Waited", VerificationState::Executed);
+        rec.unresolved_steps.push("Choose a date".into());
+        rec.unresolved_steps.push("y".repeat(400));
+        let block = rec.to_prompt_block();
+        assert!(block.contains("[DONE]: Clicked field 4 ") && block.contains("Clicked field 9 "));
+        assert!(!block.contains("Clicked field 3 ") && !block.contains("Waited"));
+        assert!(block.contains("[LEFT]: Choose a date; y"));
+        assert!(block.chars().count() < 600, "{}", block.chars().count());
+        assert!(!rec.prompt_block(false).contains("[DONE]"));
     }
 }

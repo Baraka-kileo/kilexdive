@@ -179,6 +179,8 @@ pub struct WarmClaudeClient {
     /// The conversation lives in the process, which is killed when a turn is cancelled.
     /// Its replacement gets these turns.
     history: Mutex<Vec<PastTurn>>,
+    /// The model that answered last, unless it has failed since.
+    answered: Mutex<Option<(String, ReasoningEffort)>>,
 }
 
 impl WarmClaudeClient {
@@ -193,6 +195,7 @@ impl WarmClaudeClient {
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
             history: Mutex::new(Vec::new()),
+            answered: Mutex::new(None),
         })
     }
 
@@ -205,7 +208,13 @@ impl WarmClaudeClient {
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
             history: Mutex::new(Vec::new()),
+            answered: Mutex::new(None),
         }
+    }
+
+    /// Whether this model already answered here. Asking again would cost seconds and end the conversation.
+    pub async fn has_answered(&self, model: &str, effort: ReasoningEffort) -> bool {
+        self.answered.lock().await.as_ref().is_some_and(|(m, e)| m == model.trim() && *e == effort)
     }
 
     /// Pre-spawns a warm standby `claude -p --input-format stream-json` process while idle so
@@ -338,6 +347,7 @@ impl WarmClaudeClient {
                 proc.active_turn.lock().await.take();
                 let _ = collector.await;
                 proc.shutdown().await;
+                *self.answered.lock().await = None;
                 return Err(anyhow!("Claude took more than 45 seconds to respond"));
             }
         };
@@ -352,6 +362,7 @@ impl WarmClaudeClient {
         }
 
         if done.is_error {
+            *self.answered.lock().await = None;
             proc.shutdown().await;
             let msg = if !done.result_text.trim().is_empty() {
                 done.result_text
@@ -364,6 +375,7 @@ impl WarmClaudeClient {
         if let Some(turn) = self.history.lock().await.last_mut() {
             turn.1 = Some(text.clone());
         }
+        *self.answered.lock().await = Some((clean_model.to_string(), req.effort));
         proc.turns_sent += 1;
         if include_sys {
             proc.last_system_prompt = req.system_prompt.clone();
@@ -457,6 +469,9 @@ pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> 
         "--strict-mcp-config".into(),
         "--disable-slash-commands".into(),
         "--no-session-persistence".into(),
+        // The user's own hooks and settings would run on every step. Signing in does not need them.
+        "--setting-sources".into(),
+        "".into(),
         "--system-prompt".into(),
         compact_base_prompt(),
         "--effort".into(),
@@ -582,6 +597,8 @@ mod tests {
         assert!(args.contains(&"--input-format".to_string()));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
+        let sources = args.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(args[sources + 1], "", "the user's hooks must not run on every step");
         assert!(args.contains(&"xhigh".to_string()));
         assert!(args.contains(&"claude-sonnet-5-6".to_string()));
 
@@ -673,6 +690,8 @@ for line in sys.stdin:
         assert!(r2.raw_text.contains("img=False"), "r2={}", r2.raw_text);
         assert!(r2.raw_text.contains("sys=False"), "r2={}", r2.raw_text);
         assert_eq!(r2.thoughts, "t2");
+        assert!(client.has_answered("claude-sonnet-5-6", ReasoningEffort::Low).await);
+        assert!(!client.has_answered("claude-haiku-5-5", ReasoningEffort::Low).await);
 
         // Verify live deltas streamed through the channel
         let mut got_thought = false;
