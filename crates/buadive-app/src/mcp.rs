@@ -231,7 +231,7 @@ async fn dispatch_tool_call(
                 })
                 .await
                 .unwrap_or(crate::confirm::ConfirmOutcome::Denied);
-                if outcome == crate::confirm::ConfirmOutcome::Denied {
+                if matches!(outcome, crate::confirm::ConfirmOutcome::Denied | crate::confirm::ConfirmOutcome::Talking) {
                     return tool_text_result(
                         format!("Blocked: consequential MCP action '{tool}' denied by user."),
                         true,

@@ -9,6 +9,27 @@ pub struct PlannedStep {
     pub args: Value,
 }
 
+/// What the job still needs from the user before it can go on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Need {
+    #[default]
+    Nothing,
+    /// An answer in words.
+    Answer,
+    /// Something only they may do on the screen, such as entering a PIN.
+    Screen,
+}
+
+impl Need {
+    pub fn of(value: &Value) -> Self {
+        match value.get("need").and_then(|v| v.as_str()).map(str::trim) {
+            Some("answer") => Self::Answer,
+            Some("screen") => Self::Screen,
+            _ => Self::Nothing,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentDecision {
     Steps {
@@ -20,6 +41,7 @@ pub enum AgentDecision {
         summary: String,
         /// It only confirms something the user can already see.
         quiet: bool,
+        need: Need,
     },
 }
 
@@ -212,6 +234,10 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         .filter(|s| !s.is_empty());
 
     let quiet = is_quiet(val) || obj.get("args").is_some_and(is_quiet);
+    let need = match Need::of(val) {
+        Need::Nothing => obj.get("args").map(Need::of).unwrap_or_default(),
+        need => need,
+    };
 
     // Batch multi-action steps: {"steps": [{"tool": "...", "args": {...}}, ...]}
     if let Some(arr) = obj.get("steps").or_else(|| obj.get("actions")).and_then(|v| v.as_array()) {
@@ -229,6 +255,12 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                             args.insert("quiet".into(), Value::Bool(true));
                         }
                     }
+                    if tool.trim() == "done" && args.get("need").is_none()
+                        && let Some(need) = item.get("need").or_else(|| obj.get("need"))
+                        && let Some(args) = args.as_object_mut()
+                    {
+                        args.insert("need".into(), need.clone());
+                    }
                     steps.push(PlannedStep {
                         tool: tool.trim().to_string(),
                         args,
@@ -245,7 +277,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Done")
                     .to_string();
-                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
+                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args), need: Need::of(&steps[0].args) });
             }
             return Some(AgentDecision::Steps { thought, steps });
         }
@@ -267,7 +299,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Task completed.")
                 .to_string();
-            return Some(AgentDecision::Done { thought, summary, quiet });
+            return Some(AgentDecision::Done { thought, summary, quiet, need });
         }
         let args = obj
             .get("args")
@@ -293,6 +325,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
             thought,
             summary: summary.trim().to_string(),
             quiet,
+            need,
         });
     }
 
@@ -344,7 +377,7 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
         } else if let Some(done) = obj.get("done").and_then(|v| v.as_str()) {
             steps.push(PlannedStep {
                 tool: "done".into(),
-                args: serde_json::json!({ "summary": done.trim(), "quiet": is_quiet(&val) }),
+                args: serde_json::json!({ "summary": done.trim(), "quiet": is_quiet(&val), "need": val.get("need") }),
             });
         }
     }
@@ -360,7 +393,7 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
             .and_then(|v| v.as_str())
             .unwrap_or("Done")
             .to_string();
-        return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
+        return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args), need: Need::of(&steps[0].args) });
     }
     Some(AgentDecision::Steps { thought, steps })
 }
@@ -368,6 +401,22 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_can_say_what_it_needs_from_the_user() {
+        for (raw, expected) in [
+            (r#"{"done":"Enter your PIN","need":"screen"}"#, Need::Screen),
+            (r#"{"tool":"done","args":{"summary":"Which one?","need":"answer"}}"#, Need::Answer),
+            (r#"{"steps":[{"tool":"done","args":{"summary":"Enter your PIN","need":"screen"}}]}"#, Need::Screen),
+            ("{\"thought\":\"x\"}\n{\"done\":\"Enter your PIN\",\"need\":\"screen\"}", Need::Screen),
+            (r#"{"done":"It is 42"}"#, Need::Nothing),
+        ] {
+            assert!(matches!(extract_decision(raw).unwrap(), AgentDecision::Done { need, .. } if need == expected), "{raw}");
+        }
+        let batch = r#"{"need":"screen","steps":[{"tool":"click","args":{"id":"e1"}},{"tool":"done","args":{"summary":"Enter your PIN"}}]}"#;
+        let AgentDecision::Steps { steps, .. } = extract_decision(batch).unwrap() else { panic!() };
+        assert_eq!(Need::of(&steps[1].args), Need::Screen);
+    }
 
     #[test]
     fn a_reply_can_be_marked_as_already_visible() {

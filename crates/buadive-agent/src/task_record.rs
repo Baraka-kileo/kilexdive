@@ -253,6 +253,17 @@ impl TaskRecord {
         self.remember_words(ev);
     }
 
+    /// Everything asked for in this job. The last sentence may be only "I entered it".
+    pub(crate) fn whole_request(&self) -> Option<String> {
+        let said: Vec<&str> = self
+            .source_utterances
+            .iter()
+            .map(|u| u.text.trim())
+            .filter(|text| !text.is_empty() && !crate::agenda::is_continue(text))
+            .collect();
+        (said.len() > 1).then(|| said.join(" "))
+    }
+
     /// Whether the end of this sentence was heard already.
     pub(crate) fn heard_ending(&self, ev: &SteerEvent) -> bool {
         ev.utterance.is_some()

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
 /// Older pictures are deleted.
-const KEEP: usize = 600;
+const KEEP: usize = 250;
 const EVERY: Duration = Duration::from_millis(350);
 
 struct Layer {

@@ -25,7 +25,7 @@ pub mod verify;
 pub use agenda::is_only_noise;
 pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};
 pub use executor::{ExecutedAction, ToolExecutor};
-pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
+pub use harness::{AgentHarness, AgentRunOutcome, Consent, LiveStatus, SessionTurn};
 pub use harness::build_turn_system_prompt;
 pub use prompt::system_prompt;
 pub use reply::is_receipt;

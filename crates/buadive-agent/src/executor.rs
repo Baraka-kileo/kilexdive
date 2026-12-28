@@ -52,6 +52,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "list_apps" => "Finding apps",
         "list_files" => "Listing files",
         "read_file" => "Reading file",
+        "recycle_files" => "Moving to the Recycle Bin",
         "list_windows" => "Finding windows",
         "window_control" => "Managing window",
         "focus_window" => "Switching windows",
@@ -109,9 +110,21 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
         "hotkey" | "press" | "press_key" | "keypress" | "key" => ("Pressing", arg("keys")),
         "click" | "select" | "toggle" => (action_label(tool), arg("name")),
         "clipboard_write" | "clipboard_copy_files" if args["paste"] == true => return "Pasting".into(),
+        "recycle_files" => {
+            let files = file_list(args);
+            let names: Vec<&str> = files.iter().map(|f| f.rsplit(['\\', '/']).next().unwrap_or(f)).collect();
+            return format!("Move to the Recycle Bin: {}", names.join(", "));
+        }
         _ => return action_label(tool).into(),
     };
     if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
+}
+
+fn file_list(args: &Value) -> Vec<String> {
+    let texts = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+    args.get("paths").and_then(texts)
+        .or_else(|| args.get("path").and_then(Value::as_str).map(|p| vec![p.to_owned()]))
+        .unwrap_or_default()
 }
 
 /// Hands a command for BUA Dive itself to the app and says what happens next.
@@ -591,6 +604,14 @@ impl ToolExecutor {
                 }
             }
 
+            "recycle_files" => {
+                let files = file_list(args);
+                let count = files.len();
+                let size = tokio::task::spawn_blocking(move || buadive_cursor::recycle_files(&files)).await??;
+                summary = format!("Moved {count} files to the Recycle Bin");
+                output = format!("{summary} ({} MB). The space is free only after the bin is emptied.", size / 1_048_576);
+            }
+
             "read_file" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(1500) as usize;
@@ -699,6 +720,7 @@ impl ToolExecutor {
                 // A position read from a small picture is often a few pixels off and hits the button beside
                 // it. With a name, the real control near that position is used instead.
                 let mut seen_near = None;
+                let moved;
                 if let (None, Some(at)) = (id, explicit_xy) {
                     let under = self.uia.controls_at(window, at).await.unwrap_or_default();
                     seen_near = under.iter().find(|n| name.is_some_and(|name| alike(&n.name, name))).cloned();
@@ -744,6 +766,17 @@ impl ToolExecutor {
                             .unwrap_or_else(|| "target".into())
                     });
                 summary = format!("Clicking \"{}\"", short_label(&target_label, 20));
+
+                // The page moved since it was read, as after scrolling. The same control is looked up again.
+                if let Some(node) = matched_node.filter(|n| !n.is_protected && !n.name.trim().is_empty())
+                    && let Ok(buadive_uia::TargetVerification::StaleTarget { .. }) =
+                        self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await
+                {
+                    let query = self.uia.query_controls(window, vec![node.role.clone()], Some(node.name.clone()), 12);
+                    let found = tokio::time::timeout(Duration::from_millis(900), query).await;
+                    moved = only_one_named(found.ok().and_then(Result::ok).unwrap_or_default(), node);
+                    matched_node = moved.as_ref().or(matched_node);
+                }
 
                 // Checked before the pointer moves, so that it goes where the click will be.
                 let live_center = match matched_node {
@@ -914,8 +947,14 @@ impl ToolExecutor {
                     if press_enter {
                         send_hotkey("enter")?;
                     }
+                    // Typing goes wherever the cursor is, so say where that was.
+                    let query = tokio::time::timeout(Duration::from_millis(300), self.uia.query_focused());
+                    let place = match query.await {
+                        Ok(Ok(Some(n))) if !press_enter => typed_place(&n),
+                        _ => String::new(),
+                    };
                     output = format!(
-                        "Typed {} chars{}",
+                        "Typed {} chars{}{place}",
                         text.chars().count(),
                         if press_enter { " + Enter" } else { "" }
                     );
@@ -2717,6 +2756,28 @@ fn tidy_page(text: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Said when typed text did not go into a text box.
+pub(crate) const NO_TEXT_BOX: &str = "no text box is selected";
+
+fn typed_place(focused: &UiNode) -> String {
+    match focused.role.as_str() {
+        "edit" if !focused.name.trim().is_empty() => format!(" into \"{}\"", short_label(focused.name.trim(), 40)),
+        "btn" | "link" | "tab" | "menu" | "item" | "chk" | "img" => {
+            format!(", but {NO_TEXT_BOX}. Check where it went")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The control that `old` was, read again. With two of the same name nobody can tell which one was meant.
+fn only_one_named(nodes: Vec<UiNode>, old: &UiNode) -> Option<UiNode> {
+    let name = old.name.trim();
+    let mut same = nodes.into_iter().filter(|n| {
+        n.is_enabled && !n.is_protected && !n.rect.is_empty() && n.role == old.role && n.name.trim().eq_ignore_ascii_case(name)
+    });
+    same.next().filter(|_| same.next().is_none())
 }
 
 /// The control with this name that is nearest to a position the AI read from a picture.

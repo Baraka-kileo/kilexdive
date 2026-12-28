@@ -47,6 +47,8 @@ pub use lens::{
 };
 pub use notes::{clear_notes, show_notes, wait_for_note_click, Note, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
 pub use overlay::{pointer_position, CursorAnimator, CursorState, Shape};
+mod recycle;
+pub use recycle::recycle_files;
 pub use record::{record_layer, record_layer_gone};
 pub use panel::active_monitor;
 pub use screenshot::{

@@ -897,8 +897,12 @@ fn run_continuous_listening(
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
-                    if confirm_intercept.load(Ordering::Relaxed) {
+                    let asking = confirm_intercept.load(Ordering::Relaxed);
+                    if asking {
                         *confirm_transcript.write() = last_partial.clone();
+                    }
+                    if asking && !is_talk(&last_partial) {
+                        // A short answer to the question.
                     } else if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
@@ -1020,7 +1024,11 @@ fn run_continuous_listening(
                     crate::speak::stop_speaking();
                 }
 
-                if confirm_intercept.load(Ordering::Relaxed) {
+                let asking = confirm_intercept.load(Ordering::Relaxed);
+                if asking && is_talk(&chosen_raw) {
+                    *confirm_transcript.write() = chosen_raw.clone();
+                }
+                if asking && !is_talk(&chosen_raw) {
                     if !chosen_raw.is_empty() {
                         *confirm_transcript.write() = chosen_raw.clone();
                         let mut st = ui.write();
@@ -1110,6 +1118,11 @@ fn run_continuous_listening(
     }
 
     Ok(exit_reason)
+}
+
+/// More than an answer to a yes or no question: the user goes on talking about the job.
+pub fn is_talk(text: &str) -> bool {
+    text.split_whitespace().count() > 6
 }
 
 fn is_cancel_command(text: &str) -> bool {

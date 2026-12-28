@@ -61,6 +61,8 @@ pub enum ConfirmOutcome {
     Denied,
     /// Approves this action AND toggles Bypass Action Permissions ON (`confirm_dialog_enabled = false`).
     BypassAll,
+    /// The user went on talking about the job instead of answering.
+    Talking,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,12 @@ impl ConfirmRequest {
     }
 }
 
+const ANSWER_STARTS: &[&str] = &[
+    "yes", "yeah", "yep", "yup", "allow", "approve", "approved", "confirm", "confirmed", "okay", "ok", "sure", "continue",
+    "go", "do", "send", "post", "submit", "no", "nope", "nah", "deny", "denied", "cancel", "stop", "abort", "reject",
+    "don't", "never", "nevermind", "bypass", "always",
+];
+
 /// Classifies a live spoken phrase heard while the confirmation card is active.
 #[allow(dead_code)]
 pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
@@ -111,7 +119,12 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
         })
         .collect();
     let clean = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.is_empty() {
+    if clean.is_empty() || buadive_voice::is_talk(&clean) {
+        return None;
+    }
+    // "My number is ... no ..." is not an answer. An answer starts with one.
+    let first = clean.split(' ').find(|w| !matches!(*w, "um" | "uh" | "oh" | "well" | "please" | "i" | "said"));
+    if !first.is_some_and(|w| ANSWER_STARTS.contains(&w)) {
         return None;
     }
 
@@ -512,6 +525,9 @@ unsafe extern "system" fn confirm_wnd_proc(
                         if let Some(dec) = classify_voice_approval(&heard) {
                             st.outcome = Some(dec);
                             should_close = true;
+                        } else if buadive_voice::is_talk(&heard) {
+                            st.outcome = Some(ConfirmOutcome::Talking);
+                            should_close = true;
                         }
                     }
                 }
@@ -695,6 +711,8 @@ mod tests {
             assert_eq!(classify_voice_approval(bypass), Some(ConfirmOutcome::BypassAll), "{bypass}");
         }
         assert_eq!(classify_voice_approval("um let me see"), None);
+        assert_eq!(classify_voice_approval("my number is no"), None);
+        assert_eq!(classify_voice_approval("okay so my number is zero seven five nine"), None);
     }
 
     #[test]

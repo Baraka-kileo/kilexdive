@@ -16,7 +16,7 @@ use buadive_core::{
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::stream_parser::extract_checklist;
 use buadive_providers::{
-    extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, StreamParseEvent,
+    extract_decision, AgentDecision, ChatImage, Need, PlannedStep, ProviderEngine, StreamParseEvent,
     StreamingActionParser, TurnDelta, TurnRequest,
 };
 use buadive_uia::UiSnapshot;
@@ -197,6 +197,23 @@ pub struct AgentRunOutcome {
     pub total_ms: u64,
 }
 
+/// The answer to "may I do this?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Consent {
+    Yes,
+    No,
+    /// They were still talking about the job, so the new words come first.
+    Talking,
+}
+
+/// What ended the wait for something only the user can do.
+enum UsersTurn {
+    Said(SteerEvent),
+    ScreenChanged(Box<UiSnapshot>),
+    /// Stopped, or nothing happened for a long time.
+    Nothing,
+}
+
 #[derive(Clone)]
 pub struct AgentHarness {
     pub providers: ProviderEngine,
@@ -210,7 +227,7 @@ pub struct AgentHarness {
     pub lens: DiveLensStore,
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
-    pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
+    pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> Consent + Send + Sync>>,
 }
 
 impl AgentHarness {
@@ -514,7 +531,7 @@ impl AgentHarness {
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
             .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
-            .and_then(|p| goal_to_continue(&p.latest_input.text));
+            .and_then(|p| goal_to_continue(&task_record.whole_request().unwrap_or_else(|| p.latest_input.text.clone())));
         if let Some(goal) = &resumed_goal {
             input.text = goal.clone();
             input.word_count = goal.split_whitespace().count();
@@ -710,6 +727,9 @@ impl AgentHarness {
         let mut pending = resume.filter(|p| p.run_id == run_id && p.cancel_epoch == cancel_epoch)
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
+        // What the user was asked to do on the screen. The job stays open until they did it.
+        let mut waiting: Option<String> = None;
+        let mut waits = 0usize;
         let mut round = 0usize;
         let mut offline_attempts = 0u8;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
@@ -741,6 +761,61 @@ impl AgentHarness {
                 final_success = false;
                 final_summary = "Cancelled by user.".into();
                 break;
+            }
+            if let Some(ask) = waiting.take() {
+                const MAX_WAITS: usize = 8;
+                let step = offset + steps_taken;
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate, "Waiting for the user", &ask));
+                {
+                    let mut st = self.live_status.write();
+                    st.publish_reply(&ask);
+                    st.action_flash = None;
+                    st.activity = Activity::Watching;
+                }
+                waits += 1;
+                let turn = if waits > MAX_WAITS { UsersTurn::Nothing } else {
+                    self.users_turn(steer_rx, last_snap.clone(), pinned_hwnd.is_none()).await
+                };
+                match turn {
+                    UsersTurn::Said(ev) => {
+                        if self.set_aside(&input, &task_record, &ev) {
+                            waits -= 1;
+                            waiting = Some(ask);
+                            continue;
+                        }
+                        // Another request now means that they left this job.
+                        transition = agenda::route(&input, &ev).map(|change| match change {
+                            Change::Interrupt(next) => Change::Replace(next),
+                            other => other,
+                        });
+                        if transition.is_none() {
+                            let before = input.text.clone();
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut Vec::new(), &mut task_record);
+                            if same_words(&before, &input.text) && !agenda::is_continue(&ev.text) {
+                                waits -= 1;
+                                waiting = Some(ask);
+                                continue;
+                            }
+                        }
+                        if pinned_hwnd.is_none() {
+                            last_snap = self.executor.uia.snapshot_foreground(90).await.ok().or(last_snap);
+                        }
+                    }
+                    UsersTurn::ScreenChanged(now) => last_snap = Some(*now),
+                    UsersTurn::Nothing => {
+                        if self.hub.is_cancelled() { continue; }
+                        final_success = false;
+                        final_summary = ask;
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate, "Needs Input", &final_summary));
+                        break;
+                    }
+                }
+                exec_gate.note_dom_refreshed();
+                progress = Progress::default();
+                recovery_note = format!(
+                    "[USER'S TURN] You asked them: \"{ask}\". Look at the screen. If their part is done, do everything that is left of the whole job. If not, ask again with \"need\":\"screen\"."
+                );
+                continue;
             }
             if let Some(change) = transition.take() {
                 bot_game = None;
@@ -1825,8 +1900,11 @@ impl AgentHarness {
                 bot_game = None;
             }
 
-            if !continuous_mode && progress.stalled(&input.text) {
-                final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
+            let stalled = !continuous_mode && progress.stalled(&input.text);
+            if stalled && progress.try_another_way() {
+                recovery_note = "Your last turns changed nothing. Do not wait or repeat. Do it another way now, with a direct tool if there is one. If that is impossible, say what stands in the way.".into();
+            } else if stalled {
+                final_summary = "I got stuck and stopped. Say \"continue\" and I'll try another way.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                     "No progress", &final_summary));
                 break;
@@ -2620,7 +2698,7 @@ impl AgentHarness {
                 continue;
             }
             match decision {
-                AgentDecision::Done { thought, summary, quiet } => {
+                AgentDecision::Done { thought, summary, quiet, need } => {
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -2671,6 +2749,10 @@ impl AgentHarness {
                             "User just added more instruction mid-flight: \"{}\". Continue fulfilling the updated goal.",
                             st_ev.text
                         );
+                        continue;
+                    }
+                    if need == Need::Screen {
+                        waiting = Some(summary);
                         continue;
                     }
                     // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
@@ -2747,6 +2829,7 @@ impl AgentHarness {
                         continue;
                     }
                     if !self.hub.is_cancelled()
+                        && need == Need::Nothing
                         && let Some(note) = done_guard.refuse(&task_record, &summary, model_executed_actions)
                     {
                         recovery_note = note;
@@ -2796,6 +2879,7 @@ impl AgentHarness {
                         }
                     }
                     if model_executed_actions == 0
+                        && need == Need::Nothing
                         && unexecuted_done_rejects == 0
                         && !self.hub.is_cancelled()
                         && should_reject_unexecuted_done(&input.text, &summary)
@@ -2872,9 +2956,9 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    final_success = !is_clarification_or_incomplete(&summary);
-                    final_quiet = quiet && task_record.open_items().is_empty();
-                    final_summary = with_open_items(summary, &task_record);
+                    final_success = need == Need::Nothing && !is_clarification_or_incomplete(&summary);
+                    final_quiet = quiet && need == Need::Nothing && task_record.open_items().is_empty();
+                    final_summary = if need == Need::Nothing { with_open_items(summary, &task_record) } else { summary };
                     if final_success && !pending.is_empty() {
                         transition = Some(Change::Finished);
                         continue;
@@ -3095,6 +3179,7 @@ impl AgentHarness {
                     // Do NOT wrap the whole batch in BatchCursorScope: each atomic click (<2ms),
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
+                    let look_before_done = needs_a_look(&batch_steps);
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         // Never replay an action that already executed incrementally during streaming!
                         let step_seq = (idx + 1) as u64;
@@ -3164,12 +3249,20 @@ impl AgentHarness {
                                                 .map(|s| s.window.title.clone())
                                                 .unwrap_or_default();
                                             let detail = planned.args.to_string();
-                                            let approved = tokio::task::spawn_blocking(move || {
+                                            let consent = tokio::task::spawn_blocking(move || {
                                                 h(&action_lbl, &win_title, &detail)
                                             })
                                             .await
-                                            .unwrap_or(false);
-                                            if !approved {
+                                            .unwrap_or(Consent::No);
+                                            if consent == Consent::Talking {
+                                                task_record.reopen(&ticked);
+                                                recovery_note = format!(
+                                                    "\"{}\" was not done yet, only because the user was still talking. Take in their new words first. It is not refused: plan it again when everything is right.",
+                                                    crate::executor::action_caption(&planned.tool, &planned.args)
+                                                );
+                                                break;
+                                            }
+                                            if consent == Consent::No {
                                                 verification_state = VerificationState::Blocked;
                                                 final_success = false;
                                                 final_summary = format!(
@@ -3325,7 +3418,18 @@ impl AgentHarness {
                                 break;
                             }
                             let claimed = planned.args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                            let need = Need::of(&planned.args);
+                            if need == Need::Screen && !claimed.trim().is_empty() {
+                                waiting = Some(claimed.to_string());
+                                break;
+                            }
+                            // Sending, or typing that may have gone elsewhere, was planned blind. Look first.
+                            if look_before_done || batch_reports.iter().any(|r| r.contains(crate::executor::NO_TEXT_BOX)) {
+                                recovery_note = "Not done yet: look at the screen now. Is it really in the right place, and sent if they asked for that? If not, put it right. Then finish.".into();
+                                break;
+                            }
                             if !self.hub.is_cancelled()
+                                && need == Need::Nothing
                                 && let Some(note) = done_guard.refuse(&task_record, claimed, model_executed_actions)
                             {
                                 recovery_note = note;
@@ -3385,6 +3489,7 @@ impl AgentHarness {
                             // the user explicitly asked for interactive UI actions (click/scroll/type/
                             // draw/paste/copy) and the model has executed ZERO desktop actions yet.
                             if model_executed_actions == 0
+                                && need == Need::Nothing
                                 && unexecuted_done_rejects == 0
                                 && !self.hub.is_cancelled()
                                 && should_reject_unexecuted_done(&input.text, &final_summary)
@@ -3412,10 +3517,10 @@ impl AgentHarness {
                                 );
                                 break;
                             }
-                            final_success = !is_clarification_or_incomplete(&final_summary);
+                            final_success = need == Need::Nothing && !is_clarification_or_incomplete(&final_summary);
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true)
                                 && task_record.open_items().is_empty();
-                            if !is_placeholder_done(&final_summary) {
+                            if need == Need::Nothing && !is_placeholder_done(&final_summary) {
                                 final_summary = with_open_items(final_summary, &task_record);
                             }
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
@@ -4095,6 +4200,44 @@ impl AgentHarness {
         true
     }
 
+    /// Waits for the user to speak, or to do their part on the screen. Watching asks no AI.
+    async fn users_turn(
+        &self, rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>, seen: Option<UiSnapshot>, watch: bool,
+    ) -> UsersTurn {
+        const MOST: Duration = Duration::from_secs(300);
+        let end = Instant::now() + MOST;
+        let mut seen = seen;
+        let mut last: Option<UiSnapshot> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => return UsersTurn::Nothing,
+                ev = next_user_intent(rx) => return ev.map_or(UsersTurn::Nothing, UsersTurn::Said),
+                _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+            }
+            if Instant::now() >= end {
+                return UsersTurn::Nothing;
+            }
+            if !watch {
+                continue;
+            }
+            let Ok(now) = self.executor.uia.snapshot_foreground(90).await else { continue };
+            if buadive_uia::is_self_window(&now.window) {
+                continue;
+            }
+            let Some(before) = &seen else {
+                seen = Some(now);
+                continue;
+            };
+            // A page that is still loading changes again, so it must look the same twice.
+            let settled = last.as_ref().is_some_and(|l| !moved_on(l, &now));
+            if settled && moved_on(before, &now) {
+                return UsersTurn::ScreenChanged(Box::new(now));
+            }
+            last = Some(now);
+        }
+    }
+
     /// The name of what was just opened, once its window is in front. Looks for at most 1.5 seconds.
     async fn seen_in_front(&self, name: &str) -> Option<String> {
         let end = Instant::now() + Duration::from_millis(1500);
@@ -4241,6 +4384,59 @@ fn continue_note(task: &TaskRecord) -> String {
     format!(
         "[CONTINUE] The user wants the last job carried on.{left} Never repeat finished steps. Do everything that is left, to the end. If nothing is left, say so."
     )
+}
+
+/// Whether the screen shows something else: another window or page, or the password box is gone. A
+/// clock, a counter or typed characters do not count.
+fn moved_on(before: &UiSnapshot, now: &UiSnapshot) -> bool {
+    let title = |s: &UiSnapshot| s.window.title.chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    let secret = |s: &UiSnapshot| s.nodes.iter().any(|n| n.is_protected);
+    if before.window.hwnd != now.window.hwnd || title(before) != title(now) || (secret(before) && !secret(now)) {
+        return true;
+    }
+    let names = |s: &UiSnapshot| -> std::collections::HashSet<String> {
+        s.nodes.iter().map(|n| n.name.trim().to_lowercase()).filter(|n| !n.is_empty()).collect()
+    };
+    let (a, b) = (names(before), names(now));
+    let fewest = a.len().min(b.len());
+    fewest >= 6 && a.intersection(&b).count() * 5 < fewest * 2
+}
+
+/// A plan that sends, pays, deletes or pastes cannot know yet that it worked.
+fn needs_a_look(steps: &[PlannedStep]) -> bool {
+    steps.iter().any(|s| {
+        // The bin command checks its own result.
+        (s.tool != "recycle_files" && buadive_providers::is_consequential_step(&s.tool, &s.args))
+            || (s.tool == "hotkey"
+                && s.args.get("keys").and_then(|v| v.as_str()).is_some_and(|k| matches!(k.to_lowercase().as_str(), "ctrl+v" | "cmd+v")))
+    })
+}
+
+#[test]
+fn the_users_part_is_noticed_and_small_changes_are_not() {
+    let page = |title: &str, names: &[&str], secret: bool| {
+        let mut s = UiSnapshot::default();
+        s.window.hwnd = 5;
+        s.window.title = title.into();
+        s.nodes = names.iter().map(|n| buadive_uia::UiNode { name: n.to_string(), ..Default::default() }).collect();
+        s.nodes[0].is_protected = secret;
+        s
+    };
+    let login = ["Password", "Log in", "Forgot password", "Email", "Help", "Language", "Terms"];
+    let home = ["Dashboard", "Buy", "Contacts", "Reports", "Settings", "Log out", "Help"];
+    let before = page("(1) Site", &login, true);
+    assert!(!moved_on(&before, &page("(2) Site", &login, true)));
+    assert!(moved_on(&before, &page("Site", &login, false)));
+    assert!(moved_on(&before, &page("Site home", &login, true)));
+    assert!(moved_on(&page("Site", &login, false), &page("Site", &home, false)));
+}
+
+#[test]
+fn sending_and_pasting_are_looked_at_before_done() {
+    let step = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
+    assert!(needs_a_look(&[step("click", serde_json::json!({"name": "Send"}))]));
+    assert!(needs_a_look(&[step("hotkey", serde_json::json!({"keys": "ctrl+v"}))]));
+    assert!(!needs_a_look(&[step("click", serde_json::json!({"name": "Play"}))]));
 }
 
 /// Refuses "done" while parts of the job are open, so one sentence gets the whole job done.
@@ -4778,7 +4974,7 @@ fn format_session_memory_block(
     }
 
     if !prior_history.is_empty() {
-        out.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
+        out.push_str("[PRIOR TURNS IN THIS SESSION] (only background: \"it\" and \"that\" mean the newest, and an older job is over unless they name it):\n");
         for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
             out.push_str(&format!(
                 "{}. User: \"{}\" -> {}\n",
@@ -5098,6 +5294,7 @@ fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
 struct Progress {
     goal: String,
     idle: usize,
+    warned: bool,
     recent: std::collections::VecDeque<u64>,
 }
 
@@ -5106,10 +5303,21 @@ impl Progress {
         if self.goal != goal {
             self.goal = goal.into();
             self.idle = 0;
+            self.warned = false;
             self.recent.clear();
         }
         self.idle += 1;
         self.idle > 3
+    }
+
+    /// Once per request, being stuck asks for another way instead of ending the job.
+    fn try_another_way(&mut self) -> bool {
+        if self.warned {
+            return false;
+        }
+        self.warned = true;
+        self.idle = 1;
+        true
     }
 
     fn observe(&mut self, action: &PlannedStep, changed: bool) {
@@ -5139,6 +5347,8 @@ fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
         progress.observe(&PlannedStep { tool:"inspect".into(), args:serde_json::json!({}) }, false);
     }
     assert!(progress.stalled("organize"));
+    assert!(progress.try_another_way() && !progress.stalled("organize"));
+    assert!(!progress.try_another_way());
     assert!(!progress.stalled("new request"));
 }
 

@@ -391,7 +391,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_confirm_handler(move |action, target, detail| {
             // Respect live config toggle even if flipped mid-run via "Bypass all"
             if !confirm_cfg.read().confirm_dialog_enabled {
-                return true;
+                return buadive_agent::Consent::Yes;
             }
             match confirm::request_human_confirmation_live(
                 &confirm::ConfirmRequest {
@@ -402,14 +402,15 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
             ) {
-                confirm::ConfirmOutcome::Approved => true,
+                confirm::ConfirmOutcome::Approved => buadive_agent::Consent::Yes,
                 confirm::ConfirmOutcome::BypassAll => {
                     let mut c = confirm_cfg.write();
                     c.confirm_dialog_enabled = false;
                     let _ = c.save();
-                    true
+                    buadive_agent::Consent::Yes
                 }
-                confirm::ConfirmOutcome::Denied => false,
+                confirm::ConfirmOutcome::Denied => buadive_agent::Consent::No,
+                confirm::ConfirmOutcome::Talking => buadive_agent::Consent::Talking,
             }
         });
     if let Some(ref w) = watcher {

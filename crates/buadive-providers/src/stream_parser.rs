@@ -558,6 +558,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "open_path"
             | "list_files"
             | "read_file"
+            | "recycle_files"
             | "list_windows"
             | "window_control"
             | "focus_window"
@@ -671,6 +672,7 @@ pub fn is_navigation_tool(tool: &str) -> bool {
 /// requires explicit authorization and NEVER auto-retries them!
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     match tool {
+        "recycle_files" => true,
         "click" => {
             let name = args
                 .get("name")

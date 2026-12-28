@@ -17,7 +17,7 @@ mod speakers;
 pub mod steerer;
 pub mod vad;
 
-pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
+pub use capture::{is_talk, list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
 #[cfg(target_os = "macos")]
 pub use echo::show_microphone_modes;

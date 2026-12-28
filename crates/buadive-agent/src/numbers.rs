@@ -135,6 +135,8 @@ pub struct NumberOverlayStore {
     inner: Mutex<Option<(isize, Instant, Vec<SomCandidate>)>>,
     /// The part of the screen in the picture that the planner saw last, and the size of that picture.
     picture: Mutex<Option<([i32; 4], [u32; 2])>>,
+    /// The one before it. Planners sometimes answer with a position from that one.
+    earlier: Mutex<Option<([i32; 4], [u32; 2])>>,
 }
 
 impl NumberOverlayStore {
@@ -147,10 +149,14 @@ impl NumberOverlayStore {
     }
 
     pub fn set_picture(&self, shot: &buadive_cursor::ScreenshotResult) {
-        *self.picture.lock() = Some((
+        let now = (
             [shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height],
             [shot.img_width.max(1), shot.img_height.max(1)],
-        ));
+        );
+        let last = self.picture.lock().replace(now);
+        if last != Some(now) {
+            *self.earlier.lock() = last;
+        }
     }
 
     /// Turns `px`, a position in the last picture, into the `x` and `y` on the screen. Planners make
@@ -169,6 +175,11 @@ impl NumberOverlayStore {
         let Some(([left, top, width, height], [w, h])) = *self.picture.lock() else {
             anyhow::bail!("There is no picture yet for px. Use an id, or take a screenshot first.");
         };
+        // Too far out for the last picture, but it fits the bigger one of the same place before it.
+        let bigger = self.earlier.lock().filter(|(area, [bw, bh])| {
+            *area == [left, top, width, height] && (ix > w as f64 || iy > h as f64) && ix <= *bw as f64 && iy <= *bh as f64
+        });
+        let [w, h] = bigger.map_or([w, h], |(_, size)| size);
         anyhow::ensure!(
             ix >= 0. && iy >= 0. && ix <= w as f64 && iy <= h as f64,
             "px ({ix},{iy}) is outside the last picture, which is {w}x{h}."
