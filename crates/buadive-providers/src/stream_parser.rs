@@ -40,6 +40,7 @@ pub struct StreamingActionParser {
     mode: StreamMode,
     scan_pos: usize,
     in_steps_array: bool,
+    steps_closed: bool,
     last_seq: u64,
     next_implicit_seq: u64,
     terminal_seen: bool,
@@ -60,6 +61,7 @@ impl StreamingActionParser {
             mode: StreamMode::Undecided,
             scan_pos: 0,
             in_steps_array: false,
+            steps_closed: false,
             last_seq: 0,
             next_implicit_seq: 1,
             terminal_seen: false,
@@ -82,6 +84,10 @@ impl StreamingActionParser {
             return Vec::new();
         }
         if self.terminal_seen {
+            // The envelope may go on after its steps, as in `],"finished":[1]}`.
+            if self.mode == StreamMode::EnvelopeSteps {
+                return Vec::new();
+            }
             if !chunk.trim().is_empty() && !matches!(chunk.trim(), "}" | "]}" | "```") {
                 self.failed = true;
                 return vec![StreamParseEvent::Rejected {
@@ -250,6 +256,9 @@ impl StreamingActionParser {
     }
 
     fn drain_envelope_steps(&mut self, out: &mut Vec<StreamParseEvent>) {
+        if self.steps_closed {
+            return;
+        }
         // Emit public thought once complete before steps begin
         if !self.thought_emitted {
             if let Some(th) = extract_thought_field(&self.buffer) {
@@ -284,6 +293,7 @@ impl StreamingActionParser {
             }
             if rest.starts_with(']') {
                 self.scan_pos += 1;
+                self.steps_closed = true;
                 break;
             }
             if !rest.starts_with('{') {
@@ -349,6 +359,11 @@ impl StreamingActionParser {
             }
         }
 
+        // A checklist-only record is read by `extract_checklist` once the answer is complete.
+        if !has_action_key && (obj.contains_key("todo") || obj.contains_key("finished")) {
+            return;
+        }
+
         // Validate optional explicit `seq` strictly increases
         let seq = if let Some(seq_val) = obj.get("seq") {
             let Some(s) = seq_val.as_u64() else {
@@ -399,6 +414,8 @@ impl StreamingActionParser {
             map.remove("op");
             map.remove("seq");
             map.remove("thought");
+            map.remove("todo");
+            map.remove("finished");
             let args = if let Some(nested) = map.remove("args") {
                 nested
             } else {
@@ -444,6 +461,74 @@ impl StreamingActionParser {
             is_consequential,
         }));
     }
+}
+
+/// The checklist part of an answer: `"todo":["..."]` and `"finished":[1,2]` (counted from 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChecklistUpdate {
+    pub todo: Option<Vec<String>>,
+    pub finished: Vec<usize>,
+}
+
+/// Reads the checklist from a complete answer. Anything missing or malformed is ignored.
+pub fn extract_checklist(raw: &str) -> ChecklistUpdate {
+    let mut update = ChecklistUpdate::default();
+    if !raw.contains("\"todo\"") && !raw.contains("\"finished\"") {
+        return update;
+    }
+    let mut rest = raw;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start..];
+        let Some(end) = find_complete_json_object(rest) else {
+            break;
+        };
+        match serde_json::from_str::<Value>(&rest[..=end]) {
+            Ok(value) => {
+                read_checklist(&value, &mut update);
+                // Some models put it inside the arguments of the last `done` step.
+                if let Some(args) = value.get("args") {
+                    read_checklist(args, &mut update);
+                }
+                let last_step = value.get("steps").and_then(|v| v.as_array()).and_then(|steps| steps.last());
+                if let Some(args) = last_step.and_then(|step| step.get("args")) {
+                    read_checklist(args, &mut update);
+                }
+                rest = &rest[end + 1..];
+            }
+            // A brace in prose: look further inside.
+            Err(_) => rest = &rest[1..],
+        }
+    }
+    update
+}
+
+fn read_checklist(value: &Value, update: &mut ChecklistUpdate) {
+    if let Some(list) = value.get("todo").and_then(|v| v.as_array()) {
+        let items: Vec<String> = list
+            .iter()
+            .filter_map(|item| item.as_str().or_else(|| item.get("text").and_then(|t| t.as_str())))
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !items.is_empty() {
+            update.todo = Some(items);
+        }
+    }
+    match value.get("finished") {
+        Some(Value::Array(list)) => update.finished.extend(list.iter().filter_map(item_number)),
+        Some(single) => update.finished.extend(item_number(single)),
+        None => {}
+    }
+}
+
+/// `2`, `"2"` and `"2."` all mean the second item.
+fn item_number(value: &Value) -> Option<usize> {
+    let number = match value {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().trim_end_matches('.').parse::<u64>().ok()?,
+        _ => return None,
+    };
+    usize::try_from(number).ok().filter(|n| *n > 0)
 }
 
 fn normalize_op(tool: &str, mut args: Value) -> (String, Value) {
@@ -775,6 +860,39 @@ mod tests {
         assert!(matches!(done.as_slice(), [StreamParseEvent::Done { .. }]));
         let prose = p3.push_chunk("Hope that helps!");
         assert!(matches!(prose.as_slice(), [StreamParseEvent::Rejected { .. }]));
+    }
+
+    #[test]
+    fn checklist_is_read_leniently_from_every_answer_shape() {
+        let update = extract_checklist(r#"{"thought":"Start","todo":["find a hotel"," ","mail Ana"],"steps":[{"tool":"inspect","args":{}}],"finished":[1,"2.",0,null]}"#);
+        assert_eq!(update.todo, Some(vec!["find a hotel".to_string(), "mail Ana".to_string()]));
+        assert_eq!(update.finished, vec![1, 2]);
+        let fenced = extract_checklist("Sure {ok}\n```json\n{\"finished\":2,\"done\":\"Both sent\"}\n```");
+        assert_eq!((fenced.todo, fenced.finished), (None, vec![2]));
+        let lines = extract_checklist("{\"todo\":[\"a\",\"b\"]}\n{\"tool\":\"done\",\"args\":{\"summary\":\"x\",\"finished\":[1]}}");
+        assert_eq!((lines.todo.map(|t| t.len()), lines.finished), (Some(2), vec![1]));
+        for bad in [r#"{"todo":"later","finished":{"a":1},"done":"x"}"#, r#"{"todo":[],"finished":[-1,1.5]}"#, r#"{"todo":["a""#, "no json"] {
+            assert_eq!(extract_checklist(bad), ChecklistUpdate::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_checklist_does_not_disturb_streamed_steps() {
+        let mut parser = StreamingActionParser::new();
+        let mut events = parser.push_chunk(r#"{"thought":"Go","todo":["open it","read it"],"#);
+        events.extend(parser.push_chunk(r#""steps":[{"tool":"open_app","args":{"app":"calc"}}]"#));
+        events.extend(parser.push_chunk(r#","finished":[1]}"#));
+        events.extend(parser.finish());
+        assert!(events.iter().any(|e| matches!(e, StreamParseEvent::Action(a) if a.step.tool == "open_app")));
+        assert!(!parser.has_failed(), "{events:?}");
+
+        let mut ended = StreamingActionParser::new();
+        ended.push_chunk(r#"{"steps":[{"tool":"done","args":{"summary":"ok"}}"#);
+        assert!(ended.push_chunk(r#"],"finished":[1,2]}"#).is_empty() && !ended.has_failed());
+
+        let mut lines = StreamingActionParser::new();
+        let events = lines.push_chunk("{\"todo\":[\"a\"],\"seq\":1}\n{\"seq\":2,\"op\":\"open_app\",\"app\":\"calc\",\"finished\":[1]}\n");
+        assert!(matches!(events.as_slice(), [StreamParseEvent::Action(a)] if a.step.args == serde_json::json!({"app": "calc"})));
     }
 
     #[test]

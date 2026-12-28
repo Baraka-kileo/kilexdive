@@ -1,5 +1,5 @@
 //! Only user events can change the stack. Each paused goal owns its progress and verification state.
-use crate::task_record::{CommittedEffect, UtteranceRecord};
+use crate::task_record::{CommittedEffect, TodoItem, UtteranceRecord};
 use buadive_core::{SteerEvent, SteerSource};
 use buadive_uia::WindowInfo;
 
@@ -17,6 +17,7 @@ pub(crate) struct Paused {
     pub said: Vec<UtteranceRecord>,
     pub done: Vec<CommittedEffect>,
     pub left: Vec<String>,
+    pub todo: Vec<TodoItem>,
 }
 
 #[derive(Debug)]
@@ -73,6 +74,11 @@ const FILLER_LEADS: &[&str] = &["okay", "ok", "alright", "please", "uh", "um", "
 const NEW_JOB_OPENERS: &[&str] = &[
     "new task", "next task", "another thing", "another task", "something else", "separately", "in the meantime",
     "meanwhile", "while that", "while that's", "while you do", "while you're doing", "while you are doing",
+];
+
+/// Polite words in front of a command.
+const COMMAND_LEADS: &[&str] = &[
+    "okay", "ok", "please", "so", "well", "hey", "can you", "could you", "will you", "would you", "just",
 ];
 
 /// Verbs that start a job of their own. Verbs such as "click", "play", "search" and "scroll" are
@@ -278,10 +284,7 @@ fn opens_new_job(text: &str) -> bool {
 
 /// A whole command that does not lean on the running job. Anything doubtful is not one.
 fn complete_new_command(text: &str, typed: bool) -> bool {
-    let text = without_leads(
-        text,
-        &["okay", "ok", "please", "so", "well", "hey", "can you", "could you", "will you", "would you", "just"],
-    );
+    let text = without_leads(text, COMMAND_LEADS);
     if unfinished_request(text) {
         return false;
     }
@@ -317,6 +320,38 @@ pub(crate) fn starts_new_job(ev: &SteerEvent) -> bool {
     let text = to_matchable(&ev.text);
     let typed = matches!(ev.source, SteerSource::TextPartial | SteerSource::TextFinal);
     opens_new_job(&text) || complete_new_command(&text, typed)
+}
+
+/// Both events belong to one spoken sentence.
+fn same_sentence(a: &SteerEvent, b: &SteerEvent) -> bool {
+    a.session.is_some() && a.session == b.session && a.utterance.is_some() && a.utterance == b.utterance
+}
+
+/// The start of a spoken sentence that may turn into another job. Nothing is done with it until the
+/// sentence ends: "open my" is not enough to leave the running job, nor to change it.
+pub(crate) fn waits_for_ending(active: &SteerEvent, ev: &SteerEvent) -> bool {
+    if ev.source != SteerSource::VoicePartial
+        || ev.is_final
+        || same_sentence(active, ev)
+        || is_bare_hold(&ev.text)
+        || is_correction(&ev.text)
+        || is_continue(&ev.text)
+    {
+        return false;
+    }
+    let mut whole = ev.clone();
+    whole.is_final = true;
+    if matches!(route(active, &whole), Some(Change::Interrupt(_))) {
+        return true;
+    }
+    // The running request still misses its own ending, and this is probably it.
+    if active.session.is_some() && active.session == ev.session && unfinished_request(&active.text) {
+        return false;
+    }
+    let text = to_matchable(&ev.text);
+    let text = without_leads(without_leads(&text, FILLER_LEADS), &["and", "also"]);
+    let first = without_leads(text, COMMAND_LEADS).split_whitespace().next().unwrap_or("");
+    JOB_VERBS.contains(&first)
 }
 
 /// A finished sentence that changes the work already planned, such as "make it red" or "but don't
@@ -523,7 +558,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if ev.is_final && is_bare_hold(&ev.text) {
         return Some(Change::Interrupt(ev.clone()));
     }
-    if !active.is_final && active.session == ev.session && active.utterance == ev.utterance {
+    if same_sentence(active, ev)
+        || (!active.is_final && active.session == ev.session && active.utterance == ev.utterance)
+    {
         return None;
     }
     if text == clean(&active.text) || raw == clean(&active.text) {
@@ -532,7 +569,9 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if is_continue(&ev.text) {
         return None;
     }
-    if opens_new_job(text) {
+    // Half a sentence never switches jobs. See `waits_for_ending`.
+    let unfinished_voice = ev.source == SteerSource::VoicePartial && !ev.is_final;
+    if opens_new_job(text) && !unfinished_voice {
         return Some(Change::Interrupt(ev.clone()));
     }
     // "use blue instead" changes one part. Replacing the goal would lose the rest of the request.
@@ -574,6 +613,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         if ["open ", "launch ", "switch to ", "look up ", "search for "]
             .iter()
             .any(|prefix| rest.starts_with(prefix))
+            && !unfinished_voice
         {
             return Some(Change::Interrupt(ev.clone()));
         }
@@ -618,7 +658,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return None;
     }
     let typed = matches!(ev.source, SteerSource::TextPartial | SteerSource::TextFinal);
-    if complete_new_command(text, typed) {
+    if complete_new_command(text, typed) && !unfinished_voice {
         return Some(Change::Interrupt(ev.clone()));
     }
     // When unsure it is the same job: a pause, a fragment or the next step.
@@ -640,7 +680,9 @@ mod tests {
         let part = SteerEvent::voice_partial("open my file", "open my file", 3)
             .in_session(8)
             .in_utterance(2);
-        assert!(matches!(route(&first, &part), Some(Change::Interrupt(_))));
+        // Half a sentence does not switch jobs. Its ending does.
+        assert!(route(&first, &part).is_none() && waits_for_ending(&first, &part));
+        assert!(matches!(route(&first, &voice(2, "open my file explorer")), Some(Change::Interrupt(_))));
         assert!(route(&part, &voice(2, "open my file explorer")).is_none());
         assert!(route(&first, &voice(2, "and add a chimney")).is_none());
         assert!(matches!(
@@ -871,6 +913,27 @@ mod tests {
         // The words after a bare opener belong to it.
         assert!(route(&voice(1, "New task."), &voice(2, "open my email")).is_none());
         assert!(route(&voice(1, "build the report"), &voice(2, "while you're at it, make it shorter")).is_none());
+    }
+
+    #[test]
+    fn half_heard_commands_wait_for_the_end_of_the_sentence() {
+        let first = voice(1, "draw a house");
+        let part = |s: &str| SteerEvent::voice_partial(s, s, s.split_whitespace().count()).in_session(8).in_utterance(2);
+        for said in ["open Calculator", "can you check the", "Okay, also open Blender", "in the meantime find", "launch my mail"] {
+            assert!(route(&first, &part(said)).is_none() && waits_for_ending(&first, &part(said)), "{said}");
+        }
+        for said in ["make it red", "and add a chimney", "with a blue door", "no, open Notepad", "scratch that", "stop", "wait"] {
+            assert!(!waits_for_ending(&first, &part(said)), "{said}");
+        }
+        // Stop and discard act at once, even half-heard.
+        assert!(matches!(route(&first, &part("stop")), Some(Change::Stop)));
+        assert!(matches!(route(&first, &part("scratch that")), Some(Change::Discard)));
+        // Typed text and finished speech never wait, nor does the ending of an unfinished request.
+        assert!(!waits_for_ending(&first, &voice(2, "open Calculator")));
+        assert!(!waits_for_ending(&first, &SteerEvent::text_partial("open Calculator", "open Calculator", 2)));
+        assert!(!waits_for_ending(&voice(1, "can you"), &part("open Calculator")));
+        // More words of a sentence that already became the job extend it.
+        assert!(route(&voice(2, "open Calculator"), &voice(2, "open Calculator and add two numbers")).is_none());
     }
 
     #[test]
