@@ -15,6 +15,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [04. Do not wipe the request on "actually"](tasks/04-do-not-wipe-the-request-on-actually.md) (S, after 01)
 - [ ] [05. Send your exact words with every step](tasks/05-send-your-exact-words-with-every-step.md) (S, after 04)
 - [ ] [06. Send what is done and what is left](tasks/06-send-what-is-done-and-what-is-left.md) (S, after 05)
+- [ ] [46. Finish the whole job without "continue"](tasks/46-finish-the-whole-job.md) (M, after 06)
 - [ ] [07. Pauses do not start a new job](tasks/07-pauses-do-not-start-a-new-job.md) (M, after 04)
 - [ ] [45. "Hey, remember this"](tasks/45-remember-this.md) (M, after 07)
 - [ ] [08. Wait when the sentence is clearly not finished](tasks/08-wait-when-the-sentence-is-clearly-not-finished.md) (S, after 07)

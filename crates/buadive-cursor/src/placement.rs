@@ -61,6 +61,21 @@ pub fn link(from: Bounds, to: Bounds) -> ((i32, i32), (i32, i32)) {
     ((x0, y0), (x1, y1))
 }
 
+/// How far a note is from being clearly about its item: level beside it is best, then in line above or
+/// below it. Off a corner it could belong to something else.
+fn misaligned(own: Bounds, target: Bounds) -> i64 {
+    let beside = (own.1 + own.3 - target.1 - target.3).abs() / 2;
+    let in_line = (own.0 - target.0).abs().min((own.0 + own.2 - target.0 - target.2).abs() / 2);
+    let shares = |a: (i32, i32), b: (i32, i32)| a.1.min(b.1) - a.0.max(b.0) > 4;
+    i64::from(if shares((own.1, own.3), (target.1, target.3)) {
+        beside
+    } else if shares((own.0, own.2), (target.0, target.2)) {
+        in_line + 6
+    } else {
+        beside + 60
+    })
+}
+
 fn touches(a: Bounds, b: Bounds, gap: i32) -> bool {
     a.0 < b.2 + gap && b.0 < a.2 + gap && a.1 < b.3 + gap && b.1 < a.3 + gap
 }
@@ -148,7 +163,7 @@ impl ScreenMap {
                 }
                 let (from, to) = link(own, target);
                 let far = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32) as i64;
-                let level = i64::from((own.1 + own.3 - target.1 - target.3).abs() / 2);
+                let level = misaligned(own, target);
                 let limit = best.map_or(i64::MAX, |b| b.0);
                 let mut cost = far * 2 + level;
                 if cost >= limit {
@@ -258,6 +273,15 @@ mod tests {
         let full = screen(250, 0, |_, _| true);
         assert!(full.near((100, 100, 140, 110), 100, 20, &[]).is_some());
         assert!(full.near((0, 0, 400, 300), 100, 20, &[]).is_none());
+    }
+
+    #[test]
+    fn a_note_between_two_items_is_in_line_with_its_own() {
+        // Two cards side by side, and another item level with the space left of them.
+        let map = screen(250, 0, |x, y| (80..160).contains(&y) && ((0..90).contains(&x) || (120..200).contains(&x) || (230..310).contains(&x)));
+        let target = (230, 80, 310, 160);
+        let area = map.near(target, 60, 20, &[(310, 0, 400, 300)]).unwrap();
+        assert!(area.is_blank() && area.x as i32 + 4 >= target.0 && (area.x as i32) < target.2 - 4, "{area:?}");
     }
 
     #[test]

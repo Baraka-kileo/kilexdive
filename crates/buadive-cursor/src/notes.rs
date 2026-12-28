@@ -214,7 +214,10 @@ struct Layout {
     body: Bounds,
     /// The item with a little space around it.
     target: Bounds,
-    arrow: Option<((i32, i32), (i32, i32))>,
+    /// From the note to its item.
+    link: ((i32, i32), (i32, i32)),
+    /// A close note gets a small point, like a speech bubble, instead of an arrow.
+    close: bool,
     unit: f32,
 }
 
@@ -247,7 +250,7 @@ impl Layout {
         let body = (x, y, x + w, y + h);
         let (from, to) = link(body, target);
         let far = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32);
-        Some(Self { lines, body, target, arrow: (far > NEAR * unit).then_some((from, to)), unit })
+        Some(Self { lines, body, target, link: (from, to), close: far <= NEAR * unit, unit })
     }
 
     /// The note `time` milliseconds after it started, with the position of its top left corner.
@@ -290,7 +293,22 @@ impl Layout {
             }
         }
 
-        if let Some(((x0, y0), (x1, y1))) = self.arrow {
+        let ((x0, y0), (x1, y1)) = self.link;
+        if self.close {
+            let (fx, fy) = ((x0 - left) as f32, (y0 - top) as f32);
+            let (dx, dy) = ((x1 - x0) as f32, (y1 - y0) as f32);
+            let far = dx.hypot(dy).max(1.);
+            let (ux, uy, side) = (dx / far, dy / far, 6. * unit);
+            let mut point = PathBuilder::new();
+            point.move_to(fx + dx * boxed, fy + dy * boxed);
+            point.line_to(fx - ux * unit - uy * side, fy - uy * unit + ux * side);
+            point.line_to(fx - ux * unit + uy * side, fy - uy * unit - ux * side);
+            point.close();
+            if let Some(path) = point.finish() {
+                paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * boxed) as u8));
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else {
             let reach = step(time, 150., 120.);
             if reach > 0. {
                 let (x0, y0) = ((x0 - left) as f32, (y0 - top) as f32);
@@ -455,6 +473,7 @@ mod tests {
             }
             let (from, to) = link(layout.body, layout.target);
             assert!((to.0 - from.0).abs().max((to.1 - from.1).abs()) < 200, "{text} is far from its item");
+            assert!(from.0 == to.0 || from.1 == to.1, "{text} is off a corner of its item");
             others.push(layout.body);
             let (x, y, note) = layout.draw(WRITING).unwrap();
             page.draw_pixmap(x, y, note.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
