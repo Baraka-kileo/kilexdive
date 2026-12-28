@@ -423,12 +423,14 @@ impl WarmClaudeClient {
         LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, self.use_env).await
     }
 
-    pub async fn cancel_active_turn(&self) {
-        if let Some(proc) = self.active.lock().await.take() {
-            tokio::spawn(async move {
-                proc.shutdown().await;
-            });
-        }
+    /// Stops the answer in progress, and gives the model that a fresh process should be ready for.
+    pub async fn cancel_active_turn(&self) -> Option<(String, ReasoningEffort)> {
+        let proc = self.active.lock().await.take()?;
+        let ran = (proc.model.clone(), proc.effort);
+        tokio::spawn(async move {
+            proc.shutdown().await;
+        });
+        Some(ran)
     }
 
     pub async fn shutdown(&self) {

@@ -145,6 +145,15 @@ impl AppCatalog {
         Ok(format!("Opened URL {}", normalized))
     }
 
+    pub fn open_url_new_window(url: &str) -> Result<String> {
+        let trimmed = url.trim();
+        let normalized = if trimmed.contains("://") { trimmed.to_string() } else { format!("https://{trimmed}") };
+        if platform::open_window(&normalized)? {
+            return Ok(format!("Opened {normalized} in a new window"));
+        }
+        Self::open_url(&normalized)
+    }
+
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
     /// Edge `--inprivate`, or Firefox `-private-window`) — ideal for clean sessions or daily web
     /// games already completed in the user's primary browser.

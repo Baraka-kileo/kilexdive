@@ -666,8 +666,15 @@ impl ProviderEngine {
         }
         if matches!(kind, ProviderKind::Claude) {
             let client = self.warm_claude.lock().await.get(&self.account).cloned();
-            if let Some(c) = client {
-                c.cancel_active_turn().await;
+            if let Some(c) = client
+                && let Some((model, effort)) = c.cancel_active_turn().await
+            {
+                // Starting it costs over a second, which the user's next words should not wait for.
+                tokio::spawn(async move {
+                    if let Err(e) = c.prewarm_session(&model, effort).await {
+                        tracing::debug!("Could not start the next Claude process: {e:#}");
+                    }
+                });
             }
             self.cli_cancel.notify_waiters();
             return;

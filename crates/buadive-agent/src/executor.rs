@@ -271,6 +271,11 @@ impl ToolExecutor {
                 _ => {}
             }
         }
+        let place = place_of(tool, args);
+        let windows_before: Vec<isize> = match place {
+            Some(_) => self.uia.list_windows().await.unwrap_or_default().iter().map(|w| w.hwnd).collect(),
+            None => Vec::new(),
+        };
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -283,7 +288,7 @@ impl ToolExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
-                let reused_tab = if !incognito {
+                let reused_tab = if !incognito && place.is_none() {
                     if let Some(site_key) = reusable_tab_query_for_url(url, args) {
                         self.try_activate_existing_tab(&site_key, Some(url)).await
                     } else {
@@ -309,10 +314,12 @@ impl ToolExecutor {
                     };
                     output = if incognito {
                         AppCatalog::open_url_incognito(url)?
+                    } else if place.is_some() {
+                        AppCatalog::open_url_new_window(url)?
                     } else {
                         AppCatalog::open_url(url)?
                     };
-                    if observe_after {
+                    if observe_after && place.is_none() {
                         // Wait briefly until the browser opens/switches to the new window or tab
                         let wait_ms = if incognito { 2200 } else { 1200 };
                         let deadline = Instant::now() + Duration::from_millis(wait_ms);
@@ -494,7 +501,8 @@ impl ToolExecutor {
                     summary = format!("Opening {}", short_label(app, 22));
                     output = self.apps.launch_app(app, extra_args)?;
                     if observe_after {
-                        let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
+                        // A window that gets a place is waited for below.
+                        let wait_budget_ms = if place.is_some() { 0 } else if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
                         let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
                         let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
                         while Instant::now() < deadline {
@@ -658,6 +666,8 @@ impl ToolExecutor {
                         "maximize" => WindowAction::Maximize,
                         "restore" => WindowAction::Restore,
                         "close" => WindowAction::Close,
+                        "left" => WindowAction::Left,
+                        "right" => WindowAction::Right,
                         _ => WindowAction::Focus,
                     };
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
@@ -2001,6 +2011,33 @@ impl ToolExecutor {
             }
         }
 
+        if let Some(place) = place {
+            let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+            let patience = Duration::from_millis(if is_slow_launch_app(&app) { 6000 } else { 3000 });
+            let mut found = None;
+            while found.is_none() && started.elapsed() < patience {
+                if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                    break;
+                }
+                let windows = self.uia.list_windows().await.unwrap_or_default();
+                let theirs = |w: &&buadive_uia::WindowInfo| !buadive_uia::is_self_window(w) && !w.title.is_empty();
+                let new = windows.iter().filter(theirs).find(|w| !windows_before.contains(&w.hwnd));
+                // An app with a single window, or a browser that takes no flag, uses the one it had.
+                let late = started.elapsed() > Duration::from_millis(1500);
+                found = new.or_else(|| windows.iter().filter(theirs).find(|w| late && w.is_foreground)).map(|w| w.hwnd);
+                if found.is_none() {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+            match found {
+                Some(hwnd) => {
+                    manage_window_hwnd(hwnd, place)?;
+                    output += &format!(" Its window is in place: {}.", args["place"].as_str().unwrap_or(""));
+                }
+                None => output += " Its window did not appear in time, so it was not put in place.",
+            }
+        }
+
         let new_snapshot = if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
@@ -2071,7 +2108,7 @@ impl ToolExecutor {
         } else if need_dom_refresh && observe_after {
             // Pure-Rust temporal CV transition watcher: exits the INSTANT the new screen state
             // paints and stabilizes instead of sleeping fixed multi-second delays!
-            let cv_report = if let Some(base) = cv_baseline {
+            let cv_report = if let Some(base) = cv_baseline.filter(|_| place.is_none()) {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (750, 380, 24),
                     "window_control" | "focus_window" => (180, 140, 20),
@@ -2628,6 +2665,19 @@ async fn paste_long_text(text: &str) -> Result<bool> {
         let _ = clipboard_write_text(&before);
     }
     Ok(true)
+}
+
+/// Where a site or app should open, when the plan says so.
+fn place_of(tool: &str, args: &Value) -> Option<WindowAction> {
+    if !matches!(tool, "open_url" | "open_app") {
+        return None;
+    }
+    match args.get("place")?.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(WindowAction::Left),
+        "right" => Some(WindowAction::Right),
+        "full" => Some(WindowAction::Maximize),
+        _ => None,
+    }
 }
 
 /// Page text without the empty lines and the repeated spaces between its parts.
@@ -3862,6 +3912,14 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn sites_and_apps_can_open_in_place() {
+        assert_eq!(place_of("open_url", &serde_json::json!({"url": "a.com", "place": "Left"})), Some(WindowAction::Left));
+        assert_eq!(place_of("open_app", &serde_json::json!({"app": "x", "place": "full"})), Some(WindowAction::Maximize));
+        assert_eq!(place_of("open_url", &serde_json::json!({"url": "a.com"})), None);
+        assert_eq!(place_of("click", &serde_json::json!({"place": "left"})), None);
     }
 
     #[test]

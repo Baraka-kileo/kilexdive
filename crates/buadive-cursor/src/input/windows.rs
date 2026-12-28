@@ -3,7 +3,9 @@ use super::*;
 use anyhow::{anyhow, Result};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -1095,6 +1097,23 @@ pub fn foreground_window_rect() -> Option<(isize, i32, i32, i32, i32)> {
     }
 }
 
+/// Left, top, width and height of one half of a screen. Windows draws an invisible edge of about 7
+/// pixels around a window, so it reaches that far over each side.
+fn half_of(screen: RECT, right: bool) -> (i32, i32, i32, i32) {
+    const EDGE: i32 = 7;
+    let half = (screen.right - screen.left) / 2;
+    let x = if right { screen.left + half } else { screen.left };
+    (x - EDGE, screen.top, half + 2 * EDGE, screen.bottom - screen.top + EDGE)
+}
+
+#[test]
+fn halves_fill_the_screen() {
+    let screen = RECT { left: 1366, top: 0, right: 3286, bottom: 1040 };
+    let (left, right) = (half_of(screen, false), half_of(screen, true));
+    assert_eq!((left.0 + 7, left.0 + left.2 - 7), (1366, 2326));
+    assert_eq!((right.0 + 7, right.0 + right.2 - 7), (2326, 3286));
+}
+
 pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     if hwnd.0.is_null() {
@@ -1102,6 +1121,17 @@ pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
     }
     unsafe {
         match action {
+            WindowAction::Left | WindowAction::Right => {
+                let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+                    return Err(anyhow!("the window's screen was not found"));
+                }
+                // A maximized window ignores a new place.
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let (x, y, w, h) = half_of(info.rcWork, action == WindowAction::Right);
+                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW)?;
+                let _ = SetForegroundWindow(hwnd);
+            }
             WindowAction::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }

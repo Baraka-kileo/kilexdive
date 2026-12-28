@@ -4,8 +4,8 @@ use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use windows::core::PCWSTR;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{AssocQueryStringW, ShellExecuteW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 /// Instant apps and aliases.
@@ -112,6 +112,30 @@ pub(super) fn alias(query: &str) -> Option<&'static str> {
         "vscode" | "vs code" | "visual studio code" => Some("code"),
         _ => None,
     }
+}
+
+fn default_browser() -> Option<PathBuf> {
+    let mut path = [0u16; 520];
+    let mut length = path.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, w!("https"), w!("open"),
+            PWSTR(path.as_mut_ptr()), &mut length)
+    };
+    let end = path.iter().position(|&c| c == 0)?;
+    (found.is_ok() && end > 0).then(|| PathBuf::from(String::from_utf16_lossy(&path[..end])))
+}
+
+/// Opens the address in a new window of the default browser. False if it is not a known browser.
+pub(super) fn open_window(url: &str) -> Result<bool> {
+    let Some(exe) = default_browser() else { return Ok(false) };
+    let name = exe.file_stem().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let flag = match name.as_str() {
+        "firefox" => "-new-window",
+        "chrome" | "msedge" | "brave" | "vivaldi" | "opera" => "--new-window",
+        _ => return Ok(false),
+    };
+    Command::new(&exe).arg(flag).arg(url).spawn().with_context(|| format!("failed to open {}", exe.display()))?;
+    Ok(true)
 }
 
 pub(super) fn open_private(normalized: &str) -> Result<Option<&'static str>> {

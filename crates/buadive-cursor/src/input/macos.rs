@@ -680,12 +680,17 @@ pub fn manage_window_hwnd(hwnd: isize, action: WindowAction) -> Result<()> {
             ax::perform(&button, "AXPress");
             return Ok(());
         }
-        WindowAction::Maximize => {
+        WindowAction::Maximize | WindowAction::Left | WindowAction::Right => {
             ax::set_flag(&window, "AXMinimized", false);
             // Fill the screen, not full-screen mode, which would move the window to its own Space.
             let rect = buadive_uia::window_info(hwnd).map(|w| w.rect).unwrap_or_default();
             let (x, y) = rect.center();
-            let (left, top, right, bottom) = crate::screenshot::usable_screen_at(x, y);
+            let (mut left, top, mut right, bottom) = crate::screenshot::usable_screen_at(x, y);
+            match action {
+                WindowAction::Left => right = (left + right) / 2,
+                WindowAction::Right => left = (left + right) / 2,
+                _ => {}
+            }
             let mut origin = point(left, top);
             let mut size = CGSize { width: (right - left) as f64, height: (bottom - top) as f64 };
             set_geometry(&window, "AXPosition", AXValueType::CGPoint, NonNull::from(&mut origin).cast());

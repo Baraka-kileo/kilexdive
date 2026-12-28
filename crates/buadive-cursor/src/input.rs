@@ -241,6 +241,9 @@ pub enum WindowAction {
     Maximize,
     Restore,
     Close,
+    /// The left or right half of the window's screen.
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

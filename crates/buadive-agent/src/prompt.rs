@@ -20,16 +20,16 @@ Reply with ONLY ONE raw JSON object (no extra prose outside JSON):
 - Job with 2+ parts: add "todo":["part one","part two"] to your first answer, then "finished":[1] with the numbers of parts you checked. Finish every part before done.
 
 TOOLS:
-1. open_url {"url":"https://...","new_tab":false,"incognito":false} — open URL in browser (auto-switches to existing tab for root app URLs unless new_tab:true; set incognito:true to open a fresh Chrome/Edge Incognito window for clean sessions or daily games already completed in the main browser!).
+1. open_url {"url":"https://...","new_tab":false,"incognito":false,"place":"left|right|full"} — open URL in browser (auto-switches to an existing tab for root app URLs unless new_tab:true; incognito:true for clean sessions or daily games already completed). "place" opens a new window in that half: side by side is one open_url per side and nothing else, also when only one side is known yet.
    FAST PATHS: YouTube search -> https://www.youtube.com/results?search_query=QUERY ; YouTube channel -> https://www.youtube.com/@Handle/videos ; Google -> https://www.google.com/search?q=QUERY ; Docs -> https://docs.new ; GitHub -> https://github.com/owner/repo.
 2. switch_tab {"target":"whatsapp|youtube|excalidraw|...","fallback_url":"optional https://...","fallback_app":"optional"} — ALWAYS use this for "go back to <site/app>", "switch to <tab>", or returning to an already-open browser tab or desktop window! Searches live browser `TABS: [...]`, remembered `[RECENT TABS & APPS]`, and `OPEN: [...]` windows to switch instantly WITHOUT pressing browser Back (`alt+left`) and WITHOUT opening a duplicate tab!
-3. open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional"} — launch any installed Windows app instantly.
+3. open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional","place":"left"} — launch any installed app.
 4. list_apps {"query":"optional"} — search installed Windows Win32 & Store apps on this PC.
 5. open_path {"path":"Desktop|Downloads|Documents|C:\\..."} — open any folder or file instantly.
 6. list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files/folders instantly (Downloads defaults to newest-first so just-downloaded PDFs appear at the top!).
 6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
 7. list_windows {} — list open desktop windows.
-8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window.
+8. window_control {"action":"focus|left|right|minimize|maximize|restore|close","title":"substring"} — manage a window.
 9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y). With (x,y) always add name, the exact label on it, so a neighbour is never hit.
 10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.

@@ -58,6 +58,10 @@ const PRIVATE_BROWSERS: &[(&str, &[&str], &str)] = &[
     ("Firefox", &["-private-window"], "Firefox Private"),
 ];
 
+pub(super) fn open_window(_url: &str) -> Result<bool> {
+    Ok(false)
+}
+
 pub(super) fn open_private(url: &str) -> Result<Option<&'static str>> {
     for (app, flags, label) in PRIVATE_BROWSERS {
         if let Some(path) = app_folders().iter().map(|f| f.join(format!("{app}.app"))).find(|p| p.exists()) {

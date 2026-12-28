@@ -2893,7 +2893,9 @@ impl AgentHarness {
                     break;
                 }
 
-                AgentDecision::Steps { thought, steps } if steps.is_empty() => {
+                AgentDecision::Steps { thought, steps }
+                    if steps.is_empty() || (!planned_for.is_final && only_looks(&steps)) =>
+                {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
                         "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
                     if planned_for.is_final {
@@ -4324,6 +4326,21 @@ fn a_click_starts_early_only_on_something_already_named() {
     assert!(needs_whole_sentence(&half("write that the"), &step("type_text", serde_json::json!({"text": "a"})), None));
     assert!(!needs_whole_sentence(&half("read the latest"), &step("open_url", serde_json::json!({})), None));
     assert!(!needs_whole_sentence(&SteerEvent::voice_final("read the link", 3), &click("Ten tips"), None));
+}
+
+/// A plan that only reads the controls again. The next request brings them along anyway, so while the
+/// user speaks it is only a lost turn.
+fn only_looks(steps: &[PlannedStep]) -> bool {
+    steps.iter().all(|s| s.tool == "inspect" && s.args.get("text").and_then(|v| v.as_bool()) != Some(true))
+}
+
+#[test]
+fn looking_again_is_no_action() {
+    let step = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
+    let look = || step("inspect", serde_json::json!({}));
+    assert!(only_looks(&[look()]));
+    assert!(!only_looks(&[look(), step("click", serde_json::json!({"id": "e1"}))]));
+    assert!(!only_looks(&[step("inspect", serde_json::json!({"text": true}))]));
 }
 
 /// The ending of a sentence often only adds a full stop or a capital letter.
