@@ -219,7 +219,7 @@ async fn dispatch_tool_call(
                 && buadive_providers::is_consequential_step(tool, &tool_args)
             {
                 let req = crate::confirm::ConfirmRequest {
-                    action: format!("MCP · {tool}"),
+                    action: format!("Another app asks for: {}", tool.replace('_', " ")),
                     target: snap
                         .as_ref()
                         .map(|s| s.window.title.clone())

@@ -69,13 +69,7 @@ impl NetworkSnapshot {
     pub fn notch_badge(&self) -> Option<String> {
         match &self.status {
             NetworkStatus::Offline { .. } => Some("No internet".into()),
-            NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
-                if *loss_pct > 0 {
-                    Some(format!("Unstable internet · {}ms", rtt_ms))
-                } else {
-                    Some(format!("Slow internet · {}ms", rtt_ms))
-                }
-            }
+            NetworkStatus::Degraded { .. } => Some("Slow internet".into()),
             _ => None,
         }
     }
@@ -84,19 +78,9 @@ impl NetworkSnapshot {
     pub fn user_prompt(&self) -> Option<String> {
         match &self.status {
             NetworkStatus::Offline { .. } => Some(
-                "No internet connection detected. Reconnect Wi-Fi/Ethernet — local controls and Stop still work."
-                    .into(),
+                "There is no internet. Check your Wi-Fi. Stop and local controls still work.".into(),
             ),
-            NetworkStatus::Degraded { rtt_ms, loss_pct, detail } => Some(format!(
-                "Internet looks weak (~{}ms{}). Cloud model steps may stall — {}.",
-                rtt_ms,
-                if *loss_pct > 0 {
-                    format!(", {}% probe loss", loss_pct)
-                } else {
-                    String::new()
-                },
-                detail
-            )),
+            NetworkStatus::Degraded { .. } => Some("The internet is slow, so answers may take longer.".into()),
             _ => None,
         }
     }
@@ -119,17 +103,11 @@ pub enum FailureDiagnosis {
 pub fn diagnose_slow_turn(elapsed_ms: u64, model_label: &str, net: &NetworkSnapshot) -> String {
     let secs = (elapsed_ms / 1000).max(1);
     match &net.status {
-        NetworkStatus::Offline { .. } => {
-            "No internet connection · waiting for reconnect or click Stop".into()
-        }
-        NetworkStatus::Degraded { rtt_ms, .. } => {
-            format!("Weak internet ({rtt_ms}ms) · {model_label} delayed ({secs}s)")
-        }
-        NetworkStatus::Healthy { rtt_ms } => {
-            format!("Waiting on {model_label} ({secs}s · internet ok {rtt_ms}ms)")
-        }
-        NetworkStatus::Unknown => {
-            format!("Waiting for {model_label} · over {secs} seconds")
+        NetworkStatus::Offline { .. } => "No internet. I am waiting for it".into(),
+        NetworkStatus::Degraded { .. } => "The internet is slow. Still trying".into(),
+        NetworkStatus::Healthy { .. } | NetworkStatus::Unknown => {
+            tracing::debug!("{model_label} has not answered for {secs}s");
+            "Still waiting for the AI to answer".into()
         }
     }
 }
@@ -171,7 +149,7 @@ pub fn diagnose_provider_error(
     {
         return (
             FailureDiagnosis::AuthRequired,
-            format!("Sign in again or update credentials for {model_label} in Settings."),
+            format!("Please sign in to {provider_name} again in Settings."),
         );
     }
 
@@ -188,7 +166,7 @@ pub fn diagnose_provider_error(
     {
         return (
             FailureDiagnosis::InvalidModel,
-            format!("{model_label} is unavailable. Choose a working model in Settings."),
+            format!("{model_label} is not available. Choose another AI in Settings."),
         );
     }
 
@@ -226,41 +204,26 @@ pub fn diagnose_provider_error(
         return match &net.status {
             NetworkStatus::Offline { .. } => (
                 FailureDiagnosis::Offline,
-                "No internet connection. Check Wi-Fi or Ethernet and retry.".into(),
+                "There is no internet, so I stopped. Check your Wi-Fi and ask me again.".into(),
             ),
-            NetworkStatus::Degraded { rtt_ms, .. } => (
+            NetworkStatus::Degraded { .. } => (
                 FailureDiagnosis::WeakInternet,
-                format!(
-                    "Weak internet connection (~{rtt_ms}ms) interrupted {model_label}. Check Wi-Fi and retry."
-                ),
+                "The internet kept dropping, so I could not finish. Ask me again in a moment.".into(),
             ),
-            NetworkStatus::Healthy { rtt_ms } if is_timeout => (
+            _ if is_timeout => (
                 FailureDiagnosis::ProviderTimeout,
-                format!(
-                    "{model_label} timed out (internet is healthy at {rtt_ms}ms). Retry or switch models in Settings."
-                ),
+                format!("{provider_name} took too long to answer. Ask me again, or choose another AI in Settings."),
             ),
-            NetworkStatus::Healthy { rtt_ms } => (
+            _ => (
                 FailureDiagnosis::TransportError,
-                format!(
-                    "Network error reaching {provider_name} (internet is healthy at {rtt_ms}ms). Check endpoint or retry."
-                ),
-            ),
-            NetworkStatus::Unknown if is_timeout => (
-                FailureDiagnosis::ProviderTimeout,
-                "Model took too long. Check your connection or choose another model in Settings."
-                    .into(),
-            ),
-            NetworkStatus::Unknown => (
-                FailureDiagnosis::TransportError,
-                "Network connection weak or unavailable. Check your internet and retry.".into(),
+                format!("I could not reach {provider_name}. Ask me again in a moment."),
             ),
         };
     }
 
     (
         FailureDiagnosis::InvalidModel,
-        format!("{model_label} unavailable. Choose a working model in Settings."),
+        format!("{model_label} did not work. Choose another AI in Settings."),
     )
 }
 
@@ -551,14 +514,14 @@ mod tests {
         assert!(healthy.notch_badge().is_none());
 
         let slow_msg = diagnose_slow_turn(7200, "Gemini Helium", &healthy);
-        assert!(slow_msg.contains("internet ok 24ms"));
-        assert!(!slow_msg.contains("Weak internet"));
+        assert!(slow_msg.contains("waiting for the AI"));
+        assert!(!slow_msg.contains("internet"));
 
         let degraded = mon.apply_probe_outcome(&[480], 2);
         assert!(degraded.is_degraded());
-        assert!(degraded.notch_badge().unwrap().contains("480ms"));
+        assert!(degraded.notch_badge().as_deref() == Some("Slow internet"));
         let weak_msg = diagnose_slow_turn(6500, "Gemini Helium", &degraded);
-        assert!(weak_msg.contains("Weak internet (480ms)"));
+        assert!(weak_msg.contains("internet is slow"));
 
         let offline = mon.apply_probe_outcome(&[], 2);
         assert!(offline.is_offline());
@@ -598,17 +561,17 @@ mod tests {
         // Timeout with healthy internet blames provider, NOT internet
         let (kind, msg) = diagnose_provider_error("request timed out", "Gemini Helium", "Antigravity", &healthy);
         assert_eq!(kind, FailureDiagnosis::ProviderTimeout);
-        assert!(msg.contains("internet is healthy at 28ms"));
+        assert!(msg.contains("took too long") && !msg.contains("internet"));
 
         // Timeout with weak internet warns about weak internet
         let (kind, msg) = diagnose_provider_error("request timed out", "Gemini Helium", "Antigravity", &degraded);
         assert_eq!(kind, FailureDiagnosis::WeakInternet);
-        assert!(msg.contains("520ms"));
+        assert!(msg.contains("kept dropping"));
 
         // Transport failure when offline clearly reports No internet
         let (kind, msg) = diagnose_provider_error("connection refused", "Gemini Helium", "Antigravity", &offline);
         assert_eq!(kind, FailureDiagnosis::Offline);
-        assert!(msg.contains("No internet"));
+        assert!(msg.contains("no internet"));
 
         // Auth failure directs user to Settings
         let (kind, msg) = diagnose_provider_error("HTTP 401 unauthorized", "Codex", "Codex", &healthy);

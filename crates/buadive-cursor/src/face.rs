@@ -271,8 +271,9 @@ impl Face {
         }
         body.close();
         if let Some(path) = body.finish() {
-            paint.set_color(Color::from_rgba8(229, 53, 143, 255));
-            let stops = [(0., (247, 104, 176)), (0.5, (229, 53, 143)), (1., (212, 38, 128))]
+            let accent = crate::style::accent();
+            paint.set_color(crate::style::color(255));
+            let stops = [(0., accent.light), (0.5, accent.main), (1., accent.deep)]
                 .map(|(at, (r, g, b))| GradientStop::new(at, Color::from_rgba8(r, g, b, 255)));
             let (top, bottom) = (Point::from_xy(0., rise - 34.), Point::from_xy(0., rise + 34.));
             if let Some(shader) = LinearGradient::new(top, bottom, stops.to_vec(), SpreadMode::Pad, Transform::identity()) {

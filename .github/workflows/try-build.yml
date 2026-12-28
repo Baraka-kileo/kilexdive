@@ -40,7 +40,7 @@ jobs:
         with:
           persist-credentials: false
       - run: New-Item -ItemType Directory -Force pictures
-      - run: cargo test --locked -p buadive-app notch
+      - run: cargo test --locked -p buadive-app -- notch confirm
         env:
           BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\pictures
       - uses: actions/upload-artifact@v4
@@ -70,9 +70,16 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       - run: ./target/release/buadive.exe --version
+      - name: Pictures of the settings
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force pictures
+          foreach ($tab in "look", "controls", "voice", "home") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
       - uses: actions/upload-artifact@v4
         with:
           name: buadive-to-try
           if-no-files-found: error
-          path: target/release/buadive.exe
+          path: |
+            target/release/buadive.exe
+            pictures
           retention-days: 7

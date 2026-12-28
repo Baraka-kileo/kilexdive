@@ -1,11 +1,11 @@
-//! The small notch: a living face, one line of text, and only as much space as it needs.
+//! How the notch looks: a living face, one line of text, and only as much space as it needs.
 use super::*;
 use buadive_cursor::face::{Face, Mood};
 use buadive_cursor::typography::{draw_text_at, fit, measure_text};
 
 type Area = (f32, f32, f32, f32);
 
-const MAX_W: f32 = 460.;
+pub(super) const MAX_W: f32 = 460.;
 /// Width and height while nothing happens.
 pub(super) const REST: [f32; 2] = [66., 28.];
 /// Height of the first row, with the face, the text and the buttons at the right.
@@ -39,6 +39,9 @@ pub(super) struct Layout {
     output: (f32, Vec<String>),
 }
 
+/// How the label begins while it waits for the internet.
+const RETRYING: &str = "Trying again";
+
 /// What it is doing, as a face and a few words.
 fn status(rows: &NotchRows<'_>) -> (Mood, String) {
     if rows.stopped {
@@ -47,21 +50,24 @@ fn status(rows: &NotchRows<'_>) -> (Mood, String) {
     if !rows.question.is_empty() {
         return (Mood::Asking, rows.output.trim().replace('\n', " "));
     }
-    if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
+    if let Some(net) = rows.network_badge.filter(|s| rows.running && s.starts_with(RETRYING)) {
         return (Mood::Thinking, net.into());
     }
     if rows.running {
-        let thought = rows.thinking.lines().map(str::trim).find(|l| !l.is_empty());
+        let line = |text: &'_ str| text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
         let (mood, plain) = match rows.activity {
-            Activity::StartingCli => return (Mood::Thinking, rows.cli_startup.or(thought).unwrap_or("Starting…").into()),
+            Activity::StartingCli => return (Mood::Thinking, "Getting ready".into()),
             Activity::Thinking => (Mood::Thinking, "Thinking"),
             Activity::Reading => (Mood::Curious, "Reading"),
             Activity::Verifying => (Mood::Working, "Checking"),
             Activity::Watching => (Mood::Working, "Waiting"),
             Activity::Acting | Activity::Idle => (Mood::Working, "Working"),
         };
+        // Without words from the AI, the step itself says what is happening.
+        let step = matches!(rows.activity, Activity::Acting).then(|| line(rows.tools)).flatten();
+        let thought = line(rows.thinking).or(step);
         let mood = if rows.speaking { Mood::Listening } else { mood };
-        return (mood, thought.unwrap_or(plain).into());
+        return (mood, thought.unwrap_or_else(|| plain.into()));
     }
     // Room noise must not hide how a job ended.
     let said = rows.output.trim().replace('\n', " ");
@@ -78,7 +84,8 @@ fn status(rows: &NotchRows<'_>) -> (Mood, String) {
     if let Some(cli) = rows.cli_startup {
         return (Mood::Thinking, cli.into());
     }
-    if let Some(net) = rows.network_badge {
+    // A slow connection only matters once something waits for it.
+    if let Some(net) = rows.network_badge.filter(|s| *s == "No internet") {
         return (Mood::Thinking, net.into());
     }
     if rows.listening {
@@ -188,7 +195,7 @@ impl Layout {
         if !self.output.1.is_empty() && inside(&self.hide_area(w)) {
             return NotchHit::HideOutput;
         }
-        NotchHit::ToggleMode
+        NotchHit::Body
     }
 }
 
@@ -282,6 +289,8 @@ pub(super) fn paint(
             frame.fill_path(&path, &ink, FillRule::Winding, units, None);
         }
     };
+    let (r, g, b) = buadive_cursor::style::accent().main;
+    let accent = Color::from_rgba8(r, g, b, fade(255.));
     let write = |frame: &mut Pixmap, font: Option<&Font>, text: &str, size: f32, x: f32, baseline: f32, rgb: (u8, u8, u8), opacity: f32| {
         if let Some(font) = font {
             draw_text_at(frame, font, text, size * scale, x * scale, (baseline * scale).round() as i32, rgb, opacity * show);
@@ -302,7 +311,7 @@ pub(super) fn paint(
             fill(&mut frame, (left, top, left + part, bottom), 2.5, Color::from_rgba8(255, 255, 255, fade(68.)));
             let full = (motion.filled - i as f32).clamp(0., 1.) * part;
             if full > 0.5 {
-                fill(&mut frame, (left, top, left + full, bottom), 2.5, Color::from_rgba8(229, 53, 143, fade(255.)));
+                fill(&mut frame, (left, top, left + full, bottom), 2.5, accent);
             }
         }
     }
@@ -346,15 +355,10 @@ pub(super) fn paint(
 pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
     static LABELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["Send".into(), "Not yet".into()]);
     let base = NotchRows {
-        flash: None,
         activity: Activity::Idle,
-        clock: "14:08:37",
-        seconds: 1.,
-        speech: "",
         partial: "",
         thinking: "",
         tools: "",
-        tool_history: &[],
         output: "",
         show_compact_output: false,
         network_badge: None,
@@ -429,9 +433,11 @@ mod tests {
         let quiet = NotchRows { thinking: "", activity: Activity::Reading, ..sample("working") };
         assert_eq!(said(&quiet), (Mood::Curious, "Reading".into()));
         assert_eq!(said(&NotchRows { speaking: true, ..quiet }).0, Mood::Listening);
-        assert_eq!(said(&NotchRows { network_badge: Some("Offline - retrying 1/3"), ..quiet }).1, "Offline - retrying 1/3");
-        let boot = NotchRows { activity: Activity::StartingCli, cli_startup: Some("Starting agy acp…"), ..quiet };
-        assert_eq!(said(&boot).1, "Starting agy acp…");
+        assert_eq!(said(&NotchRows { network_badge: Some("Trying again, 1 of 3"), ..quiet }).1, "Trying again, 1 of 3");
+        let boot = NotchRows { activity: Activity::StartingCli, thinking: "First-time CLI", ..quiet };
+        assert_eq!(said(&boot).1, "Getting ready");
+        let step = NotchRows { activity: Activity::Acting, tools: "Opening youtube.com…", ..quiet };
+        assert_eq!(said(&step).1, "Opening youtube.com…");
         assert_eq!(said(&sample("asking")), (Mood::Asking, "Send this to Sam?".into()));
         assert_eq!(said(&sample("done")), (Mood::Happy, "Here it is. YouTube is open and playing.".into()));
         assert_eq!(said(&sample("answer")).1, "Here is your answer");
@@ -468,7 +474,7 @@ mod tests {
         let [w, h] = working.size;
         assert_eq!(working.hit([w, h], w - 25., 21.), NotchHit::Stop);
         assert_eq!(working.hit([w, h], working.mic_x(w), 21.), NotchHit::Mic);
-        assert_eq!(working.hit([w, h], 60., 21.), NotchHit::ToggleMode);
+        assert_eq!(working.hit([w, h], 60., 21.), NotchHit::Body);
         assert_eq!(working.hit([w, h], w + 5., 21.), NotchHit::None);
         // Nothing runs, so there is no stop button, and the reply can be hidden.
         let reply = fitted(&sample("reply"));

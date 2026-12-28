@@ -236,9 +236,9 @@ pub fn candidates_to_number_annotations(candidates: &[SomCandidate]) -> Vec<Anno
             y: c.rect.1,
             width: (c.rect.2 - c.rect.0).max(16),
             height: (c.rect.3 - c.rect.1).max(16),
-            color: Some("#f59e0b".into()),
+            color: None,
             label: Some(format!("#{}", i + 1)),
-            fill_alpha: Some(24),
+            fill_alpha: None,
         })
         .collect()
 }

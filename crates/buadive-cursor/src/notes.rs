@@ -18,7 +18,6 @@ const TITLE: &str = "BUA Dive Note";
 pub const MAX_NOTES: usize = 5;
 /// The most words that fit in one note.
 pub const MAX_NOTE_WORDS: usize = 16;
-const PINK: (u8, u8, u8) = (229, 53, 143);
 const DARK: (u8, u8, u8) = (16, 24, 26);
 /// Space for the number in front of the words.
 const INDENT: f32 = 16.;
@@ -471,7 +470,7 @@ impl Layout {
             point.line_to(fx - ux * unit + uy * side, fy - uy * unit - ux * side);
             point.close();
             if let Some(path) = point.finish() {
-                paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * boxed) as u8));
+                paint.set_color(crate::style::color((255. * boxed) as u8));
                 pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
         } else {
@@ -502,7 +501,7 @@ impl Layout {
                     line.line_to(two.0, two.1);
                 }
                 if let Some(path) = line.finish() {
-                    paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+                    paint.set_color(crate::style::color(255));
                     let stroke = Stroke { width: 3. * unit, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
                     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
                 }
@@ -513,7 +512,7 @@ impl Layout {
         let (tl, tt) = ((self.target.0 - left) as f32, (self.target.1 - top) as f32);
         let (tw, th) = ((self.target.2 - self.target.0) as f32, (self.target.3 - self.target.1) as f32);
         if ringed > 0. && let Some(path) = crate::annotate::rounded_rect(tl, tt, tw, th, 7. * unit) {
-            paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (245. * ringed) as u8));
+            paint.set_color(crate::style::color((245. * ringed) as u8));
             pixmap.stroke_path(&path, &paint, &Stroke { width: 2.2 * unit, ..Stroke::default() }, Transform::identity(), None);
         }
         Some((left, top, pixmap))

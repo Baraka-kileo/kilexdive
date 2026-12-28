@@ -320,7 +320,7 @@ impl AgentHarness {
     }
 
     async fn retry_offline(&self, attempt: u8, run_id: &str, step: usize) {
-        let label = format!("Offline - retrying {attempt}/3");
+        let label = format!("Trying again, {attempt} of 3");
         {
             let mut st = self.live_status.write();
             st.network_prompt = Some(label.clone());
@@ -1320,10 +1320,8 @@ impl AgentHarness {
                         if let Some(lbl) = cli_boot_label {
                             st.activity = Activity::StartingCli;
                             st.status_text = lbl.to_string();
-                            st.thinking_text = format!("First-time CLI startup · {lbl}");
-                        } else {
-                            st.thinking_text = format!("Checking {model_label}…");
                         }
+                        st.thinking_text = "Getting ready".into();
                     }
                     let result = tokio::select! {
                         biased;
@@ -1428,11 +1426,8 @@ impl AgentHarness {
                                 st.network_badge = net.notch_badge();
                                 st.network_prompt = net.user_prompt();
                             }
-                            // Only restart an untouched first turn. Re-enter planning to drain
-                            // new speech and rebuild the request, never replay a committed tool.
-                            if cfg.network_health_monitoring && retry_initial_turn(
-                                &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
-                            ) {
+                            // Nothing was planned yet, so this can start again and also hear new speech.
+                            if cfg.network_health_monitoring && worth_retrying(&diag, offline_attempts) {
                                 offline_attempts += 1;
                                 providers.invalidate_readiness(&cfg.provider);
                                 model_ready = false;
@@ -1582,9 +1577,9 @@ impl AgentHarness {
                             plan_log.worked(&input.text, tool);
                             {
                                 let mut st = self.live_status.write();
-                                st.tool_text = format!("{} ({}ms)", action.summary, action.duration_ms);
+                                st.tool_text = action.summary.clone();
                                 if let Some(last) = st.tool_history.last_mut() {
-                                    *last = format!("{} ({}ms)", action.summary, action.duration_ms);
+                                    *last = action.summary.clone();
                                 }
                             }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
@@ -2045,11 +2040,10 @@ impl AgentHarness {
                 };
                 st.action_flash = None;
                 st.thinking_text = if st.activity == Activity::Verifying {
-                    "Checking the result against your request…".into()
-                } else if let Some(lbl) = cli_boot_turn_label {
-                    format!("First-time CLI startup · {lbl}")
+                    "Checking that it worked".into()
                 } else {
-                    format!("Planning the next step with {model_label}…")
+                    // The notch then says "Thinking" or "Getting ready".
+                    String::new()
                 };
                 st.status_text = if let Some(lbl) = cli_boot_turn_label {
                     lbl.to_string()
@@ -2436,6 +2430,7 @@ impl AgentHarness {
                     if turn_is_verify {
                         verify_total_ms += r.elapsed_ms;
                     }
+                    offline_attempts = 0;
                     // Clear stale network warning once a real provider turn succeeds cleanly
                     {
                         let mut st = self.live_status.write();
@@ -2465,11 +2460,12 @@ impl AgentHarness {
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
                     }
-                    // Only restart an untouched first turn. Re-enter planning to drain
-                    // new speech and rebuild the request, never replay a committed tool.
-                    if cfg.network_health_monitoring && retry_initial_turn(
-                        &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
-                    ) {
+                    // Plan this turn again. Steps that already ran are reported, never repeated.
+                    if cfg.network_health_monitoring && worth_retrying(&diag, offline_attempts) {
+                        if !streamed_batch_reports.is_empty() {
+                            last_action_report = streamed_batch_reports.join("\n");
+                            recovery_note = "[CONNECTION DROPPED] The steps in LAST RESULT already ran. Do not repeat them. Continue with what is left.".into();
+                        }
                         offline_attempts += 1;
                         providers.invalidate_readiness(&cfg.provider);
                         model_ready = false;
@@ -3654,7 +3650,7 @@ impl AgentHarness {
                                 }
                                 {
                                     let mut st = self.live_status.write();
-                                    let entry = format!("{} ({}ms)", exec.summary, exec.duration_ms);
+                                    let entry = exec.summary.clone();
                                     st.status_text = exec.summary.clone();
                                     st.tool_text = entry.clone();
                                     st.tool_history.push(entry);
@@ -3667,7 +3663,7 @@ impl AgentHarness {
                                     TraceEvent::new(
                                         step,
                                         TraceEventKind::ToolResult,
-                                        format!("{} ({}ms)", exec.summary, exec.duration_ms),
+                                        exec.summary.clone(),
                                         &exec.output,
                                     )
                                     .with_duration(exec.duration_ms),
@@ -5951,8 +5947,10 @@ fn should_visually_verify_missing_claim(summary: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {
-    matches!(diag, FailureDiagnosis::Offline) && attempts < 3 && round == 1 && dispatched == 0
+/// A dropped connection is worth another try. A wrong key or model is not.
+fn worth_retrying(diag: &FailureDiagnosis, attempts: u8) -> bool {
+    use FailureDiagnosis::{Offline, TransportError, WeakInternet};
+    matches!(diag, Offline | WeakInternet | TransportError) && attempts < 3
 }
 
 #[test]
@@ -5984,16 +5982,13 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
 }
 
 #[test]
-fn offline_retries_are_bounded_and_never_replay_actions() {
+fn a_dropped_connection_is_tried_again_a_few_times() {
     use FailureDiagnosis::*;
-    for n in 0..3 {
-        assert!(retry_initial_turn(&Offline, n, 1, 0));
+    for reason in [Offline, WeakInternet, TransportError] {
+        assert!((0..3).all(|n| worth_retrying(&reason, n)) && !worth_retrying(&reason, 3));
     }
-    assert!(!retry_initial_turn(&Offline, 3, 1, 0));
-    assert!(!retry_initial_turn(&Offline, 0, 1, 1));
-    assert!(!retry_initial_turn(&Offline, 0, 2, 0));
-    for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
-        assert!(!retry_initial_turn(&reason, 0, 1, 0));
+    for reason in [InvalidModel, AuthRequired, QuotaExceeded, ProviderTimeout] {
+        assert!(!worth_retrying(&reason, 0));
     }
 }
 

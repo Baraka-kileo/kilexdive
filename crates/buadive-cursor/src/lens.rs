@@ -273,7 +273,7 @@ impl LensSelection {
 
     /// Shows the click-through selection preview on screen.
     pub fn show_preview(&self) -> Result<usize> {
-        let items = self.gesture.to_preview_annotations("cyan");
+        let items = self.gesture.to_preview_annotations("pink");
         show_screen_annotations(items, 12_000, false)
     }
 

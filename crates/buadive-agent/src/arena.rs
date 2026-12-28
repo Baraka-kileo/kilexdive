@@ -573,7 +573,7 @@ fn replay_network_health_and_interruption_ring() -> ArenaScenarioOutcome {
     let replay1 = ring.take_unconsumed_for_replay(8);
     let replay2 = ring.take_unconsumed_for_replay(8);
 
-    let passed = slow_healthy.contains("internet ok 22ms")
+    let passed = !slow_healthy.contains("internet")
         && d_timeout == FailureDiagnosis::ProviderTimeout
         && d_weak == FailureDiagnosis::WeakInternet
         && d_off == FailureDiagnosis::Offline

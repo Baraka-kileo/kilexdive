@@ -27,9 +27,7 @@ const MARGIN: f32 = 28.;
 const TOP: f32 = 118.;
 /// Lines set aside while the length of an answer is still unknown.
 const ROOM: usize = 6;
-const PINK: (u8, u8, u8) = (229, 53, 143);
 const WHITE: (u8, u8, u8) = (248, 250, 250);
-const SOFT_PINK: (u8, u8, u8) = (243, 133, 188);
 const ENTER: f32 = 0.26;
 const LEAVE: f32 = 0.2;
 /// How far the card rises while it appears.
@@ -219,7 +217,7 @@ impl Ink {
             match mark {
                 Mark::Dot => {
                     let mut paint = Paint { anti_alias: true, ..Paint::default() };
-                    paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+                    paint.set_color(crate::style::color(255));
                     let at = (x + 5. * self.scale, y + (top + 11.5) * self.scale);
                     if let Some(dot) = tiny_skia::PathBuilder::from_circle(at.0, at.1, 3.2 * self.scale * part) {
                         to.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
@@ -228,7 +226,7 @@ impl Ink {
                 Mark::Number(number) => {
                     if let Some(font) = inter(true) {
                         let base = (y + (top + 17.) * self.scale) as i32;
-                        draw_text_at(to, font, number, SIZE * self.scale, x, base, SOFT_PINK, part);
+                        draw_text_at(to, font, number, SIZE * self.scale, x, base, crate::style::accent().light, part);
                     }
                 }
             }
@@ -267,7 +265,7 @@ fn draw_card(width: f32, height: f32, scale: f32) -> Option<Pixmap> {
         fill(x - spread, y - spread + 4. * scale, w + spread * 2., h + spread * 2., 16. * scale + spread, Color::from_rgba8(0, 0, 0, 3));
     }
     fill(x, y, w, h, 16. * scale, Color::from_rgba8(16, 24, 26, 250));
-    fill(x + 8. * scale, y + 15. * scale, 3. * scale, (h - 30. * scale).max(6.), 1.5 * scale, Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+    fill(x + 8. * scale, y + 15. * scale, 3. * scale, (h - 30. * scale).max(6.), 1.5 * scale, crate::style::color(255));
     if let Some(path) = crate::annotate::rounded_rect(x, y, w, h, 16. * scale) {
         paint.set_color(Color::from_rgba8(255, 255, 255, 34));
         pixmap.stroke_path(&path, &paint, &Stroke { width: scale, ..Stroke::default() }, Transform::identity(), None);
@@ -286,6 +284,8 @@ fn height_for(lines: &[Line]) -> f32 {
 
 struct Shown {
     ink: Ink,
+    /// How much bigger than usual the user wants it.
+    grow: f32,
     /// How long it stays once written out. `None` while more text may arrive.
     stay: Option<Duration>,
     /// Left and top of the card on the screen, and the lowest it may reach.
@@ -308,7 +308,8 @@ impl Shown {
             return None;
         }
         let (left, top, right, bottom) = active_monitor();
-        let unit = unit_at((left + right) / 2, (top + bottom) / 2);
+        let grow = crate::style::text_scale();
+        let unit = unit_at((left + right) / 2, (top + bottom) / 2) * grow;
         // A card that is still filling up keeps its full width, so that it does not jump.
         let width = if stay.is_some() { widest(&lines).max(90.) } else { WIDTH } + PAD.0 * 2.;
         let height = height_for(&lines);
@@ -316,9 +317,9 @@ impl Shown {
         let size = ((width * unit) as i32, (expected * unit) as i32);
         let (x, y) = place((left, top, right, bottom), size, unit);
         let now = Instant::now();
-        let mut ink = Ink::new(density_at(x, y))?;
+        let mut ink = Ink::new(density_at(x, y) * grow)?;
         ink.set(lines);
-        Some(Self { ink, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, unit, width, height, since: now, frame: now, end: None })
+        Some(Self { ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, unit, width, height, since: now, frame: now, end: None })
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
@@ -364,7 +365,7 @@ impl Shown {
         *AREA.lock() = Some((self.x, y, self.x + w, y + h));
         let edge = (SHADOW * self.unit) as i32;
         let shift = ((1. - come) * RISE * self.unit) as i32;
-        panel.present_scaled(self.x - edge, y - edge + shift, &pixmap, scale, (come * go).clamp(0.02, 1.));
+        panel.present_scaled(self.x - edge, y - edge + shift, &pixmap, scale / self.grow, (come * go).clamp(0.02, 1.));
     }
 }
 

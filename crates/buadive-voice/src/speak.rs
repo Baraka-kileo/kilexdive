@@ -3,7 +3,7 @@
 //! talks, presses Esc or says stop.
 use buadive_core::SteeringHub;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,8 @@ static SPEAKING: AtomicBool = AtomicBool::new(false);
 /// Goes up when earlier speech is no longer wanted.
 static TURN: AtomicU64 = AtomicU64::new(0);
 static SAID: Mutex<Option<Said>> = Mutex::new(None);
+/// Bits of the speed from Settings.
+static RATE: AtomicU32 = AtomicU32::new(1.12f32.to_bits());
 static HUB: Mutex<Option<SteeringHub>> = Mutex::new(None);
 
 /// Lets a cancel silence the voice, and gets it ready so that the first answer is not late.
@@ -50,6 +52,15 @@ pub fn speak(text: &str) {
     }
     let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = worker().send((turn, words));
+}
+
+/// Used from the next answer on.
+pub fn set_speaking_rate(rate: f32) {
+    RATE.store(rate.clamp(0.5, 2.).to_bits(), Ordering::Relaxed);
+}
+
+fn speaking_rate() -> f32 {
+    f32::from_bits(RATE.load(Ordering::Relaxed))
 }
 
 pub fn stop_speaking() {

@@ -9,7 +9,6 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
-const PINK: (u8, u8, u8) = (229, 53, 143);
 /// Pointer size compared with the drawing.
 const SIZE: f32 = 1.2;
 const TRAIL: usize = 7;
@@ -350,7 +349,7 @@ impl Outline {
             paint.set_color(Color::from_rgba8(255, 255, 255, (190. * flash) as u8));
             pixmap.fill_rect(tiny_skia::Rect::from_xywh(gap, gap, w.max(1.), h.max(1.))?, &paint, Transform::identity(), None);
         }
-        paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+        paint.set_color(crate::style::color(255));
         let path = crate::annotate::rounded_rect(edge, edge, size.0, size.1, radius)?;
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         let opacity = (ms / 70.).min((self.lasts() - ms) / 130.).clamp(0., 1.);
@@ -578,7 +577,7 @@ fn body(shape: Shape) -> Option<Path> {
 
 fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32) {
     let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    let pink = Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255);
+    let pink = crate::style::color(255);
     let line = |width| Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
     // A thin dark line outside a white one, so the pink shows on any background.
     let shade = Color::from_rgba8(12, 12, 14, 80);
@@ -645,7 +644,7 @@ fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixm
             if i == 0 { pb.move_to(x - left, y - top) } else { pb.line_to(x - left, y - top) }
         }
         if let Some(path) = pb.finish() {
-            paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * glow) as u8));
+            paint.set_color(crate::style::color((255. * glow) as u8));
             let stroke = Stroke { width: 9. * unit, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
             pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
@@ -654,7 +653,7 @@ fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixm
         let part = (now.saturating_duration_since(since).as_secs_f32() / 0.36).min(1.);
         let grown = 1. - (1. - part) * (1. - part);
         if let Some(circle) = PathBuilder::from_circle(x - left, y - top, (6. + 24. * grown) * unit) {
-            paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * (1. - part)) as u8));
+            paint.set_color(crate::style::color((255. * (1. - part)) as u8));
             pixmap.stroke_path(&circle, &paint, &Stroke { width: 2.6 * unit, ..Stroke::default() }, Transform::identity(), None);
         }
     }

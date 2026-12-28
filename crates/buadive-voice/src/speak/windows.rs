@@ -23,8 +23,7 @@ impl Voice {
             synthesizer.SetVoice(&best)?;
         }
         if let Ok(options) = synthesizer.Options() {
-            // Both are refinements that an old Windows may not have.
-            let _ = options.SetSpeakingRate(1.12);
+            // An old Windows may not have it.
             let _ = options.SetAppendedSilence(SpeechAppendedSilence::Min);
         }
         let player = MediaPlayer::new()?;
@@ -35,6 +34,9 @@ impl Voice {
     }
 
     pub fn start(&mut self, text: &str) -> Result<()> {
+        if let Ok(options) = self.synthesizer.Options() {
+            let _ = options.SetSpeakingRate(f64::from(super::speaking_rate()));
+        }
         let sound = self.synthesizer.SynthesizeTextToStreamAsync(&HSTRING::from(text))?.get()?;
         let source = MediaSource::CreateFromStream(&sound, &sound.ContentType()?)?;
         self.player.SetSource(&source)?;

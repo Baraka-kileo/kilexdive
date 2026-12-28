@@ -13,13 +13,13 @@
 
 use buadive_core::SteeringHub;
 use buadive_cursor::set_confirm_dialog_hwnd;
-use buadive_cursor::typography::{draw_text, inter, measure_text};
+use buadive_cursor::typography::{draw_text_at, fit, inter, measure_text};
 use buadive_voice::VoiceEngine;
 #[cfg(windows)]
 use parking_lot::Mutex;
 #[cfg(windows)]
 use std::sync::OnceLock;
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 #[cfg(windows)]
 use windows::core::w;
 #[cfg(windows)]
@@ -250,26 +250,7 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
     pb.finish()
 }
 
-#[allow(dead_code)]
-fn truncate_to_width(s: &str, max_px: f32, size: f32, font: Option<&fontdue::Font>) -> String {
-    if measure_text(s, size, font) <= max_px {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    for ch in s.chars() {
-        let mut next = out.clone();
-        next.push(ch);
-        next.push('…');
-        if measure_text(&next, size, font) > max_px {
-            break;
-        }
-        out.push(ch);
-    }
-    out.push('…');
-    out
-}
-
-/// Renders the dark monotone confirmation card into a premultiplied RGBA `Pixmap`
+/// Draws the question card into a premultiplied RGBA `Pixmap`
 /// (shared by both the live layered Win32 popup and headless UI preview tests).
 #[allow(dead_code)]
 pub fn render_confirm_card_pixmap(
@@ -286,205 +267,57 @@ pub fn render_confirm_card_pixmap(
     let mut pm = Pixmap::new(w, h)?;
     let tr = Transform::from_scale(scale, scale);
 
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
+    let fill = |pm: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), r: f32, color: Color| {
+        if let Some(path) = rounded_rect(x, y, w, h, r) {
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            paint.set_color(color);
+            pm.fill_path(&path, &paint, FillRule::Winding, tr, None);
+        }
+    };
+    let (regular, bold) = (inter(false), inter(true));
+    let write = |pm: &mut Pixmap, font: Option<&'static fontdue::Font>, text: &str, size: f32, x: f32, baseline: f32, rgb: (u8, u8, u8)| {
+        if let Some(font) = font {
+            draw_text_at(pm, font, text, size * scale, x * scale, (baseline * scale).round() as i32, rgb, 1.);
+        }
+    };
+    const DARK: (u8, u8, u8) = (16, 24, 26);
+    const SOFT: (u8, u8, u8) = (178, 194, 196);
 
-    // Obsidian monotone card body + crisp hairline border (no glow, no harsh warning colors)
-    if let Some(body) = rounded_rect(1.0, 1.0, lw - 2.0, lh - 2.0, 16.0) {
-        paint.set_color(Color::from_rgba8(11, 11, 13, 248));
-        pm.fill_path(&body, &paint, FillRule::Winding, tr, None);
-
-        paint.set_color(Color::from_rgba8(42, 42, 48, 255));
-        let stroke = Stroke {
-            width: 1.0,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pm.stroke_path(&body, &paint, &stroke, tr, None);
-    }
-
-    let font_reg = inter(false);
-    let font_bold = inter(true);
-
-    // Subtle monochrome shield glyph
-    let sx = 24.0;
-    let sy = 25.0;
-    let mut shield = PathBuilder::new();
-    shield.move_to(sx, sy - 6.5);
-    shield.line_to(sx + 5.5, sy - 4.2);
-    shield.line_to(sx + 5.0, sy + 1.5);
-    shield.line_to(sx, sy + 6.5);
-    shield.line_to(sx - 5.0, sy + 1.5);
-    shield.line_to(sx - 5.5, sy - 4.2);
-    shield.close();
-    if let Some(p) = shield.finish() {
-        paint.set_color(Color::from_rgba8(228, 228, 232, 230));
-        let st = Stroke { width: 1.35, line_join: LineJoin::Round, ..Stroke::default() };
-        pm.stroke_path(&p, &paint, &st, tr, None);
-    }
-
-    // Title
-    if let Some(fb) = font_bold {
-        draw_text(
-            &mut pm,
-            fb,
-            "Confirm action",
-            14.0 * scale,
-            (38.0 * scale).round() as i32,
-            (29.5 * scale).round() as i32,
-            (244, 244, 246),
-        );
-    }
-
-    // Right-side monochrome voice hint pill
-    let hint_text = if !heard.trim().is_empty() {
-        truncate_to_width(&format!("Heard: \"{}\"", heard.trim()), 180.0 * scale, 10.5 * scale, font_reg)
+    // The same dark card, face and white first button as the notch.
+    fill(&mut pm, (0., 0., lw, lh), 18., Color::from_rgba8(DARK.0, DARK.1, DARK.2, 252));
+    let face = buadive_cursor::face::Face::new(buadive_cursor::face::Mood::Asking);
+    face.draw(&mut pm, 36. * scale, 37. * scale, 16. * scale);
+    write(&mut pm, bold, "Is this OK?", 17., 64., 35., (255, 255, 255));
+    let hint = if !heard.trim().is_empty() {
+        format!("I heard “{}”", heard.trim())
     } else if voice_listening {
-        "Say \"Yes\" or \"No\"".to_string()
+        "Say yes or no".to_string()
     } else {
-        "Y = Allow · Esc = Deny".to_string()
+        "Press Y for yes, or Esc for no".to_string()
     };
-    let hint_w = (measure_text(&hint_text, 10.5 * scale, font_reg) / scale + 16.0).min(196.0);
-    let hint_x = lw - 16.0 - hint_w;
-    if let Some(pill) = rounded_rect(hint_x, 14.0, hint_w, 21.0, 10.5) {
-        paint.set_color(Color::from_rgba8(24, 24, 28, 255));
-        pm.fill_path(&pill, &paint, FillRule::Winding, tr, None);
-        paint.set_color(Color::from_rgba8(48, 48, 56, 255));
-        pm.stroke_path(&pill, &paint, &Stroke { width: 0.9, ..Stroke::default() }, tr, None);
-    }
-    if let Some(fr) = font_reg {
-        draw_text(
-            &mut pm,
-            fr,
-            &hint_text,
-            10.5 * scale,
-            ((hint_x + 8.0) * scale).round() as i32,
-            (28.0 * scale).round() as i32,
-            if voice_listening { (212, 212, 220) } else { (148, 148, 158) },
-        );
-    }
+    write(&mut pm, regular, &fit(&hint, 13. * scale, regular, (lw - 84.) * scale), 13., 64., 54., SOFT);
 
-    // Subtle divider line
-    paint.set_color(Color::from_rgba8(32, 32, 38, 255));
-    if let Some(div) = rounded_rect(16.0, 44.0, lw - 32.0, 1.0, 0.5) {
-        pm.fill_path(&div, &paint, FillRule::Winding, tr, None);
-    }
+    let action = if req.action.trim().is_empty() { "Do this now" } else { req.action.trim() };
+    let target = if req.target.trim().is_empty() { "In the open window" } else { req.target.trim() };
+    let room = (lw - 40.) * scale;
+    write(&mut pm, bold, &fit(action, 15. * scale, bold, room), 15., 20., 84., (255, 255, 255));
+    write(&mut pm, regular, &fit(target, 13. * scale, regular, room), 13., 20., 104., SOFT);
 
-    // Action + Target lines
-    let action_line = truncate_to_width(
-        if req.action.trim().is_empty() { "Consequential action" } else { req.action.trim() },
-        (lw - 36.0) * scale,
-        13.2 * scale,
-        font_bold,
-    );
-    let target_raw = if req.target.trim().is_empty() {
-        "Active window".to_string()
-    } else {
-        req.target.trim().to_string()
-    };
-    let target_line = truncate_to_width(&target_raw, (lw - 36.0) * scale, 11.6 * scale, font_reg);
-
-    if let Some(fb) = font_bold {
-        draw_text(
-            &mut pm,
-            fb,
-            &action_line,
-            13.2 * scale,
-            (18.0 * scale).round() as i32,
-            (69.0 * scale).round() as i32,
-            (238, 238, 242),
-        );
-    }
-    if let Some(fr) = font_reg {
-        draw_text(
-            &mut pm,
-            fr,
-            &target_line,
-            11.6 * scale,
-            (18.0 * scale).round() as i32,
-            (91.0 * scale).round() as i32,
-            (146, 146, 156),
-        );
-    }
-
-    // Buttons row: [Bypass all]               [Deny]  [Allow]
-    let (bypass_r, deny_r, allow_r) = btn_rects();
-
-    // Bypass all (muted ghost pill)
-    if let Some(p) = rounded_rect(bypass_r.0, bypass_r.1, bypass_r.2, bypass_r.3, 9.0) {
-        let bg = if hover == HitBtn::BypassAll {
-            Color::from_rgba8(34, 34, 40, 255)
-        } else {
-            Color::from_rgba8(20, 20, 24, 255)
+    let (bypass, deny, allow) = btn_rects();
+    for (area, which, label) in [
+        (bypass, HitBtn::BypassAll, "Stop asking"),
+        (deny, HitBtn::Deny, "No"),
+        (allow, HitBtn::Allow, "Yes"),
+    ] {
+        let over = hover == which;
+        let (alpha, ink) = match which {
+            HitBtn::Allow => (if over { 255 } else { 236 }, DARK),
+            HitBtn::Deny => (if over { 80 } else { 48 }, (255, 255, 255)),
+            _ => (if over { 44 } else { 0 }, SOFT),
         };
-        paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
-        paint.set_color(Color::from_rgba8(44, 44, 52, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
-    }
-    if let Some(fr) = font_reg {
-        let lbl = "Bypass all";
-        let tw = measure_text(lbl, 11.5 * scale, Some(fr)) / scale;
-        draw_text(
-            &mut pm,
-            fr,
-            lbl,
-            11.5 * scale,
-            ((bypass_r.0 + (bypass_r.2 - tw) * 0.5) * scale).round() as i32,
-            ((bypass_r.1 + 19.0) * scale).round() as i32,
-            if hover == HitBtn::BypassAll { (236, 236, 240) } else { (152, 152, 162) },
-        );
-    }
-
-    // Deny (monochrome secondary dark pill)
-    if let Some(p) = rounded_rect(deny_r.0, deny_r.1, deny_r.2, deny_r.3, 9.0) {
-        let bg = if hover == HitBtn::Deny {
-            Color::from_rgba8(46, 46, 54, 255)
-        } else {
-            Color::from_rgba8(28, 28, 34, 255)
-        };
-        paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
-        paint.set_color(Color::from_rgba8(64, 64, 74, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
-    }
-    if let Some(fb) = font_bold {
-        let lbl = "Deny";
-        let tw = measure_text(lbl, 12.0 * scale, Some(fb)) / scale;
-        draw_text(
-            &mut pm,
-            fb,
-            lbl,
-            12.0 * scale,
-            ((deny_r.0 + (deny_r.2 - tw) * 0.5) * scale).round() as i32,
-            ((deny_r.1 + 19.5) * scale).round() as i32,
-            (236, 236, 240),
-        );
-    }
-
-    // Allow (high-contrast monochrome white pill with obsidian text)
-    if let Some(p) = rounded_rect(allow_r.0, allow_r.1, allow_r.2, allow_r.3, 9.0) {
-        let bg = if hover == HitBtn::Allow {
-            Color::from_rgba8(255, 255, 255, 255)
-        } else {
-            Color::from_rgba8(236, 236, 240, 255)
-        };
-        paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
-    }
-    if let Some(fb) = font_bold {
-        let lbl = "Allow";
-        let tw = measure_text(lbl, 12.0 * scale, Some(fb)) / scale;
-        draw_text(
-            &mut pm,
-            fb,
-            lbl,
-            12.0 * scale,
-            ((allow_r.0 + (allow_r.2 - tw) * 0.5) * scale).round() as i32,
-            ((allow_r.1 + 19.5) * scale).round() as i32,
-            (11, 11, 13),
-        );
+        fill(&mut pm, area, 9., Color::from_rgba8(255, 255, 255, alpha));
+        let wide = measure_text(label, 13. * scale, bold) / scale;
+        write(&mut pm, bold, label, 13., area.0 + (area.2 - wide) * 0.5, area.1 + 19.5, ink);
     }
 
     Some(pm)
@@ -883,6 +716,11 @@ mod tests {
         let pm = render_confirm_card_pixmap(&req, 1.5, HitBtn::Allow, true, "").unwrap();
         assert_eq!(pm.width(), (CARD_W as f32 * 1.5).round() as u32);
         assert_eq!(pm.height(), (CARD_H as f32 * 1.5).round() as u32);
+
+        if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+            let asked = render_confirm_card_pixmap(&req, 2., HitBtn::None, true, "").unwrap();
+            asked.save_png(std::path::Path::new(&dir).join("confirm.png")).unwrap();
+        }
 
         set_confirm_dialog_hwnd(0x7777);
         {

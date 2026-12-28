@@ -4,7 +4,7 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
@@ -75,17 +75,21 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 // Extra-dark pure black canvas with a slightly lighter charcoal sidebar.
-fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x0C0C0E) }
-fn bg_surface() -> Color { Color::srgb(0x09090B) }
-fn bg_elevated() -> Color { Color::srgb(0x141417) }
-fn bg_hover() -> Color { Color::srgb(0x1E1E22) }
-fn bg_code() -> Color { Color::srgb(0x050507) }
-fn border_subtle() -> Color { Color::srgb(0x1B1B1F) }
-fn border_strong() -> Color { Color::srgb(0x2C2C32) }
+fn bg_void() -> Color { Color::srgb(0x0B1113) }
+fn bg_sidebar() -> Color { Color::srgb(0x10181A) }
+fn bg_surface() -> Color { Color::srgb(0x0F1618) }
+fn bg_elevated() -> Color { Color::srgb(0x182325) }
+fn bg_hover() -> Color { Color::srgb(0x223033) }
+fn bg_code() -> Color { Color::srgb(0x0A1012) }
+fn border_subtle() -> Color { Color::srgb(0x1E2B2E) }
+fn border_strong() -> Color { Color::srgb(0x304145) }
+fn accent() -> Color {
+    let (r, g, b) = buadive_cursor::style::accent().main;
+    Color::srgb(u32::from_be_bytes([0, r, g, b]))
+}
 fn text_primary() -> Color { Color::srgb(0xFAFAFA) }
-fn text_muted() -> Color { Color::srgb(0xA4A4AC) }
-fn text_dim() -> Color { Color::srgb(0x73737C) }
+fn text_muted() -> Color { Color::srgb(0xA9B9BB) }
+fn text_dim() -> Color { Color::srgb(0x7F9093) }
 
 fn logo(size: f32) -> El {
     static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
@@ -360,8 +364,8 @@ impl CompanionState {
                 status_text: "Ready · Moonshine Medium Streaming · Alt+Shift+Space".into(),
                 last_run_id: None,
                 thinking_text: "Open MrBeast channel videos directly via fast-path URL.".into(),
-                tool_text: "Opening youtube.com/@MrBeast (485ms)".into(),
-                tool_history: vec!["Opening youtube.com/@MrBeast (485ms)".into()],
+                tool_text: "Opening youtube.com".into(),
+                tool_history: vec!["Opening youtube.com".into()],
                 output_text: "Opened YouTube and navigated to MrBeast's channel videos.".into(),
                 output_updated_at: None,
                 ..LiveStatus::default()
@@ -507,7 +511,7 @@ impl CompanionState {
             } else {
                 truncate(&sel.window_title, 28)
             };
-            format!("Dive Lens ({:?}) · {}", sel.mode, win)
+            format!("Spot you picked ({:?}) · {}", sel.mode, win)
         });
         if self.selected_run_id.is_none() || self.live_status.running || self.runs.last().map(|r| &r.run_id) != prior.as_ref() {
             if let Some(last) = self.runs.last() {
@@ -918,6 +922,7 @@ impl CompanionState {
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
             *deps.config.write() = self.cfg_snapshot.clone();
+            crate::notch::apply_look(&self.cfg_snapshot);
             crate::notch::wake();
         }
         if save_to_disk {
@@ -1007,12 +1012,12 @@ fn zinc_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x303033);
+    k.c.layer_04 = Color::srgb(0x33464A);
     k.c.bg_button_neutral = bg_elevated();
     k.c.bg_contrast = Color::srgb(0xFAFAFA);
     k.c.text_contrast = Color::srgb(0x0A0A0A);
     k.c.icon_contrast = Color::srgb(0x0A0A0A);
-    k.c.border_muted = Color::srgb(0x202022);
+    k.c.border_muted = Color::srgb(0x223033);
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
     k.c.border_focus = text_primary();
@@ -1764,16 +1769,16 @@ fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
                 .gap(8.)
                 .items_center()
                 .justify_between()
-                .fill(Color::srgb(0x111C2D))
+                .fill(Color::srgb(0x2B1420))
                 .radius(10.)
-                .border(1., Color::srgb(0x2563EB))
+                .border(1., accent())
                 .child(
                     text(lens_label.clone())
                         .grow(1.)
                         .shrink()
                         .min_w(0.)
                         .font(inter_style(11.8, 550.))
-                        .color(Color::srgb(0x93C5FD))
+                        .color(Color::srgb(0xF9A8D0))
                         .truncate(),
                 )
                 .child(
@@ -2592,70 +2597,54 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
-    // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
-    let notch_mode_idx = match s.cfg_snapshot.notch_mode {
-        NotchMode::Compact => 0,
-        NotchMode::Detailed => 1,
-    };
-    let toggles_card = section_card(
-        "Controls",
+    let look_card = section_card(
+        "Look and voice",
         col()
             .w_full()
-            .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text("Notch style")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("Compact monotone pill with expandable/hideable output drawer, or Full Detailed HUD. Click the notch to switch anytime.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        SegmentedControl::new(&["Compact", "Detailed"], Some(notch_mode_idx))
-                            .key("seg-notch-mode")
-                            .fit()
-                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                                s.cfg_snapshot.notch_mode = if idx == 0 {
-                                    NotchMode::Compact
-                                } else {
-                                    NotchMode::Detailed
-                                };
-                                s.commit_config(true);
-                                crate::notch::wake();
-                            })
-                            .build(k),
-                    ),
-            )
+            .gap(14.0)
             .child(toggle_row(
-                "Hide notch",
-                &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
-                s.cfg_snapshot.hide_notch,
-                "sw-hide-notch",
+                "Voice",
+                "It says short answers aloud. Turn it off and it only writes.",
+                s.cfg_snapshot.voice.speak_answers,
+                "sw-speak-answers",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.hide_notch = !s.cfg_snapshot.hide_notch;
+                    s.cfg_snapshot.voice.speak_answers = !s.cfg_snapshot.voice.speak_answers;
+                    if !s.cfg_snapshot.voice.speak_answers {
+                        buadive_voice::stop_speaking();
+                    }
                     s.commit_config(true);
                 },
                 k,
             ))
+            .child(choice_row(
+                "Voice speed", "How fast it talks.",
+                SegmentedControl::new(&["Slow", "Normal", "Fast"],
+                    Some(SPEEDS.iter().position(|v| (v - s.cfg_snapshot.voice.speaking_rate).abs() < 0.05).unwrap_or(1)))
+                    .key("seg-voice-speed")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.voice.speaking_rate = SPEEDS[idx];
+                        s.commit_config(true);
+                        buadive_voice::set_speaking_rate(SPEEDS[idx]);
+                        buadive_voice::speak("This is how I sound.");
+                    })
+                    .build(k),
+            ))
+            .child(choice_row(
+                "Colour", "The face, the pointer, arrows and marks.",
+                SegmentedControl::new(&buadive_cursor::style::ACCENTS.each_ref().map(|a| a.name),
+                    Some(buadive_cursor::style::accent_index(&s.cfg_snapshot.accent)))
+                    .key("seg-accent")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.accent = buadive_cursor::style::ACCENTS[idx].name.into();
+                        s.commit_config(true);
+                    })
+                    .build(k),
+            ))
             .child(toggle_row(
-                "Answers on screen",
-                "Write replies on a blank part of the screen instead of in the notch, and skip confirmations of things you can see. Esc hides a reply.",
+                "Answers on the screen",
+                "Answers appear on a card at the side of the screen. Turned off, they stay in the notch at the top.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -2665,6 +2654,57 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(choice_row(
+                "Answer text", "How big the letters are.",
+                SegmentedControl::new(&["Normal", "Large"], Some(usize::from(s.cfg_snapshot.large_answers)))
+                    .key("seg-answer-size")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.large_answers = idx == 1;
+                        s.commit_config(true);
+                    })
+                    .build(k),
+            ))
+            .child(row().w_full().child(
+                Button::new("Show me an example")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|_: &mut CompanionState| {
+                        buadive_cursor::show_caption(LOOK_SAMPLE, buadive_cursor::reading_time(LOOK_SAMPLE));
+                    })
+                    .build(k)
+                    .key("btn-look-example"),
+            ))
+            .child(toggle_row(
+                "Pointer",
+                "Shows where it is working.",
+                s.cfg_snapshot.animate_cursor,
+                "sw-cursor",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.animate_cursor = !s.cfg_snapshot.animate_cursor;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Hide the notch",
+                "Takes the black bar at the top away. Shortcuts and Esc still work.",
+                s.cfg_snapshot.hide_notch,
+                "sw-hide-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.hide_notch = !s.cfg_snapshot.hide_notch;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+    );
+
+    // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
+    let toggles_card = section_card(
+        "Controls",
+        col()
+            .w_full()
+            .gap(10.0)
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
@@ -2703,17 +2743,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
-                "Show agent cursor",
-                "Show the current action beside the agent pointer.",
-                s.cfg_snapshot.animate_cursor,
-                "sw-cursor",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.animate_cursor = !s.cfg_snapshot.animate_cursor;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
                 "Follow screen changes",
                 "Watch for changes during a task.",
                 s.cfg_snapshot.dom_event_steering,
@@ -2736,8 +2765,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Stream actions incrementally",
-                "Dispatch validated actions as tokens arrive instead of waiting for full replies.",
+                "Act while still thinking",
+                "Starts the first step before the whole plan is ready. Faster.",
                 s.cfg_snapshot.streaming_execution,
                 "sw-stream-exec",
                 |s: &mut CompanionState| {
@@ -2747,8 +2776,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Pointer-independent mode",
-                "Never move the real Windows cursor; explain if a gesture needs foreground pointer.",
+                "Leave my mouse alone",
+                "Never moves your own mouse. Some jobs will not work.",
                 s.cfg_snapshot.pointer_independent_mode,
                 "sw-ptr-indep",
                 |s: &mut CompanionState| {
@@ -2758,8 +2787,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Numbered screenshot badges (Set-of-Mark)",
-                "Stamp #1-#48 badges onto model fallback screenshots so fast models click accurately.",
+                "Number the buttons for the AI",
+                "Helps small AI models click the right thing.",
                 s.cfg_snapshot.set_of_mark_enabled,
                 "sw-som",
                 |s: &mut CompanionState| {
@@ -2769,8 +2798,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Bypass action permissions",
-                "Skip confirmation popups before sending, posting, commenting, or deleting. When off, a dark monotone popup asks by click or voice (\"Yes\" / \"No\").",
+                "Do not ask before sending or deleting",
+                "Leave this off to be asked first. You can answer yes or no by voice.",
                 !s.cfg_snapshot.confirm_dialog_enabled,
                 "sw-confirm-dlg",
                 |s: &mut CompanionState| {
@@ -2780,8 +2809,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Track network health",
-                "Detect weak or offline internet and distinguish it from slow AI providers.",
+                "Watch the internet",
+                "Tries again by itself when the connection drops.",
                 s.cfg_snapshot.network_health_monitoring,
                 "sw-net-health",
                 |s: &mut CompanionState| {
@@ -2832,22 +2861,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Speak answers",
-                "Says short results aloud. Start talking or press Esc to stop it.",
-                s.cfg_snapshot.voice.speak_answers,
-                "sw-speak-answers",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.voice.speak_answers = !s.cfg_snapshot.voice.speak_answers;
-                    if !s.cfg_snapshot.voice.speak_answers {
-                        buadive_voice::stop_speaking();
-                    }
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Context speech correction",
-                "Normalize app & channel names from screen context without changing dictated text.",
+                "Correct names I say",
+                "Uses what is on the screen to spell app and channel names.",
                 s.cfg_snapshot.voice.contextual_correction,
                 "sw-ctx-corr",
                 |s: &mut CompanionState| {
@@ -2965,14 +2980,15 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers", "Updates"], Some(s.settings_page))
-            .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
+        .child(SegmentedControl::new(&PAGES.map(|(name, _)| name), PAGES.iter().position(|(_, page)| *page == s.settings_page))
+            .key("settings-section").fit().on_pick(|s: &mut CompanionState, at: usize, _| s.settings_page = PAGES[at].1).build(k))
         .child(match s.settings_page {
             1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
             2 => toggles_card,
+            5 => look_card,
             3 => roster_card,
             4 => {
                 let ready = crate::updates::ready();
@@ -3240,6 +3256,23 @@ fn code_block(content: &str, color: Color) -> El {
         )
 }
 
+/// The pages of Settings as shown, with their numbers.
+const PAGES: [(&str, usize); 6] =
+    [("Look and voice", 5), ("AI", 0), ("Microphone", 1), ("Controls", 2), ("Providers", 3), ("Updates", 4)];
+const SPEEDS: [f32; 3] = [0.9, 1.12, 1.35];
+const LOOK_SAMPLE: &str = "# Your answers look like this\n- **Short** points, one per line\n- The **important words** stand out\n- It goes away by itself, or press Esc";
+
+/// A setting with a few choices.
+fn choice_row(title: &str, subtitle: &str, choices: El) -> El {
+    row().w_full().py(4.0).items_center().justify_between().gap(12.0)
+        .child(
+            col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+                .child(text(title.to_string()).font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
+                .child(text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim())),
+        )
+        .child(choices)
+}
+
 fn toggle_row(
     title: &str,
     subtitle: &str,
@@ -3276,7 +3309,7 @@ fn toggle_row(
                 .key(key)
                 .label(title)
                 .hide_label()
-                .track_on_color(text_primary())
+                .track_on_color(accent())
                 .on_toggle(on_toggle)
                 .build(k),
         )
@@ -3769,6 +3802,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             }
         }
         "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
+        "look" => { state.tab = ActiveTab::Models; state.settings_page = 5; }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
         "byok" => {
             state.tab = ActiveTab::Models;

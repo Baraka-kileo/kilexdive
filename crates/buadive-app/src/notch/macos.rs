@@ -26,7 +26,6 @@ enum Input {
     Wake,
     Toggle,
     Lens,
-    ToggleMode,
     Hover(f64, f64),
     Leave,
     Click(f64, f64),
@@ -79,11 +78,6 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             let (x, y) = self.top_left(event);
             send(Input::Click(x, y));
-        }
-
-        #[unsafe(method(rightMouseUp:))]
-        fn right_mouse_up(&self, _event: &NSEvent) {
-            send(Input::ToggleMode);
         }
     }
 );
@@ -176,7 +170,6 @@ fn handle(input: Input) {
     match input {
         Input::Toggle => toggle_mic(Window),
         Input::Lens => trigger_dive_lens_point(Window),
-        Input::ToggleMode => toggle_notch_mode(Window),
         Input::Wake => {
             if let Some(st) = state_slot().lock().as_mut() {
                 st.last_tick = Instant::now();
@@ -209,9 +202,9 @@ fn pixels(x: f64, y: f64) -> (i32, i32) {
 
 fn hover(change: impl FnOnce(&mut NotchWindowState)) {
     let changed = state_slot().lock().as_mut().is_some_and(|st| {
-        let before = (st.hovered_row, st.hovered);
+        let before = st.hovered;
         change(st);
-        before != (st.hovered_row, st.hovered)
+        before != st.hovered
     });
     if changed {
         render_and_present(Window);

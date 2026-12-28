@@ -18,6 +18,7 @@ mod record;
 pub mod recorder;
 pub mod screenshot;
 pub mod som;
+pub mod style;
 pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};

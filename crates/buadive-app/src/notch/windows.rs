@@ -75,7 +75,7 @@ fn display_scale(display: Display) -> f32 {
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down)
     };
     let scale = if read.is_ok() { across as f32 / 96. } else { 1. };
-    scale.clamp(1., 2.5).min((display.2 - display.0 - 32).max(EXP_W) as f32 / EXP_W as f32)
+    scale.clamp(1., 2.5).min(((display.2 - display.0 - 32) as f32 / compact::MAX_W).max(1.))
 }
 
 /// Where the notch should be now, given the display the user works on.
@@ -154,7 +154,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     // Point 0, 0 is always on the main display.
     let display = display_at(0, 0).unwrap_or((0, 0, 1280, 720));
     *DISPLAY.lock() = (display, None);
-    let init_x = (display.0 + display.2 - IDLE_W) / 2;
+    let init_x = (display.0 + display.2 - compact::REST[0] as i32) / 2;
 
     let hwnd = unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -175,8 +175,8 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             WS_POPUP,
             init_x,
             display.1,
-            IDLE_W,
-            IDLE_H,
+            compact::REST[0] as i32,
+            compact::REST[1] as i32,
             None,
             None,
             hinstance,
@@ -391,9 +391,9 @@ unsafe extern "system" fn notch_wnd_proc(
                         }
                         st.tracking_mouse = true;
                     }
-                    let before = (st.hovered_row, st.hovered);
+                    let before = st.hovered;
                     update_hover(st, x, y);
-                    before != (st.hovered_row, st.hovered)
+                    before != st.hovered
                 } else {
                     false
                 }
@@ -408,7 +408,7 @@ unsafe extern "system" fn notch_wnd_proc(
                 let mut guard = state_slot().lock();
                 if let Some(st) = guard.as_mut() {
                     st.tracking_mouse = false;
-                    let had = st.hovered_row.is_some() || st.hovered != NotchHit::None;
+                    let had = st.hovered != NotchHit::None;
                     st.clear_hover();
                     had
                 } else {
@@ -424,10 +424,6 @@ unsafe extern "system" fn notch_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             handle_notch_click(hwnd, x, y);
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            toggle_notch_mode(hwnd);
             LRESULT(0)
         }
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
@@ -553,7 +549,7 @@ fn is_cursor_over_interactive(hwnd: HWND) -> bool {
             return false;
         }
     }
-    hit_test_expanded(st, pt.x, pt.y) != NotchHit::None
+    !matches!(hit_test_expanded(st, pt.x, pt.y), NotchHit::None | NotchHit::Body)
 }
 
 pub(super) fn escape_down() -> bool {

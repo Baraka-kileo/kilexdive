@@ -12,6 +12,8 @@ impl Voice {
     pub fn start(&mut self, text: &str) -> Result<()> {
         // After "--" a text can never be read as an option.
         let child = Command::new("/usr/bin/say")
+            .arg("-r")
+            .arg(((175. * super::speaking_rate()) as u32).to_string())
             .arg("--")
             .arg(text)
             .stdin(Stdio::null())

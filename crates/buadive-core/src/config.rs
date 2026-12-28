@@ -214,32 +214,6 @@ pub enum VoiceFeedbackMode {
     Conversational,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum NotchMode {
-    /// Sleek single-row monotone Dynamic Island pill with expandable/hideable output drawer.
-    #[default]
-    Compact,
-    /// Full original multi-row notch showing live speech, plan, tools, and reply.
-    Detailed,
-}
-
-impl NotchMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            NotchMode::Compact => "Compact",
-            NotchMode::Detailed => "Detailed",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            NotchMode::Compact => NotchMode::Detailed,
-            NotchMode::Detailed => NotchMode::Compact,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     pub enabled: bool,
@@ -266,6 +240,9 @@ pub struct VoiceConfig {
     /// Say short results aloud with a voice from this computer
     #[serde(default = "default_true")]
     pub speak_answers: bool,
+    /// How fast it speaks. 1.0 is the usual speed of the voice
+    #[serde(default = "default_speaking_rate")]
+    pub speaking_rate: f32,
     /// Opt-in on-device speaker filtering (off by default; Stop always bypasses speaker checks)
     #[serde(default = "default_false")]
     pub speaker_filter_enabled: bool,
@@ -278,6 +255,10 @@ pub struct VoiceConfig {
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
+}
+
+fn default_speaking_rate() -> f32 {
+    1.12
 }
 
 /// Speech library, speech model and voice detector.
@@ -354,6 +335,7 @@ impl Default for VoiceConfig {
             contextual_correction: true,
             english_only: true,
             speak_answers: true,
+            speaking_rate: default_speaking_rate(),
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
@@ -579,15 +561,18 @@ pub struct AppConfig {
     /// Monitor network reachability & latency to distinguish weak internet from slow providers
     #[serde(default = "default_true")]
     pub network_health_monitoring: bool,
-    /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
-    #[serde(default)]
-    pub notch_mode: NotchMode,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
     /// Write replies on a blank part of the screen instead of in the notch
     #[serde(default = "default_true")]
     pub answers_on_screen: bool,
+    /// Name of the colour of the face, the pointer, notes and marks
+    #[serde(default = "default_accent")]
+    pub accent: String,
+    /// Bigger letters in answers on the screen
+    #[serde(default)]
+    pub large_answers: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -630,9 +615,10 @@ impl Default for AppConfig {
             controller_observation_mode: false,
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
-            notch_mode: NotchMode::Compact,
             hide_notch: false,
             answers_on_screen: true,
+            accent: default_accent(),
+            large_answers: false,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -644,6 +630,10 @@ impl Default for AppConfig {
             byok: ByokConfig::default(),
         }
     }
+}
+
+fn default_accent() -> String {
+    "Pink".into()
 }
 
 impl AppConfig {
@@ -871,8 +861,6 @@ mod tests {
         assert!(cfg.streaming_execution);
         assert!(!cfg.pointer_independent_mode);
         assert!(cfg.network_health_monitoring);
-        assert_eq!(cfg.notch_mode, NotchMode::Compact);
-        assert_eq!(cfg.notch_mode.toggled(), NotchMode::Detailed);
         assert_eq!(cfg.readiness_ttl_secs, 120);
         cfg.model = "gemini-4-neon-high".into();
         cfg.normalize_model_variant();
@@ -890,10 +878,15 @@ mod tests {
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
+        assert!(fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
+        assert!(fields["voice"].as_object_mut().unwrap().remove("speaking_rate").is_some());
+        // The old notch had a style of its own, which is gone.
+        fields.insert("notch_mode".into(), "detailed".into());
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
         assert!(cfg.answers_on_screen);
+        assert!(cfg.accent == "Pink" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);

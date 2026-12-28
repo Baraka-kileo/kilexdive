@@ -1,12 +1,12 @@
 use anyhow::{anyhow, Result};
 use crate::panel::{monitor_at, pump_messages, Panel};
 use fontdue::Font;
-use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
+use crate::typography::{draw_text_at, inter, measure_text};
 use serde::{Deserialize, Serialize};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +64,13 @@ pub enum AnnotationItem {
         color: Option<String>,
     },
 }
+
+const PINK: (u8, u8, u8) = (229, 53, 143);
+const DARK: (u8, u8, u8) = (16, 24, 26);
+const TEXT: f32 = 15.;
+const PILL_H: i32 = 34;
+/// How long the pen takes to draw something new.
+const DRAW: Duration = Duration::from_millis(420);
 
 enum AnnotateCmd {
     Show {
@@ -132,10 +139,14 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     let mut active_items: Vec<AnnotationItem> = Vec::new();
     let mut expires_at: Option<Instant> = None;
     let mut visible = false;
+    // When the newest items appeared, and how many older ones are already drawn.
+    let mut drawing: Option<(Instant, usize)> = None;
 
     loop {
         pump_messages();
-        let wait = if visible {
+        let wait = if drawing.is_some() {
+            Duration::from_millis(8)
+        } else if visible {
             Duration::from_millis(45)
         } else {
             Duration::from_millis(120)
@@ -148,11 +159,11 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 duration_ms,
                 append,
             }) => {
-                if append {
-                    active_items.extend(items);
-                } else {
-                    active_items = items;
+                if !append {
+                    active_items.clear();
                 }
+                drawing = Some((Instant::now(), active_items.len()));
+                active_items.extend(items);
                 expires_at = if duration_ms == 0 {
                     None
                 } else {
@@ -162,6 +173,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             }
             Ok(AnnotateCmd::Clear) => {
                 active_items.clear();
+                drawing = None;
                 expires_at = None;
                 if visible {
                     panel.set_visible(false);
@@ -176,6 +188,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             if let Some(exp) = expires_at {
                 if Instant::now() >= exp {
                     active_items.clear();
+                    drawing = None;
                     expires_at = None;
                     panel.set_visible(false);
                     visible = false;
@@ -184,10 +197,18 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             }
         }
 
-        if dirty && !active_items.is_empty() {
-            if let Some((ox, oy, pixmap)) = render_annotations(&active_items, font) {
+        let (drawn, before) = drawing.map_or((1., 0), |(since, before)| {
+            ((since.elapsed().as_secs_f32() / DRAW.as_secs_f32()).min(1.), before)
+        });
+        if (dirty || drawing.is_some()) && !active_items.is_empty() {
+            if drawn >= 1. {
+                drawing = None;
+            }
+            if let Some((ox, oy, pixmap)) = render_annotations(&active_items, font, drawn, before) {
                 panel.present(ox, oy, &pixmap, 1.0);
-                panel.raise();
+                if dirty {
+                    panel.raise();
+                }
                 if !visible {
                     panel.set_visible(true);
                     visible = true;
@@ -200,8 +221,18 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
 
 // Lay out callouts once in screen coordinates, before allocating the transparent surface.
 struct Callout {
-    x: i32, y: i32, width: i32, text: String, color: (u8, u8, u8),
+    x: i32, y: i32, width: i32, text: String, color: (u8, u8, u8), badge: bool,
 }
+
+impl Callout {
+    fn height(&self) -> i32 {
+        if self.badge { BADGE_H } else { PILL_H }
+    }
+}
+
+/// Size and height of the numbers on controls.
+const BADGE: f32 = 12.;
+const BADGE_H: i32 = 20;
 
 fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
     let (x, top, bottom, label, color, standalone) = match item {
@@ -218,24 +249,31 @@ fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
     };
     let text = label.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() { return None; }
-    let text = crate::typography::fit(&text, 14., font, 340.);
-    let width = measure_text(&text, 14., font).ceil() as i32 + 24;
-    let mut pos = Callout { x, y: if standalone { top } else { top - 38 }, width, text,
-        color: parse_color(color.as_deref()) };
+    // A control's number is a small badge on its corner, so that it covers nothing.
+    if is_number(&text) {
+        let number = &text[1..];
+        let width = (measure_text(number, BADGE, font).ceil() as i32 + 10).max(BADGE_H);
+        return Some(Callout { x: x - 6, y: top - 8, width, text: number.into(), color: parse_color(color.as_deref()), badge: true });
+    }
+    let text = crate::typography::fit(&text, TEXT, font, 340.);
+    let width = measure_text(&text, TEXT, font).ceil() as i32 + 26;
+    let mut pos = Callout { x, y: if standalone { top } else { top - PILL_H - 8 }, width, text,
+        color: parse_color(color.as_deref()), badge: false };
     if let Some((left, screen_top, right, screen_bottom)) = monitor_at(x, top) {
         pos.x = x.clamp(left + 6, (right - width - 6).max(left + 6));
         if !standalone && pos.y < screen_top + 6 { pos.y = bottom + 8; }
-        pos.y = pos.y.clamp(screen_top + 6, (screen_bottom - 36).max(screen_top + 6));
+        pos.y = pos.y.clamp(screen_top + 6, (screen_bottom - PILL_H - 6).max(screen_top + 6));
     }
     Some(pos)
 }
 
 pub fn compute_bounds(items: &[AnnotationItem]) -> Option<(i32, i32, i32, i32)> {
-    let labels = items.iter().filter_map(|item| callout(item, inter(true))).collect::<Vec<_>>();
+    let labels = items.iter().filter_map(|item| callout(item, inter(true)))
+        .map(|l| (l.x, l.y, l.width, l.height())).collect::<Vec<_>>();
     bounds(items, &labels)
 }
 
-fn bounds(items: &[AnnotationItem], labels: &[Callout]) -> Option<(i32, i32, i32, i32)> {
+fn bounds(items: &[AnnotationItem], labels: &[(i32, i32, i32, i32)]) -> Option<(i32, i32, i32, i32)> {
     let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     let mut include = |x: i32, y: i32| {
         l = l.min(x);
@@ -264,216 +302,135 @@ fn bounds(items: &[AnnotationItem], labels: &[Callout]) -> Option<(i32, i32, i32
             AnnotationItem::Label { .. } => {}
         }
     }
-    for label in labels {
-        include(label.x, label.y);
-        include(label.x + label.width, label.y + 30);
+    for &(x, y, width, height) in labels {
+        include(x, y);
+        include(x + width, y + height);
     }
     if l == i32::MAX { return None; }
     Some((l - 20, t - 20, (r - l + 40).clamp(16, 3840), (b - t + 40).clamp(16, 2160)))
 }
 
-fn render_annotations(items: &[AnnotationItem], font: Option<&Font>) -> Option<(i32, i32, Pixmap)> {
-    let labels = items.iter().filter_map(|item| callout(item, font)).collect::<Vec<_>>();
-    let (ox, oy, w, h) = bounds(items, &labels)?;
+/// Draws a line up to `drawn`, from 0 to 1 of its length, like a pen that is still moving.
+fn trace(pixmap: &mut Pixmap, path: &tiny_skia::Path, length: f32, rgb: (u8, u8, u8), width: f32, drawn: f32) {
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    paint.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+    let dash = if drawn < 1. { StrokeDash::new(vec![(length * drawn).max(0.1), length * 2.], 0.) } else { None };
+    let stroke = Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, dash, ..Stroke::default() };
+    pixmap.stroke_path(path, &paint, &stroke, Transform::identity(), None);
+}
+
+/// Items from `before` on are drawn up to `drawn`. The ones before are finished.
+fn render_annotations(
+    items: &[AnnotationItem], font: Option<&Font>, drawn: f32, before: usize,
+) -> Option<(i32, i32, Pixmap)> {
+    let labels = items.iter().enumerate().filter_map(|(i, item)| Some((i, callout(item, font)?))).collect::<Vec<_>>();
+    let boxes = labels.iter().map(|(_, l)| (l.x, l.y, l.width, l.height())).collect::<Vec<_>>();
+    let (ox, oy, w, h) = bounds(items, &boxes)?;
     let mut pixmap = Pixmap::new(w as u32, h as u32)?;
+    let eased = 1. - (1. - drawn).powi(3);
+    let at = |x: i32, y: i32| ((x - ox) as f32, (y - oy) as f32);
 
-    for item in items {
+    for (i, item) in items.iter().enumerate() {
+        let pen = if i < before { 1. } else { eased };
         match item {
-            AnnotationItem::Box {
-                x,
-                y,
-                width,
-                height,
-                color,
-                label: _,
-                fill_alpha,
-            } => {
+            // Only a badge.
+            AnnotationItem::Box { label: Some(label), .. } if is_number(label) => {}
+            AnnotationItem::Box { x, y, width, height, color, fill_alpha, .. } => {
                 let rgb = parse_color(color.as_deref());
-                let lx = (*x - ox) as f32;
-                let ly = (*y - oy) as f32;
-                let lw = (*width).max(6) as f32;
-                let lh = (*height).max(6) as f32;
-
-                // Translucent highlight fill + crisp accent outline
-                if let Some(path) = rounded_rect(lx, ly, lw, lh, 7.0) {
-                    let mut fill = Paint::default();
-                    fill.set_color(Color::from_rgba8(
-                        rgb.0,
-                        rgb.1,
-                        rgb.2,
-                        fill_alpha.unwrap_or(18),
-                    ));
-                    fill.anti_alias = true;
+                let (x, y) = at(*x, *y);
+                let (w, h) = ((*width).max(6) as f32, (*height).max(6) as f32);
+                if let Some(path) = rounded_rect(x, y, w, h, 9.) {
+                    let mut fill = Paint { anti_alias: true, ..Paint::default() };
+                    fill.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, (f32::from(fill_alpha.unwrap_or(16)) * pen) as u8));
                     pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-
-                    let mut border = Paint::default();
-                    border.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 245));
-                    border.anti_alias = true;
-                    pixmap.stroke_path(
-                        &path,
-                        &border,
-                        &Stroke { width: 2.0, ..Stroke::default() },
-                        Transform::identity(),
-                        None,
-                    );
+                    trace(&mut pixmap, &path, (w + h) * 2., rgb, 3., pen);
                 }
-
             }
-
-            AnnotationItem::Circle {
-                cx,
-                cy,
-                rx,
-                ry,
-                color,
-                label: _,
-            } => {
+            AnnotationItem::Circle { cx, cy, rx, ry, color, .. } => {
+                let (cx, cy) = at(*cx, *cy);
+                let (rx, ry) = (rx.abs().max(6) as f32, ry.unwrap_or(*rx).abs().max(6) as f32);
+                if let Some(path) = ellipse_path(cx, cy, rx, ry) {
+                    trace(&mut pixmap, &path, std::f32::consts::PI * (rx + ry) * 1.12, parse_color(color.as_deref()), 3., pen);
+                }
+            }
+            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, color, .. } => {
                 let rgb = parse_color(color.as_deref());
-                let lcx = (*cx - ox) as f32;
-                let lcy = (*cy - oy) as f32;
-                let rx_f = rx.abs().max(6) as f32;
-                let ry_f = ry.unwrap_or(*rx).abs().max(6) as f32;
-
-                if let Some(path) = ellipse_path(lcx, lcy, rx_f, ry_f) {
-                    let mut fill = Paint::default();
-                    fill.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 17));
-                    fill.anti_alias = true;
-                    pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-
-                    let mut border = Paint::default();
-                    border.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 245));
-                    border.anti_alias = true;
-                    pixmap.stroke_path(
-                        &path,
-                        &border,
-                        &Stroke { width: 2.0, ..Stroke::default() },
-                        Transform::identity(),
-                        None,
-                    );
+                let ((x0, y0), (x1, y1)) = (at(*from_x, *from_y), at(*to_x, *to_y));
+                let (dx, dy) = (x1 - x0, y1 - y0);
+                let length = dx.hypot(dy).max(1.);
+                // Bends a little, like one drawn by hand.
+                let bend = (length * 0.12).min(18.) / length;
+                let (mx, my) = ((x0 + x1) * 0.5 - dy * bend, (y0 + y1) * 0.5 + dx * bend);
+                let mut path = PathBuilder::new();
+                path.move_to(x0, y0);
+                path.quad_to(mx, my, x1, y1);
+                if let Some(path) = path.finish() {
+                    trace(&mut pixmap, &path, length * 1.08, rgb, 3., (pen * 1.25).min(1.));
                 }
-
+                let head = ((pen - 0.75) * 4.).clamp(0., 1.) * 13f32.min(length * 0.45);
+                if head > 1. {
+                    let angle = (y1 - my).atan2(x1 - mx);
+                    let mut path = PathBuilder::new();
+                    path.move_to(x1 - head * (angle - 0.55).cos(), y1 - head * (angle - 0.55).sin());
+                    path.line_to(x1, y1);
+                    path.line_to(x1 - head * (angle + 0.55).cos(), y1 - head * (angle + 0.55).sin());
+                    if let Some(path) = path.finish() {
+                        trace(&mut pixmap, &path, 1., rgb, 3., 1.);
+                    }
+                }
             }
-
-            AnnotationItem::Arrow {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                color,
-                label: _,
-            } => {
-                let rgb = parse_color(color.as_deref());
-                let x0 = (*from_x - ox) as f32;
-                let y0 = (*from_y - oy) as f32;
-                let x1 = (*to_x - ox) as f32;
-                let y1 = (*to_y - oy) as f32;
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len = dx.hypot(dy).max(1.0);
-                let ux = dx / len;
-                let uy = dy / len;
-                let head_len = 13.0f32.min(len * 0.45);
-                let head_w = 6.5f32;
-                let shaft_end_x = x1 - ux * (head_len * 0.7);
-                let shaft_end_y = y1 - uy * (head_len * 0.7);
-
-                let mut pb = PathBuilder::new();
-                pb.move_to(x0, y0);
-                pb.line_to(shaft_end_x, shaft_end_y);
-                if let Some(shaft) = pb.finish() {
-                    let mut line_p = Paint::default();
-                    line_p.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 250));
-                    line_p.anti_alias = true;
-                    pixmap.stroke_path(
-                        &shaft,
-                        &line_p,
-                        &Stroke {
-                            width: 2.6,
-                            line_cap: LineCap::Round,
-                            ..Stroke::default()
-                        },
-                        Transform::identity(),
-                        None,
-                    );
-                }
-
-                // Crisp filled arrowhead
-                let bx = x1 - ux * head_len;
-                let by = y1 - uy * head_len;
-                let px = -uy * head_w;
-                let py = ux * head_w;
-                let mut head_pb = PathBuilder::new();
-                head_pb.move_to(x1, y1);
-                head_pb.line_to(bx + px, by + py);
-                head_pb.line_to(bx - px, by - py);
-                head_pb.close();
-                if let Some(head) = head_pb.finish() {
-                    let mut hp = Paint::default();
-                    hp.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
-                    hp.anti_alias = true;
-                    pixmap.fill_path(&head, &hp, FillRule::Winding, Transform::identity(), None);
-                }
-
-            }
-
-            AnnotationItem::Line {
-                points,
-                color,
-                width,
-            } => {
+            AnnotationItem::Line { points, color, width } => {
                 if points.len() < 2 {
                     continue;
                 }
-                let rgb = parse_color(color.as_deref());
-                let stroke_w = width.unwrap_or(4.0).clamp(1.5, 24.0);
-                let mut pb = PathBuilder::new();
-                pb.move_to((points[0].0 - ox) as f32, (points[0].1 - oy) as f32);
-                for &(px, py) in &points[1..] {
-                    pb.line_to((px - ox) as f32, (py - oy) as f32);
+                let mut path = PathBuilder::new();
+                let mut length = 0.;
+                let mut last = at(points[0].0, points[0].1);
+                path.move_to(last.0, last.1);
+                for &(x, y) in &points[1..] {
+                    let next = at(x, y);
+                    path.line_to(next.0, next.1);
+                    length += (next.0 - last.0).hypot(next.1 - last.1);
+                    last = next;
                 }
-                if let Some(path) = pb.finish() {
-                    let mut p = Paint::default();
-                    p.set_color(Color::from_rgba8(rgb.0, rgb.1, rgb.2, 245));
-                    p.anti_alias = true;
-                    pixmap.stroke_path(
-                        &path,
-                        &p,
-                        &Stroke {
-                            width: stroke_w,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                        Transform::identity(),
-                        None,
-                    );
+                if let Some(path) = path.finish() {
+                    trace(&mut pixmap, &path, length.max(1.), parse_color(color.as_deref()), width.unwrap_or(4.).clamp(1.5, 24.), pen);
                 }
             }
-
             AnnotationItem::Label { .. } => {}
         }
     }
-    for label in &labels {
-        let x = (label.x - ox) as f32;
-        let y = (label.y - oy) as f32;
-        let w = label.width as f32;
-        let mut paint = Paint::default();
-        for (spread, dy, alpha) in [(4., 2., 12), (2., 1., 21), (1., 1., 32)] {
-            let path = rounded_rect(x - spread, y + dy - spread, w + spread * 2., 30. + spread * 2., 8. + spread)?;
-            paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
+    for (i, label) in &labels {
+        // The words come once the line has nearly arrived.
+        let show = if *i < before { 1. } else { ((drawn - 0.45) / 0.55).clamp(0., 1.) };
+        if show <= 0. {
+            continue;
+        }
+        let (x, y) = at(label.x, label.y);
+        let (w, h) = (label.width as f32, label.height() as f32);
+        let fade = |alpha: f32| (alpha * show) as u8;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let radius = if label.badge { h * 0.5 } else { 9. };
+        for (spread, down, alpha) in [(4., 2., 12.), (2., 1., 21.), (1., 1., 32.)] {
+            let path = rounded_rect(x - spread, y + down - spread, w + spread * 2., h + spread * 2., radius + spread)?;
+            paint.set_color(Color::from_rgba8(0, 0, 0, fade(alpha)));
             pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
-        let path = rounded_rect(x, y, w, 30., 8.)?;
-        let (r, g, b) = label.color;
-        paint.set_color(Color::from_rgba8(15 + r / 24, 15 + g / 24, 15 + b / 24, 255));
+        let path = rounded_rect(x, y, w, h, radius)?;
+        let (r, g, b) = if label.badge { label.color } else { DARK };
+        paint.set_color(Color::from_rgba8(r, g, b, fade(255.)));
         pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        paint.set_color(Color::from_rgba8(255, 255, 255, 65));
-        pixmap.stroke_path(&path, &paint, &Stroke { width: 1., ..Stroke::default() }, Transform::identity(), None);
-        if let Some(f) = font {
-            draw_text_premul(&mut pixmap, f, &label.text, 14., x as i32 + 12, y as i32 + 20, (250,250,251));
+        if let Some(font) = font {
+            let size = if label.badge { BADGE } else { TEXT };
+            let left = x + (w - measure_text(&label.text, size, Some(font))) * 0.5;
+            draw_text_at(&mut pixmap, font, &label.text, size, left, (y + h * 0.5 + size * 0.36).round() as i32, (255, 255, 255), show);
         }
     }
     Some((ox, oy, pixmap))
+}
+
+fn is_number(label: &str) -> bool {
+    label.trim().strip_prefix('#').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 pub fn preview(path: &str) -> Result<()> {
@@ -481,14 +438,14 @@ pub fn preview(path: &str) -> Result<()> {
         x: 150, y: 180, width: 268, height: 36, label: Some("Quarterly report.pdf".into()),
         color: None, fill_alpha: None,
     };
-    let (_, _, pm) = render_annotations(&[item], inter(true)).ok_or_else(|| anyhow!("No annotation"))?;
+    let (_, _, pm) = render_annotations(&[item], inter(true), 1., 0).ok_or_else(|| anyhow!("No annotation"))?;
     pm.save_png(path)?;
     Ok(())
 }
 
 pub fn parse_color(name: Option<&str>) -> (u8, u8, u8) {
     let Some(raw) = name.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (65, 124, 237);
+        return crate::style::accent().main;
     };
     if let Some(hex) = raw.strip_prefix('#') {
         if hex.len() == 6 && hex.is_ascii() {
@@ -506,11 +463,10 @@ pub fn parse_color(name: Option<&str>) -> (u8, u8, u8) {
         "yellow" | "amber" | "gold" => (250, 204, 21),
         "orange" => (251, 146, 60),
         "red" | "crimson" => (239, 68, 68),
-        "pink" | "magenta" | "rose" => (236, 72, 153),
+        "blue" | "cyan" | "sky" => (56, 189, 248),
         "purple" | "violet" => (168, 85, 247),
         "white" => (248, 250, 252),
-        "blue" | "cyan" | "sky" => (56, 189, 248),
-        _ => (56, 189, 248),
+        _ => PINK,
     }
 }
 
@@ -582,9 +538,37 @@ mod tests {
         ];
         let (ox, oy, w, h) = compute_bounds(&items).unwrap();
         assert!(ox < 320 && oy < 250 && w > 240 && h > 80);
-        let rendered = render_annotations(&items, None).unwrap();
-        assert!(rendered.2.data().iter().any(|&b| b > 0));
+        let ink = |drawn, before| {
+            let (_, _, picture) = render_annotations(&items, inter(true), drawn, before).unwrap();
+            picture.pixels().iter().filter(|p| p.alpha() > 200).count()
+        };
+        // The pen moves, and what was there before stays whole.
+        assert!(ink(0.1, 0) < ink(0.6, 0) && ink(0.6, 0) < ink(1., 0));
+        assert_eq!(ink(0., 3), ink(1., 0));
         assert_eq!(parse_color(Some("#FF6B6B")), (255, 107, 107));
         assert_eq!(parse_color(Some("green")), (34, 197, 94));
+        assert_eq!((parse_color(None), parse_color(Some("pink"))), (PINK, PINK));
+    }
+
+    #[test]
+    fn everything_drawn_on_the_screen_has_our_look() {
+        let label = |text: &str| Some(text.to_string());
+        let mut items = vec![
+            AnnotationItem::Box { x: 60, y: 90, width: 220, height: 40, color: None, label: label("The report is here"), fill_alpha: None },
+            AnnotationItem::Circle { cx: 420, cy: 110, rx: 70, ry: Some(34), color: None, label: label("Cheapest one") },
+            AnnotationItem::Arrow { from_x: 80, from_y: 260, to_x: 250, to_y: 210, color: None, label: label("Start here") },
+            AnnotationItem::Line { points: vec![(320, 270), (380, 220), (440, 250), (520, 190)], color: None, width: None },
+        ];
+        items.extend((1..=3).map(|n| AnnotationItem::Box {
+            x: 60 + n * 90, y: 320, width: 70, height: 30, color: None, label: label(&format!("#{n}")), fill_alpha: None,
+        }));
+        let (_, _, picture) = render_annotations(&items, inter(true), 1., 0).unwrap();
+        let blue = picture.pixels().iter().filter(|p| p.alpha() == 255 && p.blue() > 150 && p.red() < 100).count();
+        assert_eq!(blue, 0);
+        let badge = callout(&items[4], inter(true)).unwrap();
+        assert!(badge.badge && badge.text == "1" && badge.width < 30);
+        if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+            picture.save_png(std::path::Path::new(&dir).join("marks.png")).unwrap();
+        }
     }
 }
