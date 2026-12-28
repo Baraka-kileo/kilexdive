@@ -32,6 +32,24 @@ jobs:
           path: pictures
           retention-days: 7
 
+  notch-pictures:
+    name: Notch tests and pictures
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: New-Item -ItemType Directory -Force pictures
+      - run: cargo test --locked -p buadive-app notch
+        env:
+          BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\pictures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: notch-pictures
+          path: pictures
+          retention-days: 7
+
   build:
     name: Windows app
     runs-on: windows-latest

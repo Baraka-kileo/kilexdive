@@ -2,7 +2,7 @@
 use anyhow::{anyhow, Result};
 use tiny_skia::Pixmap;
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
     MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect, PeekMessageW,
     RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TranslateMessage, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
@@ -74,6 +74,7 @@ impl Panel {
 
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {
         present_layered(self.0, x, y, pixmap, opacity);
+        crate::record::keep(self.0.0 as isize, x, y, pixmap, opacity, false);
     }
 
     /// Windows positions are in pixels, so the pixmap is shown as it is.
@@ -96,6 +97,7 @@ impl Panel {
     }
 
     pub fn set_visible(&self, visible: bool) {
+        crate::record::show(self.0.0 as isize, visible);
         unsafe {
             let _ = ShowWindow(self.0, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
@@ -104,6 +106,7 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        crate::record::record_layer_gone(self.0.0 as isize);
         unsafe {
             let _ = DestroyWindow(self.0);
         }
@@ -128,9 +131,19 @@ pub(crate) fn unit_at(x: i32, y: i32) -> f32 {
     if read.is_ok() { (across as f32 / 96.).clamp(1., 4.) } else { 1. }
 }
 
-/// Pixels per unit of size on the main display.
-pub(crate) fn main_scale() -> f32 {
-    unit_at(0, 0)
+/// Pixels to draw per unit of size.
+pub(crate) fn density_at(x: i32, y: i32) -> f32 {
+    unit_at(x, y)
+}
+
+/// `(left, top, right, bottom)` of the display with the window the user is working in.
+pub fn active_monitor() -> (i32, i32, i32, i32) {
+    let window = unsafe { GetForegroundWindow() };
+    let mut r = RECT::default();
+    let middle = (!window.0.is_null() && unsafe { GetWindowRect(window, &mut r) }.is_ok() && r.right - r.left > 40)
+        .then(|| ((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    let (x, y) = middle.or_else(crate::input::cursor_pos).unwrap_or((0, 0));
+    monitor_at(x, y).unwrap_or((0, 0, 1280, 720))
 }
 
 /// False if the user turned animations off in Windows.
@@ -145,6 +158,11 @@ pub(crate) fn animations_on() -> bool {
         )
     };
     read.is_err() || on != 0
+}
+
+/// Whether the left button is down, or was pressed since the last call.
+pub(crate) fn left_pressed() -> bool {
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8001) != 0
 }
 
 pub(crate) fn escape_down() -> bool {

@@ -1,15 +1,21 @@
-use crate::panel::{escape_down, monitor_at, pump_messages, Panel};
+//! The pink pointer. It comes out of the notch when a job starts, stays for the whole job, changes
+//! shape with what it does, and goes back when the job ends. What it is doing is said in the notch.
+use crate::panel::{active_monitor, escape_down, pump_messages, unit_at, Panel};
 use anyhow::Result;
 use buadive_core::SteeringHub;
-use fontdue::Font;
-use crate::typography::{inter, measure_text, draw_text as draw_text_premul};
-use std::sync::mpsc;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
-const CANVAS_W: i32 = 340;
-const CANVAS_H: i32 = 120;
-const CURSOR_TIP_X: i32 = 40;
-const CURSOR_TIP_Y: i32 = 40;
+use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+
+const PINK: (u8, u8, u8) = (229, 53, 143);
+/// Pointer size compared with the drawing.
+const SIZE: f32 = 1.2;
+const TRAIL: usize = 7;
+/// Pause at the end of a job before the pointer goes back to the notch.
+const LINGER: Duration = Duration::from_millis(420);
+const FRAME: Duration = Duration::from_millis(14);
 
 #[derive(Debug, Clone)]
 pub struct CursorState {
@@ -19,304 +25,714 @@ pub struct CursorState {
     pub visible: bool,
 }
 
+/// What the pointer looks like while it works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// Clicking and pointing.
+    Arrow,
+    /// Writing and drawing.
+    Pen,
+    /// Dragging.
+    Hand,
+    /// Choosing an area of the screen.
+    Cross,
+    /// Waiting for a page.
+    Ring,
+}
+
 enum CursorCmd {
-    GlideTo {
-        x: i32,
-        y: i32,
-        duration_ms: u64,
-        label: String,
-        ripple: bool,
-    },
+    GlideTo { to: (f32, f32), ms: f32, ripple: bool },
     Follow(i32, i32),
+    /// Where the next letter of a note goes.
+    Pen(i32, i32),
+    PenDone,
+    Shape(Shape),
+    Working(bool),
+    Outline { rect: (i32, i32, i32, i32), crop: bool },
+    /// Carries the last cropped picture to a place.
+    Carry(i32, i32),
     Hide,
     Shutdown,
 }
 
-/// Skydive-style animated Win32 layered cursor overlay with pearl cursor,
-/// smooth curved glide, click ripple, floating action pill, and instant human-override stop.
+/// Where the pointer is, or `None` while it is away.
+static PLACE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static PEN: Mutex<Option<mpsc::Sender<CursorCmd>>> = Mutex::new(None);
+
+pub fn pointer_position() -> Option<(i32, i32)> {
+    *PLACE.lock()
+}
+
+/// Notes are drawn by another thread, and the pointer writes them.
+pub(crate) fn pen_at(x: i32, y: i32) {
+    if let Some(tx) = PEN.lock().as_ref() {
+        let _ = tx.send(CursorCmd::Pen(x, y));
+    }
+}
+
+pub(crate) fn pen_done() {
+    if let Some(tx) = PEN.lock().as_ref() {
+        let _ = tx.send(CursorCmd::PenDone);
+    }
+}
+
 #[derive(Clone)]
 pub struct CursorAnimator {
     tx: mpsc::Sender<CursorCmd>,
     hub: SteeringHub,
+    arrival: Arc<Mutex<Instant>>,
 }
 
 impl CursorAnimator {
-    pub fn start(hub: SteeringHub, human_override: bool) -> Result<Self> {
+    pub fn start(hub: SteeringHub, _human_override: bool) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<CursorCmd>();
-
         let worker = hub.clone();
-        std::thread::Builder::new()
-            .name("buadive-cursor-overlay".into())
-            .spawn(move || {
-                if let Err(e) = run_overlay_loop(rx, worker, human_override) {
-                    tracing::warn!("Cursor overlay thread ended: {e:#}");
-                }
-            })?;
-
-        Ok(Self { tx, hub })
+        std::thread::Builder::new().name("buadive-cursor-overlay".into()).spawn(move || {
+            if let Err(e) = run_overlay_loop(rx, worker) {
+                tracing::warn!("Cursor overlay thread ended: {e:#}");
+            }
+        })?;
+        *PEN.lock() = Some(tx.clone());
+        Ok(Self { tx, hub, arrival: Arc::new(Mutex::new(Instant::now())) })
     }
 
-    /// Presentation runs independently. Never put animation on the input path.
-    pub fn glide_to(&self, x: i32, y: i32, duration_ms: u64, label: impl Into<String>, ripple: bool) -> bool {
+    /// Starts moving and returns at once. Use `arrive` to act when the pointer gets there. The label
+    /// is not drawn: the notch says what is happening.
+    pub fn glide_to(&self, x: i32, y: i32, duration_ms: u64, _label: impl Into<String>, ripple: bool) -> bool {
         if self.hub.is_cancelled() || is_escape_pressed() {
             self.hub.request_cancel();
             return false;
         }
-        let _ = self.tx.send(CursorCmd::GlideTo { x, y, duration_ms, label: label.into(), ripple });
+        let from = pointer_position().unwrap_or_else(|| {
+            let (x, y) = home();
+            (x as i32, y as i32)
+        });
+        let far = ((x - from.0) as f32).hypot((y - from.1) as f32);
+        // A short time asked for by a fast series of moves is kept.
+        let ms = if duration_ms < 100 { travel(far).min(duration_ms as f32) } else { travel(far) };
+        *self.arrival.lock() = Instant::now() + Duration::from_secs_f32(ms / 1000.);
+        self.send(CursorCmd::GlideTo { to: (x as f32, y as f32), ms, ripple });
         true
+    }
+
+    /// Waits until the pointer is there, so that a click is seen where it happens. False if the job
+    /// was stopped on the way.
+    pub fn arrive(&self) -> bool {
+        let end = (*self.arrival.lock()).min(Instant::now() + Duration::from_millis(260));
+        loop {
+            if self.hub.is_cancelled() {
+                return false;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(8)));
+        }
     }
 
     /// Track submitted gesture samples. The renderer coalesces them at frame rate.
     pub fn follow(&self, x: i32, y: i32) {
-        let _ = self.tx.send(CursorCmd::Follow(x, y));
+        self.send(CursorCmd::Follow(x, y));
     }
 
-    pub fn set_label(&self, label: impl Into<String>) {
-        let _ = self.glide_to(96, 144, 165, label, false);
+    pub fn shape(&self, shape: Shape) {
+        self.send(CursorCmd::Shape(shape));
+    }
+
+    /// Whether a job is running. The pointer stays on the screen for all of it.
+    pub fn working(&self, on: bool) {
+        self.send(CursorCmd::Working(on));
+    }
+
+    /// Lights up the item about to be clicked, or shows the area being cropped.
+    pub fn outline(&self, rect: (i32, i32, i32, i32), crop: bool) {
+        self.send(CursorCmd::Outline { rect, crop });
+    }
+
+    /// Shows the last cropped picture travelling to where it is pasted. Does nothing without one.
+    pub fn carry_to(&self, x: i32, y: i32) {
+        self.send(CursorCmd::Carry(x, y));
     }
 
     pub fn hide(&self) {
-        let _ = self.tx.send(CursorCmd::Hide);
+        self.send(CursorCmd::Hide);
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(CursorCmd::Shutdown);
+        self.send(CursorCmd::Shutdown);
     }
+
+    fn send(&self, command: CursorCmd) {
+        let _ = self.tx.send(command);
+    }
+}
+
+/// Milliseconds for a move. Far ones take a little longer, never in proportion.
+fn travel(far: f32) -> f32 {
+    (80. + 30. * (1. + far / 24.).log2()) / 1.3
+}
+
+/// Just below the notch.
+fn home() -> (f32, f32) {
+    let (left, top, right, _) = active_monitor();
+    let (x, y) = ((left + right) / 2, top + 20);
+    (x as f32, top as f32 + 40. * unit_at(x, y))
 }
 
 struct Motion {
     start: Instant,
     from: (f32, f32),
     to: (f32, f32),
-    duration: f32,
-    label: String,
+    ms: f32,
+    /// Straight, for following a gesture or an edge.
+    line: bool,
     ripple: bool,
-    tracking: bool,
 }
 
 impl Motion {
-    fn sample(&self, now: Instant) -> ((f32, f32), f32, f32) {
-        let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
-        let t = (ms / self.duration).min(1.);
-        let u = 1. - (1. - t).powi(3);
+    /// The position, and whether it has arrived.
+    fn sample(&self, now: Instant) -> ((f32, f32), bool) {
+        let t = (now.saturating_duration_since(self.start).as_secs_f32() * 1000. / self.ms.max(1.)).min(1.);
+        // Leaves gently, arrives softly.
+        let u = 0.35 * t * t * t * (10. + t * (6. * t - 15.)) + 0.65 * (1. - (1. - t).powi(4));
         let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
-        let arc = if self.tracking { 0. } else {
-            4. * u * (1. - u) * 0.085f32.min(48. / dx.hypot(dy).max(1.))
-        };
-        let pos = (self.from.0 + dx * u - dy * arc, self.from.1 + dy * u + dx * arc);
-        let arrival = ms - self.duration;
-        let pulse = if self.ripple { (arrival / 320.).clamp(0., 1.) } else { 0. };
-        let alpha = ((820. - arrival) / 190.).clamp(0., 1.);
-        (pos, pulse, alpha)
+        let arc = if self.line { 0. } else { 4. * u * (1. - u) * 0.085f32.min(34. / dx.hypot(dy).max(1.)) };
+        if t >= 1. {
+            return (self.to, true);
+        }
+        ((self.from.0 + dx * u - dy * arc, self.from.1 + dy * u + dx * arc), false)
     }
 }
 
-fn run_overlay_loop(
-    rx: mpsc::Receiver<CursorCmd>,
-    hub: SteeringHub,
-    _human_override: bool,
-) -> Result<()> {
-    let font = inter(true);
+/// Everything about the pointer that changes over time.
+struct Pointer {
+    at: (f32, f32),
+    motion: Option<Motion>,
+    shape: Shape,
+    shaped: Instant,
+    /// Sideways speed, which tilts it.
+    speed: (f32, f32),
+    trail: VecDeque<(f32, f32)>,
+    /// 1 normally, smaller while it presses.
+    press: f32,
+    pressed: Option<Instant>,
+    ring: Option<(Instant, (f32, f32))>,
+    opacity: f32,
+    working: bool,
+    /// When to go back to the notch, once nothing is happening.
+    leave: Option<Instant>,
+    leaving: bool,
+    frame: Instant,
+}
+
+impl Pointer {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { at: (0., 0.), motion: None, shape: Shape::Arrow, shaped: now, speed: (0., 0.), trail: VecDeque::new(),
+            press: 1., pressed: None, ring: None, opacity: 0., working: false, leave: None, leaving: false, frame: now }
+    }
+
+    fn away(&self) -> bool {
+        self.opacity <= 0. && self.motion.is_none()
+    }
+
+    fn change(&mut self, shape: Shape) {
+        if self.shape != shape {
+            (self.shape, self.shaped) = (shape, Instant::now());
+        }
+    }
+
+    fn go(&mut self, to: (f32, f32), ms: f32, line: bool, ripple: bool) {
+        let now = Instant::now();
+        if self.away() {
+            self.at = home();
+            self.trail.clear();
+            self.frame = now;
+        }
+        self.leaving = false;
+        self.leave = (!self.working).then(|| now + Duration::from_secs_f32(ms / 1000.) + LINGER);
+        self.motion = Some(Motion { start: now, from: self.at, to, ms, line, ripple });
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = (now.saturating_duration_since(self.frame).as_secs_f32() * 1000.).clamp(1., 60.);
+        self.frame = now;
+        if self.away() && self.leave.is_none() {
+            return;
+        }
+        if self.leave.is_some_and(|at| now >= at) {
+            self.leave = None;
+            if self.opacity > 0. {
+                let to = home();
+                let far = (to.0 - self.at.0).hypot(to.1 - self.at.1);
+                self.change(Shape::Arrow);
+                self.motion = Some(Motion { start: now, from: self.at, to, ms: travel(far) * 1.3, line: false, ripple: false });
+                self.leaving = true;
+            }
+        }
+        let before = self.at;
+        if let Some(motion) = &self.motion {
+            let (at, done) = motion.sample(now);
+            self.at = at;
+            if done {
+                if motion.ripple {
+                    (self.pressed, self.ring) = (Some(now), Some((now, at)));
+                }
+                self.motion = None;
+            }
+        }
+        let gone = self.leaving && self.motion.is_none();
+        self.opacity = if gone { self.opacity - dt / 160. } else { self.opacity + dt / 90. }.clamp(0., 1.);
+        if gone && self.opacity <= 0. {
+            self.leaving = false;
+        }
+        self.speed.0 += ((self.at.0 - before.0) / dt - self.speed.0) * 0.4;
+        self.speed.1 += ((self.at.1 - before.1) / dt - self.speed.1) * 0.4;
+        if self.speed.0.hypot(self.speed.1) < 0.004 {
+            self.speed = (0., 0.);
+        }
+        self.trail.push_back(self.at);
+        while self.trail.len() > TRAIL {
+            self.trail.pop_front();
+        }
+        if self.pressed.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(110)) {
+            self.pressed = None;
+        }
+        let target = if self.pressed.is_some() { 0.8 } else if self.shape == Shape::Hand { 0.9 } else { 1. };
+        self.press += (target - self.press) * 0.45;
+        if (target - self.press).abs() < 0.004 {
+            self.press = target;
+        }
+        if self.ring.is_some_and(|(at, _)| now.saturating_duration_since(at) > Duration::from_millis(360)) {
+            self.ring = None;
+        }
+    }
+
+    /// Whether the next frame would look the same.
+    fn still(&self) -> bool {
+        self.motion.is_none() && self.speed == (0., 0.) && self.ring.is_none() && self.pressed.is_none()
+            && self.shape != Shape::Ring && self.shaped.elapsed() > Duration::from_millis(240)
+            && self.trail.iter().all(|p| *p == self.at) && matches!(self.opacity, 0. | 1.) && !self.leaving
+            && (self.press == 1. || (self.shape == Shape::Hand && self.press == 0.9))
+    }
+}
+
+/// An item lighting up, or an area being chosen.
+struct Outline {
+    rect: (i32, i32, i32, i32),
+    crop: bool,
+    start: Instant,
+}
+
+const CROP_MS: f32 = 280.;
+
+impl Outline {
+    fn lasts(&self) -> f32 {
+        if self.crop { CROP_MS + 280. } else { 460. }
+    }
+
+    fn draw(&self, unit: f32) -> Option<(i32, i32, Pixmap, f32)> {
+        let ms = self.start.elapsed().as_secs_f32() * 1000.;
+        let gap = 5. * unit;
+        let (l, t, r, b) = self.rect;
+        let (w, h) = ((r - l) as f32, (b - t) as f32);
+        let mut pixmap = Pixmap::new((w + gap * 2.).ceil() as u32, (h + gap * 2.).ceil() as u32)?;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let stroke = Stroke { width: 2.5 * unit, ..Stroke::default() };
+        let part = if self.crop { (ms / CROP_MS).min(1.) } else { 1. };
+        let radius = if self.crop { 3. } else { 8. } * unit;
+        let edge = if self.crop { gap } else { 1.5 * unit };
+        let size = (((w + (gap - edge) * 2.) * part).max(3.), ((h + (gap - edge) * 2.) * part).max(3.));
+        if self.crop && ms > CROP_MS {
+            // Like a camera.
+            let flash = (1. - (ms - CROP_MS) / 280.).clamp(0., 1.);
+            paint.set_color(Color::from_rgba8(255, 255, 255, (190. * flash) as u8));
+            pixmap.fill_rect(tiny_skia::Rect::from_xywh(gap, gap, w.max(1.), h.max(1.))?, &paint, Transform::identity(), None);
+        }
+        paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+        let path = crate::annotate::rounded_rect(edge, edge, size.0, size.1, radius)?;
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        let opacity = (ms / 70.).min((self.lasts() - ms) / 130.).clamp(0., 1.);
+        Some((l - gap as i32, t - gap as i32, pixmap, opacity))
+    }
+}
+
+/// The picture that was cropped, small, and the area it came from.
+struct Cropped {
+    picture: Pixmap,
+    rect: (i32, i32, i32, i32),
+    since: Instant,
+}
+
+impl Cropped {
+    fn take(rect: (i32, i32, i32, i32)) -> Option<Self> {
+        let (w, h) = (rect.2 - rect.0, rect.3 - rect.1);
+        let small = (360. / w.max(h) as f32).min(1.);
+        let (cols, rows) = (((w as f32 * small) as i32).max(1), ((h as f32 * small) as i32).max(1));
+        let mut bgra = crate::screenshot::capture_without(Some("BUADive Cursor"), (rect.0, rect.1, w, h), cols, rows).ok()?;
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        let picture = Pixmap::from_vec(bgra, tiny_skia::IntSize::from_wh(cols as u32, rows as u32)?)?;
+        Some(Self { picture, rect, since: Instant::now() })
+    }
+}
+
+const CARRY_MS: f32 = 420.;
+
+/// A cropped picture on its way.
+struct Flight {
+    cropped: Cropped,
+    to: (f32, f32),
+    start: Instant,
+}
+
+impl Flight {
+    fn draw(&self, unit: f32) -> Option<(i32, i32, Pixmap, f32)> {
+        let ms = self.start.elapsed().as_secs_f32() * 1000.;
+        let part = 1. - (1. - (ms / CARRY_MS).min(1.)).powi(3);
+        let (l, t, r, b) = self.cropped.rect;
+        let (own_w, own_h) = (self.cropped.picture.width() as f32, self.cropped.picture.height() as f32);
+        // Starts as big as the area, up to the size of the small picture, and shrinks on the way.
+        let begin = ((r - l) as f32 / own_w).min(1.6);
+        let scale = begin + (0.45 * unit - begin) * part;
+        let (w, h) = (own_w * scale, own_h * scale);
+        let from = ((l + r) as f32 / 2., (t + b) as f32 / 2.);
+        let (x, y) = (from.0 + (self.to.0 - from.0) * part, from.1 + (self.to.1 - from.1) * part);
+        let edge = 3. * unit;
+        let mut pixmap = Pixmap::new((w + edge * 2.).ceil() as u32, (h + edge * 2.).ceil() as u32)?;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        paint.set_color(Color::WHITE);
+        let frame = crate::annotate::rounded_rect(0., 0., w + edge * 2., h + edge * 2., 6. * unit)?;
+        pixmap.fill_path(&frame, &paint, FillRule::Winding, Transform::identity(), None);
+        let look = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        pixmap.draw_pixmap(0, 0, self.cropped.picture.as_ref(), &look, Transform::from_row(scale, 0., 0., scale, edge, edge), None);
+        let opacity = ((CARRY_MS + 160. - ms) / 160.).clamp(0., 1.);
+        Some(((x - w / 2.) as i32, (y - h / 2.) as i32, pixmap, opacity))
+    }
+}
+
+fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<()> {
     let panel = Panel::new("BUADiveCursorOverlayClass", "BUADive Cursor")?;
-    let mut motion: Option<Motion> = None;
-    let mut visible = false;
-    let mut next_frame = Instant::now();
-    let mut pending = None;
+    let lines = Panel::new("BUADiveOutlineClass", "BUADive Cursor")?;
+    let mut p = Pointer::new();
+    let mut outline: Option<Outline> = None;
+    let mut cropped: Option<Cropped> = None;
+    let mut flight: Option<Flight> = None;
+    let (mut visible, mut outlined) = (false, false);
+    let mut next = Instant::now();
+    let mut pending: Option<(f32, f32)> = None;
     'worker: loop {
         pump_messages();
-        let timeout = if motion.is_some() {
-            next_frame.saturating_duration_since(Instant::now())
-        } else { Duration::from_millis(100) };
+        let idle = p.away() && p.leave.is_none() || p.still() && p.leave.is_none();
+        let timeout = if idle && outline.is_none() && flight.is_none() { Duration::from_millis(100) } else { next.saturating_duration_since(Instant::now()) };
         match rx.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
             Ok(first) => {
-                for cmd in std::iter::once(first).chain(rx.try_iter().take(256)) {
-                    match cmd {
+                for command in std::iter::once(first).chain(rx.try_iter().take(256)) {
+                    match command {
                         CursorCmd::Shutdown => break 'worker,
-                        CursorCmd::Hide => { motion = None; pending = None; }
-                        CursorCmd::GlideTo { x, y, duration_ms, label, ripple } => {
-                            let now = Instant::now();
-                            let to = (x as f32, y as f32);
-                            let from = motion.as_ref().map(|m| m.sample(now).0)
-                                .unwrap_or((to.0 - 76., to.1 + 40.));
-                            motion = Some(Motion { start: now, from, to,
-                                duration: duration_ms.clamp(85, 340) as f32,
-                                label, ripple, tracking: false });
+                        CursorCmd::Hide => {
+                            (p.motion, p.opacity, p.ring, pending, outline) = (None, 0., None, None, None);
+                        }
+                        CursorCmd::GlideTo { to, ms, ripple } => {
                             pending = None;
+                            p.go(to, ms, false, ripple);
                         }
                         CursorCmd::Follow(x, y) => pending = Some((x as f32, y as f32)),
+                        CursorCmd::Pen(x, y) => {
+                            // Only near the end of a job may a note still be writing itself.
+                            p.change(Shape::Pen);
+                            pending = Some((x as f32, y as f32));
+                        }
+                        CursorCmd::PenDone => {
+                            p.change(Shape::Arrow);
+                            if !p.working && p.opacity > 0. {
+                                p.leave = Some(Instant::now() + LINGER);
+                            }
+                        }
+                        CursorCmd::Shape(shape) => p.change(shape),
+                        CursorCmd::Working(on) => {
+                            p.working = on;
+                            p.leave = (!on && p.opacity > 0.).then(|| Instant::now() + LINGER);
+                            if !on {
+                                p.change(Shape::Arrow);
+                            }
+                        }
+                        CursorCmd::Carry(x, y) => {
+                            if let Some(cropped) = cropped.take().filter(|c| c.since.elapsed() < Duration::from_secs(120)) {
+                                let to = (x as f32, y as f32);
+                                p.change(Shape::Hand);
+                                p.go(to, CARRY_MS, false, true);
+                                (flight, outline) = (Some(Flight { cropped, to, start: Instant::now() }), None);
+                            }
+                        }
+                        CursorCmd::Outline { rect, crop } => {
+                            if rect.2 > rect.0 && rect.3 > rect.1 && rect.2 - rect.0 < 8000 && rect.3 - rect.1 < 8000 {
+                                outline = Some(Outline { rect, crop, start: Instant::now() });
+                                if crop {
+                                    cropped = Cropped::take(rect);
+                                    if p.away() { p.go((rect.0 as f32, rect.1 as f32), 1., true, false); }
+                                    p.at = (rect.0 as f32, rect.1 as f32);
+                                    p.trail.clear();
+                                    p.go((rect.2 as f32, rect.3 as f32), CROP_MS, true, false);
+                                }
+                            }
+                        }
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if visible && is_escape_pressed() { hub.request_cancel(); }
-        let now = Instant::now();
-        if hub.is_cancelled() { motion = None; pending = None; }
-        if let Some(m) = &mut motion {
-            if now < next_frame { continue; }
-            let (pos, pulse, alpha) = m.sample(now);
-            if let Some(target) = pending.take() {
-                m.from = pos;
-                m.to = target;
-                m.start = now;
-                m.duration = 47.;
-                m.ripple = false;
-                m.tracking = true;
-            }
-            if alpha > 0. {
-                render_cursor_frame(&panel, pos.0.round() as i32, pos.1.round() as i32,
-                    &m.label, pulse, alpha, font);
-                if !visible {
-                    panel.set_visible(true);
-                    visible = true;
-                }
-                next_frame = now + Duration::from_millis(14);
-            } else { motion = None; }
+        if visible && (p.working || p.motion.is_some()) && is_escape_pressed() { hub.request_cancel(); }
+        if hub.is_cancelled() {
+            (p.working, p.motion, p.leave, pending, outline, flight) = (false, None, None, None, None, None);
+            p.opacity = 0.;
         }
-        if visible && motion.is_none() {
-            panel.set_visible(false);
-            visible = false;
+        let now = Instant::now();
+        if now >= next && (visible || !p.away() || pending.is_some() || outline.is_some() || flight.is_some() || outlined) {
+            next = now + FRAME;
+            if let Some(to) = pending.take() {
+                let near = !p.away() && (to.0 - p.at.0).hypot(to.1 - p.at.1) < 160.;
+                let ms = if near { 40. } else { 130. };
+                p.go(to, ms, near, false);
+            }
+            if !p.away() && (!p.still() || p.leave.is_some() || !visible) {
+                p.step(now);
+                draw_pointer(&panel, &p, now);
+            }
+            if visible == p.away() {
+                visible = !visible;
+                if visible { panel.raise(); }
+                panel.set_visible(visible);
+            }
+            *PLACE.lock() = visible.then_some((p.at.0 as i32, p.at.1 as i32));
+
+            if outline.as_ref().is_some_and(|o| o.start.elapsed().as_secs_f32() * 1000. >= o.lasts()) {
+                outline = None;
+            }
+            if flight.as_ref().is_some_and(|f| f.start.elapsed().as_secs_f32() * 1000. >= CARRY_MS + 160.) {
+                flight = None;
+            }
+            let picture = match (&flight, &outline) {
+                (Some(f), _) => f.draw(unit_at(f.to.0 as i32, f.to.1 as i32)),
+                (None, Some(o)) => o.draw(unit_at((o.rect.0 + o.rect.2) / 2, (o.rect.1 + o.rect.3) / 2)),
+                (None, None) => None,
+            };
+            if let Some((x, y, pixmap, opacity)) = &picture {
+                lines.present(*x, *y, pixmap, *opacity);
+            }
+            if outlined != (outline.is_some() || flight.is_some()) {
+                outlined = !outlined;
+                lines.set_visible(outlined);
+                if outlined { panel.raise(); }
+            }
         }
     }
+    *PLACE.lock() = None;
     Ok(())
 }
 
-#[test]
-fn glide_reaches_target_before_pulse_and_fades_even_without_hide() {
-    let start = Instant::now();
-    let m = Motion { start, from: (10., 20.), to: (-600., 90.), duration: 180.,
-        label: "Test".into(), ripple: true, tracking: false };
-    assert_eq!(m.sample(start).0, m.from);
-    assert_eq!(m.sample(start + Duration::from_millis(180)).0, m.to);
-    assert!(m.sample(start + Duration::from_millis(250)).1 > 0.);
-    assert_eq!(m.sample(start + Duration::from_millis(1100)).2, 0.);
+/// A rounded top like a fingertip, from one side to the other.
+fn finger(pb: &mut PathBuilder, x: f32, y: f32, w: f32) {
+    pb.cubic_to(x, y - w * 0.667, x + w, y - w * 0.667, x + w, y);
 }
 
-fn render_cursor_frame(
-    panel: &Panel,
-    tip_x: i32,
-    tip_y: i32,
-    label: &str,
-    ripple_t: f32,
-    opacity: f32,
-    font: Option<&Font>,
-) {
-    let Some(mut pixmap) = Pixmap::new(CANVAS_W as u32, CANVAS_H as u32) else {
-        return;
-    };
-
-    let screen = monitor_at(tip_x, tip_y);
-    let left = screen.is_some_and(|(_, _, right, _)| tip_x > right - 278);
-    let above = screen.is_some_and(|(_, _, _, bottom)| tip_y > bottom - 58);
-    let tx = if left { CANVAS_W - CURSOR_TIP_X } else { CURSOR_TIP_X } as f32;
-    let ty = if above { CANVAS_H - CURSOR_TIP_Y } else { CURSOR_TIP_Y } as f32;
-
-    // 1. Expanding click ripple ring
-    if ripple_t > 0.01 {
-        let radius = 8.0 + ripple_t * 28.0;
-        let alpha = ((1.0 - ripple_t) * 0.85).clamp(0.0, 1.0);
-        if let Some(circle) = PathBuilder::from_circle(tx, ty, radius) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba(0.9, 0.21, 0.56, alpha).unwrap());
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: 2.6 * (1.0 - ripple_t * 0.5),
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&circle, &paint, &stroke, Transform::identity(), None);
-        }
-    }
-
-    // A fine contrasting edge keeps the pointer visible on light and dark surfaces.
+/// Filled outline of a shape, or `None` for the ones made of lines.
+fn body(shape: Shape) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    pb.move_to(tx, ty + 2.);
-    pb.quad_to(tx, ty - 1., tx + 2.5, ty + 0.8);
-    pb.line_to(tx + 22., ty + 15.);
-    pb.quad_to(tx + 24., ty + 17., tx + 20.5, ty + 17.2);
-    pb.line_to(tx + 13., ty + 18.);
-    pb.quad_to(tx + 11., ty + 18., tx + 10., ty + 20.);
-    pb.line_to(tx + 5.5, ty + 26.);
-    pb.quad_to(tx + 3., ty + 29., tx + 2.8, ty + 25.);
-    pb.close();
-    if let Some(arrow) = pb.finish() {
-        let mut paint = Paint::default();
-        // A thin dark line outside a white one, so the pink shows on any background.
-        paint.set_color(Color::from_rgba8(12, 12, 14, 90));
-        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 5., ..Stroke::default() }, Transform::identity(), None);
-        paint.set_color(Color::WHITE);
-        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3.4, ..Stroke::default() }, Transform::identity(), None);
-        paint.shader = tiny_skia::LinearGradient::new(
-            tiny_skia::Point::from_xy(tx, ty), tiny_skia::Point::from_xy(tx + 4., ty + 27.),
-            vec![tiny_skia::GradientStop::new(0., Color::from_rgba8(246, 84, 166, 255)),
-                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(229, 53, 143, 255)),
-                 tiny_skia::GradientStop::new(1., Color::from_rgba8(196, 36, 118, 255))],
-            tiny_skia::SpreadMode::Pad, Transform::identity()).unwrap();
-        pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-
-    if !label.trim().is_empty() {
-        let font_size = 13.5;
-        let pill_text = crate::typography::fit(label, font_size, font, 230.);
-        let text_w = measure_text(&pill_text, font_size, font);
-        let pill_w = (text_w + 22.).ceil();
-        let pill_x = if left { tx - pill_w - 14. } else { tx + 22. };
-        let pill_y = if above { ty - 37. } else { ty + 16. };
-        let pill_h = 26.0;
-
-        if let Some(pill_path) = rounded_rect(pill_x, pill_y, pill_w, pill_h, 8.0) {
-            let mut bg = Paint::default();
-            bg.set_color(Color::from_rgba8(22, 22, 24, 255));
-            bg.anti_alias = true;
-            pixmap.fill_path(&pill_path, &bg, FillRule::Winding, Transform::identity(), None);
-
-            let mut rim = Paint::default();
-            rim.set_color(Color::from_rgba8(229, 53, 143, 190));
-            rim.anti_alias = true;
-            pixmap.stroke_path(
-                &pill_path,
-                &rim,
-                &Stroke {
-                    width: 1.2,
-                    ..Stroke::default()
-                },
-                Transform::identity(),
-                None,
-            );
+    match shape {
+        Shape::Arrow => {
+            pb.move_to(0., 2.);
+            pb.quad_to(0., -1., 2.5, 0.8);
+            pb.line_to(22., 15.);
+            pb.quad_to(24., 17., 20.5, 17.2);
+            pb.line_to(13., 18.);
+            pb.quad_to(11., 18., 10., 20.);
+            pb.line_to(5.5, 26.);
+            pb.quad_to(3., 29., 2.8, 25.);
         }
-
-        if let Some(f) = font {
-            draw_text_premul(
-                &mut pixmap,
-                f,
-                &pill_text,
-                font_size,
-                (pill_x + 11.0).round() as i32,
-                (pill_y + 17.5) as i32,
-                (248, 248, 248),
-            );
+        Shape::Pen => return PathBuilder::from_circle(0., 0., 8.),
+        Shape::Hand => {
+            pb.move_to(-9., 1.);
+            pb.line_to(-9., -4.);
+            finger(&mut pb, -9., -4., 6.);
+            pb.line_to(-3., -6.);
+            finger(&mut pb, -3., -6., 6.);
+            pb.line_to(3., -5.);
+            finger(&mut pb, 3., -5., 6.);
+            pb.line_to(9., -3.);
+            finger(&mut pb, 9., -3., 5.);
+            pb.line_to(14., 3.);
+            pb.quad_to(14., 13., 4., 13.);
+            pb.line_to(1., 13.);
+            pb.quad_to(-4., 13., -9., 5.);
         }
+        Shape::Cross | Shape::Ring => return None,
     }
-
-    panel.present(tip_x - tx as i32, tip_y - ty as i32, &pixmap, opacity);
-}
-
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    let r = r.min(w * 0.5).min(h * 0.5);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
     pb.close();
     pb.finish()
 }
 
+fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32) {
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    let pink = Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255);
+    let line = |width| Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+    // A thin dark line outside a white one, so the pink shows on any background.
+    let shade = Color::from_rgba8(12, 12, 14, 80);
+    if let Some(path) = body(shape) {
+        for (color, width) in [(shade, 6.2), (Color::WHITE, 4.6)] {
+            paint.set_color(color);
+            pixmap.stroke_path(&path, &paint, &line(width), place, None);
+        }
+        paint.set_color(pink);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, place, None);
+        return;
+    }
+    let mut pb = PathBuilder::new();
+    let widths = if shape == Shape::Cross {
+        pb.move_to(0., -14.);
+        pb.line_to(0., 14.);
+        pb.move_to(-14., 0.);
+        pb.line_to(14., 0.);
+        [7.4, 6., 2.6]
+    } else {
+        pb.push_circle(0., 0., 10.);
+        [6.4, 5., 3.4]
+    };
+    let Some(path) = pb.finish() else { return };
+    for (color, width) in [(shade, widths[0]), (Color::WHITE, widths[1])] {
+        paint.set_color(color);
+        pixmap.stroke_path(&path, &paint, &line(width), place, None);
+    }
+    paint.set_color(pink);
+    if shape == Shape::Cross {
+        pixmap.stroke_path(&path, &paint, &line(widths[2]), place, None);
+        return;
+    }
+    // A third of the ring, going round.
+    let mut arc = PathBuilder::new();
+    let turn = seconds / 0.7 * std::f32::consts::TAU;
+    for i in 0..=14 {
+        let a = turn + i as f32 / 14. * 2.2;
+        let (x, y) = (a.cos() * 10., a.sin() * 10.);
+        if i == 0 { arc.move_to(x, y) } else { arc.line_to(x, y) }
+    }
+    if let Some(arc) = arc.finish() {
+        pixmap.stroke_path(&arc, &paint, &line(widths[2]), place, None);
+    }
+}
+
+/// Draws the pointer with its trail and ring. Returns the screen position of the picture.
+fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixmap)> {
+    let margin = 46. * unit;
+    let points = p.trail.iter().copied().chain([p.at]).chain(p.ring.map(|r| r.1));
+    let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for (x, y) in points {
+        (l, t, r, b) = (l.min(x), t.min(y), r.max(x), b.max(y));
+    }
+    let (left, top) = ((l - margin).floor(), (t - margin).floor());
+    let mut pixmap = Pixmap::new((r + margin - left).ceil() as u32, (b + margin - top).ceil() as u32)?;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+
+    let speed = p.speed.0.hypot(p.speed.1) / unit;
+    let glow = 0.4 * (speed / 1.6).clamp(0., 0.75);
+    if glow > 0.02 {
+        let mut pb = PathBuilder::new();
+        for (i, (x, y)) in p.trail.iter().enumerate() {
+            if i == 0 { pb.move_to(x - left, y - top) } else { pb.line_to(x - left, y - top) }
+        }
+        if let Some(path) = pb.finish() {
+            paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * glow) as u8));
+            let stroke = Stroke { width: 9. * unit, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+    if let Some((since, (x, y))) = p.ring {
+        let part = (now.saturating_duration_since(since).as_secs_f32() / 0.36).min(1.);
+        let grown = 1. - (1. - part) * (1. - part);
+        if let Some(circle) = PathBuilder::from_circle(x - left, y - top, (6. + 24. * grown) * unit) {
+            paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, (255. * (1. - part)) as u8));
+            pixmap.stroke_path(&circle, &paint, &Stroke { width: 2.6 * unit, ..Stroke::default() }, Transform::identity(), None);
+        }
+    }
+    // A new shape pops in, a little too big at first.
+    let age = (now.saturating_duration_since(p.shaped).as_secs_f32() / 0.2).min(1.);
+    let pop = 1. + 2.2 * (age - 1.).powi(3) + 1.2 * (age - 1.).powi(2);
+    let tilt = if matches!(p.shape, Shape::Arrow | Shape::Hand) { (p.speed.0 / unit * 7.).clamp(-16., 16.) } else { 0. };
+    let size = SIZE * p.press * pop.max(0.3) * unit;
+    let place = Transform::from_scale(size, size)
+        .post_concat(Transform::from_rotate(tilt))
+        .post_translate(p.at.0 - left, p.at.1 - top);
+    draw_shape(&mut pixmap, p.shape, place, now.saturating_duration_since(p.shaped).as_secs_f32());
+    Some((left as i32, top as i32, pixmap))
+}
+
+fn draw_pointer(panel: &Panel, p: &Pointer, now: Instant) {
+    if let Some((x, y, pixmap)) = paint_pointer(p, now, unit_at(p.at.0 as i32, p.at.1 as i32)) {
+        panel.present(x, y, &pixmap, p.opacity.clamp(0.01, 1.));
+    }
+}
+
 fn is_escape_pressed() -> bool {
     !crate::input::is_synthetic_escape_active() && escape_down()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_move_is_quick_and_ends_exactly_on_the_target() {
+        let start = Instant::now();
+        let m = Motion { start, from: (10., 20.), to: (-600., 90.), ms: travel(614.), line: false, ripple: true };
+        assert!(m.ms > 100. && m.ms < 230.);
+        assert_eq!(m.sample(start).0, m.from);
+        assert_eq!(m.sample(start + Duration::from_millis(260)), (m.to, true));
+        let (half, done) = m.sample(start + Duration::from_secs_f32(m.ms / 2000.));
+        assert!(!done && half.0 < -200., "most of the way is done early: {half:?}");
+        assert!(travel(2000.) < travel(100.) * 2.5);
+    }
+
+    #[test]
+    fn it_stays_while_working_and_leaves_afterwards() {
+        let mut p = Pointer::new();
+        p.working = true;
+        p.go((400., 300.), 50., false, true);
+        let start = Instant::now();
+        for i in 0..200 { p.step(start + FRAME * i); }
+        assert_eq!((p.at, p.opacity), ((400., 300.), 1.));
+        p.shaped = start - Duration::from_secs(1);
+        assert!(p.still() && !p.away());
+        p.working = false;
+        p.leave = Some(start);
+        for i in 200..400 { p.step(start + FRAME * i); }
+        assert!(p.away());
+    }
+
+    #[test]
+    fn every_shape_is_drawn_in_pink_with_a_white_edge() {
+        let shapes = [Shape::Arrow, Shape::Pen, Shape::Hand, Shape::Cross, Shape::Ring];
+        let mut sheet = Pixmap::new(5 * 110, 110).unwrap();
+        sheet.fill(Color::from_rgba8(18, 96, 109, 255));
+        for (i, shape) in shapes.into_iter().enumerate() {
+            let mut p = Pointer::new();
+            (p.at, p.shape, p.opacity) = ((55., 55.), shape, 1.);
+            if i == 0 {
+                p.trail = (0..7).map(|n| (13. + n as f32 * 7., 34. + n as f32 * 3.5)).collect();
+                p.speed = (1.5, 0.6);
+            }
+            let now = p.shaped + Duration::from_millis(400);
+            let (x, y, pixmap) = paint_pointer(&p, now, 1.).unwrap();
+            let seen = |f: fn(&tiny_skia::PremultipliedColorU8) -> bool| pixmap.pixels().iter().filter(|p| f(p)).count();
+            assert!(seen(|p| p.alpha() == 255 && p.red() > 215 && p.green() < 70) > 20, "{shape:?} pink");
+            assert!(seen(|p| p.alpha() == 255 && p.green() > 240) > 10, "{shape:?} white");
+            sheet.draw_pixmap(x + i as i32 * 110, y, pixmap.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+        }
+        if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+            sheet.save_png(std::path::Path::new(&dir).join("pointers.png")).unwrap();
+        }
+    }
 }

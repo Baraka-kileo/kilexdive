@@ -6,6 +6,7 @@ pub mod ffi;
 pub mod resampler;
 pub mod ring;
 pub mod silero;
+mod speak;
 pub mod speaker;
 pub mod speech_out;
 pub mod steerer;
@@ -19,6 +20,7 @@ pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};
+pub use speak::{is_speaking, speak, stop_speaking};
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};
 pub use speech_out::SpeechFeedbackGuard;
 pub use steerer::{

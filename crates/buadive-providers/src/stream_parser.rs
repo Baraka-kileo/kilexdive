@@ -579,6 +579,8 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "draw_strokes"
             | "snippet"
             | "screenshot"
+            | "record"
+            | "camera"
             | "note"
             | "annotate_screen"
             | "highlight"

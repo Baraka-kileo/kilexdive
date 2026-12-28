@@ -2,7 +2,9 @@ mod shapes;
 mod bot;
 mod search;
 mod agenda;
+mod eyes;
 mod local;
+mod reply;
 pub mod arena;
 pub mod controller;
 pub mod executor;
@@ -20,10 +22,12 @@ pub mod task_record;
 pub mod tictactoe;
 pub mod verify;
 
+pub use agenda::is_only_noise;
 pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};
 pub use prompt::system_prompt;
+pub use reply::is_receipt;
 pub use sandbox::{
     run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case, SandboxHandle,
     TestCaseResult, TestMode,

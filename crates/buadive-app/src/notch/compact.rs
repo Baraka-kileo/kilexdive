@@ -1,0 +1,490 @@
+//! The small notch: a living face, one line of text, and only as much space as it needs.
+use super::*;
+use buadive_cursor::face::{Face, Mood};
+use buadive_cursor::typography::{draw_text_at, fit, measure_text};
+
+type Area = (f32, f32, f32, f32);
+
+const MAX_W: f32 = 460.;
+/// Width and height while nothing happens.
+pub(super) const REST: [f32; 2] = [66., 28.];
+/// Height of the first row, with the face, the text and the buttons at the right.
+const ROW: f32 = 42.;
+const TEXT_X: f32 = 51.;
+const TEXT: f32 = 15.;
+/// Words being heard.
+const HEARD: f32 = 14.;
+const SMALL: f32 = 13.;
+const LINE: f32 = 19.;
+const SIDE: f32 = 16.;
+const STOP_W: f32 = 30.;
+const MIC_W: f32 = 26.;
+const BUTTON_H: f32 = 30.;
+
+/// Everything in the open notch, in units. Items at the right follow the current width.
+pub(super) struct Layout {
+    pub size: [f32; 2],
+    pub mood: Mood,
+    text: String,
+    /// Left of the progress seen from the right edge, the width of one part, how many are done and
+    /// how many there are.
+    progress: Option<(f32, f32, f32, usize)>,
+    stop: bool,
+    listening: bool,
+    /// The words being heard, with the top of their line.
+    hear: Option<(f32, String)>,
+    /// A question or result that is too long for the first row.
+    question: (f32, Vec<String>),
+    buttons: Vec<(Area, String)>,
+    output: (f32, Vec<String>),
+}
+
+/// What it is doing, as a face and a few words.
+fn status(rows: &NotchRows<'_>) -> (Mood, String) {
+    if rows.stopped {
+        return (Mood::Surprised, "Stopped".into());
+    }
+    if !rows.question.is_empty() {
+        return (Mood::Asking, rows.output.trim().replace('\n', " "));
+    }
+    if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
+        return (Mood::Thinking, net.into());
+    }
+    if rows.running {
+        let thought = rows.thinking.lines().map(str::trim).find(|l| !l.is_empty());
+        let (mood, plain) = match rows.activity {
+            Activity::StartingCli => return (Mood::Thinking, rows.cli_startup.or(thought).unwrap_or("Starting…").into()),
+            Activity::Thinking => (Mood::Thinking, "Thinking"),
+            Activity::Reading => (Mood::Curious, "Reading"),
+            Activity::Verifying => (Mood::Working, "Checking"),
+            Activity::Watching => (Mood::Working, "Waiting"),
+            Activity::Acting | Activity::Idle => (Mood::Working, "Working"),
+        };
+        let mood = if rows.speaking { Mood::Listening } else { mood };
+        return (mood, thought.unwrap_or(plain).into());
+    }
+    // Room noise must not hide how a job ended.
+    let said = rows.output.trim().replace('\n', " ");
+    if rows.failed {
+        return (Mood::Sorry, said);
+    }
+    if rows.finished {
+        let short = if rows.show_compact_output { "Done".into() } else if rows.on_card { "Here is your answer".into() } else { said };
+        return (Mood::Happy, short);
+    }
+    if rows.speaking {
+        return (Mood::Listening, "Listening".into());
+    }
+    if let Some(cli) = rows.cli_startup {
+        return (Mood::Thinking, cli.into());
+    }
+    if let Some(net) = rows.network_badge {
+        return (Mood::Thinking, net.into());
+    }
+    if rows.listening {
+        return (Mood::Listening, "Listening".into());
+    }
+    if rows.show_compact_output {
+        return (Mood::Done, "Done".into());
+    }
+    (Mood::Resting, "Microphone off".into())
+}
+
+pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<&Font>) -> Layout {
+    let (mood, full) = status(rows);
+    let asking = !rows.question.is_empty();
+    let stop = rows.running || rows.listening || rows.speaking;
+    let (done, total) = rows.steps;
+    let part = if total > 6 { 9. } else { 16. };
+    let shown = total.min(12);
+    let progress_w = if rows.running && total > 1 { shown as f32 * (part + 3.) + 9. } else { 0. };
+    let right = MIC_W + if stop { STOP_W } else { 0. } + 10.;
+    let room = MAX_W - TEXT_X - progress_w - right - 8.;
+
+    let mut question = (ROW, Vec::new());
+    // Most lines below, and what the first row says then.
+    let below = match mood {
+        Mood::Asking => Some((4, "I have a question")),
+        Mood::Sorry => Some((3, "That did not work")),
+        Mood::Happy => Some((2, "Done")),
+        _ => None,
+    };
+    let text = if let Some((most, title)) = below.filter(|_| measure_text(&full, TEXT, bold) > room) {
+        question.1 = wrap_text_lines(&full, bold, TEXT, MAX_W - SIDE * 2. - 14., most);
+        title.to_string()
+    } else {
+        fit(&full, TEXT, bold, room)
+    };
+    let text_w = measure_text(&text, TEXT, bold);
+    let progress = (progress_w > 0.).then(|| (right + progress_w - 2., part, done.min(total) as f32 * shown as f32 / total as f32, shown));
+    let mut w = TEXT_X + text_w + progress_w + 8. + right;
+    let mut h = ROW;
+
+    let mut hear = None;
+    if rows.listening && !rows.partial.is_empty() && let Some(font) = regular {
+        let words = format!("“{}”", truncate_tail(rows.partial, font, HEARD, MAX_W - SIDE * 2. - 14.));
+        w = w.max(measure_text(&words, HEARD, regular) + SIDE * 2.);
+        hear = Some((h - 4., words));
+        h += LINE;
+    }
+    if !question.1.is_empty() {
+        question.0 = h;
+        w = question.1.iter().map(|l| measure_text(l, TEXT, bold) + SIDE * 2.).fold(w, f32::max);
+        h += question.1.len() as f32 * LINE + 4.;
+    }
+    let mut buttons: Vec<(Area, String)> = Vec::new();
+    if asking {
+        let mut x = SIDE;
+        for label in rows.question {
+            let label = fit(label, SMALL, bold, MAX_W - SIDE * 2. - 30.);
+            let wide = measure_text(&label, SMALL, bold) + 30.;
+            if x > SIDE && x + wide > MAX_W - SIDE {
+                x = SIDE;
+                h += BUTTON_H + 8.;
+            }
+            buttons.push(((x, h, x + wide, h + BUTTON_H), label));
+            w = w.max(x + wide + SIDE);
+            x += wide + 8.;
+        }
+        h += BUTTON_H + 13.;
+    }
+    let mut output = (h, Vec::new());
+    if rows.show_compact_output && !asking {
+        output.1 = wrap_text_lines(rows.output.trim(), regular, SMALL, MAX_W - SIDE * 2. - 52., 5);
+        if !output.1.is_empty() {
+            w = output.1.iter().map(|l| measure_text(l, SMALL, regular) + SIDE * 2. + 52.).fold(w, f32::max);
+            h += output.1.len() as f32 * LINE + 14.;
+        }
+    }
+    Layout { size: [w.min(MAX_W), h], mood, text, progress, stop, listening: rows.listening, hear, question, buttons, output }
+}
+
+impl Layout {
+    fn mic_x(&self, w: f32) -> f32 {
+        w - 10. - if self.stop { STOP_W } else { 0. } - MIC_W * 0.5
+    }
+
+    fn hide_area(&self, w: f32) -> Area {
+        (w - 56., self.output.0 + 4., w - 12., self.output.0 + 24.)
+    }
+
+    /// What is at a point, in units, while the notch has this size.
+    pub fn hit(&self, [w, h]: [f32; 2], x: f32, y: f32) -> NotchHit {
+        if !(0. ..=w).contains(&x) || !(0. ..=h).contains(&y) {
+            return NotchHit::None;
+        }
+        if y <= ROW {
+            if self.stop && x >= w - 10. - STOP_W {
+                return NotchHit::Stop;
+            }
+            if (x - self.mic_x(w)).abs() <= MIC_W * 0.5 {
+                return NotchHit::Mic;
+            }
+        }
+        let inside = |a: &Area| x >= a.0 - 3. && x <= a.2 + 3. && y >= a.1 - 3. && y <= a.3 + 3.;
+        if let Some(i) = self.buttons.iter().position(|(area, _)| inside(area)) {
+            return NotchHit::Button(i);
+        }
+        if !self.output.1.is_empty() && inside(&self.hide_area(w)) {
+            return NotchHit::HideOutput;
+        }
+        NotchHit::ToggleMode
+    }
+}
+
+/// What moves inside the notch: the face, the text that changes and the progress that fills.
+pub(super) struct Motion {
+    face: Face,
+    text: String,
+    before: String,
+    /// From 0, when the text just changed, to 1.
+    turn: f32,
+    filled: f32,
+}
+
+impl Motion {
+    pub fn new(mood: Mood) -> Self {
+        Self { face: Face::new(mood), text: String::new(), before: String::new(), turn: 1., filled: 0. }
+    }
+
+    /// Everything already in place.
+    fn settled(layout: &Layout) -> Self {
+        Self { text: layout.text.clone(), filled: layout.progress.map_or(0., |p| p.2), ..Self::new(layout.mood) }
+    }
+
+    /// `open` goes from 0 at rest to 1. The text only changes smoothly while it can be read.
+    pub fn update(&mut self, dt: f32, layout: &Layout, open: f32, closing: bool, look: (f32, f32), voice: f32) {
+        self.face.update(dt, layout.mood, look, voice, buadive_voice::is_speaking());
+        self.turn = (self.turn + dt / 0.24).min(1.);
+        if !closing {
+            self.say(&layout.text, open > 0.6);
+        }
+        match layout.progress {
+            Some((_, _, done, _)) => self.filled += (done - self.filled) * (1. - (-9. * dt).exp()),
+            None => self.filled = 0.,
+        }
+    }
+
+    pub fn startle(&mut self) {
+        self.face.startle();
+    }
+
+    pub fn is_still(&self) -> bool {
+        self.turn >= 1.
+    }
+
+    fn say(&mut self, text: &str, smooth: bool) {
+        if text == self.text {
+            return;
+        }
+        // A sentence that is still being written only grows.
+        let (new, old) = (text.trim_end_matches('…'), self.text.trim_end_matches('…'));
+        let grows = !new.is_empty() && !old.is_empty() && (new.starts_with(old) || old.starts_with(new));
+        if smooth && !grows {
+            // During a change, the text that is leaving keeps leaving.
+            if self.turn >= 0.5 {
+                self.before = std::mem::take(&mut self.text);
+                self.turn = 0.;
+            }
+        } else if !smooth {
+            self.turn = 1.;
+        }
+        self.text = text.to_string();
+    }
+}
+
+/// Draws the notch at its current size. `open` goes from 0 at rest to 1.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint(
+    layout: &Layout, [w, h]: [f32; 2], open: f32, scale: f32, motion: &Motion, hovered: NotchHit,
+    regular: Option<&Font>, bold: Option<&Font>,
+) -> Option<Pixmap> {
+    let (pw, ph) = ((w * scale).round().max(1.), (h * scale).round().max(1.));
+    let mut frame = Pixmap::new(pw as u32, ph as u32)?;
+    let open = open.clamp(0., 1.);
+    let mut ink = Paint { anti_alias: true, ..Paint::default() };
+    ink.set_color(Color::from_rgba8(16, 24, 26, 255));
+    let body = notch_path(pw, ph, (13. + open * 6.) * scale)?;
+    frame.fill_path(&body, &ink, FillRule::Winding, Transform::identity(), None);
+
+    let mix = |a: f32, b: f32| a + (b - a) * open;
+    motion.face.draw(&mut frame, mix(w * 0.5, 27.) * scale, mix(h * 0.5, ROW * 0.5 + 1.) * scale, mix(10., 14.5) * scale);
+
+    let show = ((open - 0.55) / 0.45).clamp(0., 1.);
+    if show <= 0. {
+        return Some(frame);
+    }
+    let units = Transform::from_scale(scale, scale);
+    let fade = |a: f32| (a * show) as u8;
+    let mut fill = |frame: &mut Pixmap, a: Area, r: f32, color: Color| {
+        if let Some(path) = rounded_rect(a.0, a.1, a.2 - a.0, a.3 - a.1, r) {
+            ink.set_color(color);
+            frame.fill_path(&path, &ink, FillRule::Winding, units, None);
+        }
+    };
+    let write = |frame: &mut Pixmap, font: Option<&Font>, text: &str, size: f32, x: f32, baseline: f32, rgb: (u8, u8, u8), opacity: f32| {
+        if let Some(font) = font {
+            draw_text_at(frame, font, text, size * scale, x * scale, (baseline * scale).round() as i32, rgb, opacity * show);
+        }
+    };
+
+    // The old text leaves upwards while the new one comes from below.
+    let line = ROW * 0.5 + 5.5;
+    let turned = 1. - (1. - motion.turn).powi(3);
+    if motion.turn < 0.5 {
+        write(&mut frame, bold, &motion.before, TEXT, TEXT_X, line - 6. * turned, (255, 255, 255), 1. - motion.turn * 2.);
+    }
+    write(&mut frame, bold, &motion.text, TEXT, TEXT_X, line + 6. * (1. - turned), (255, 255, 255), turned);
+    if let Some((from_right, part, _, total)) = layout.progress {
+        for i in 0..total {
+            let left = w - from_right + i as f32 * (part + 3.);
+            let (top, bottom) = (ROW * 0.5 - 2.5, ROW * 0.5 + 2.5);
+            fill(&mut frame, (left, top, left + part, bottom), 2.5, Color::from_rgba8(255, 255, 255, fade(68.)));
+            let full = (motion.filled - i as f32).clamp(0., 1.) * part;
+            if full > 0.5 {
+                fill(&mut frame, (left, top, left + full, bottom), 2.5, Color::from_rgba8(229, 53, 143, fade(255.)));
+            }
+        }
+    }
+    draw_mic(&mut frame, layout.mic_x(w), ROW * 0.5, scale, fade(if hovered == NotchHit::Mic { 255. } else { 200. }), layout.listening);
+    if layout.stop {
+        let (x, y) = (w - 10. - STOP_W * 0.5, ROW * 0.5);
+        let shade = if hovered == NotchHit::Stop { 255 } else { 236 };
+        fill(&mut frame, (x - 11., y - 11., x + 11., y + 11.), 11., Color::from_rgba8(shade, shade, shade, fade(255.)));
+        fill(&mut frame, (x - 4., y - 4., x + 4., y + 4.), 2., Color::from_rgba8(16, 24, 26, fade(255.)));
+    }
+    if let Some((top, words)) = &layout.hear {
+        write(&mut frame, regular, words, HEARD, SIDE, top + 14., (213, 226, 227), 1.);
+    }
+    for (i, line) in layout.question.1.iter().enumerate() {
+        write(&mut frame, bold, line, TEXT, SIDE, layout.question.0 + i as f32 * LINE + 14., (255, 255, 255), 1.);
+    }
+    for (i, (area, label)) in layout.buttons.iter().enumerate() {
+        let over = hovered == NotchHit::Button(i);
+        let (back, text) = if i == 0 {
+            (Color::from_rgba8(255, 255, 255, fade(if over { 255. } else { 236. })), (16, 24, 26))
+        } else {
+            (Color::from_rgba8(255, 255, 255, fade(if over { 80. } else { 48. })), (255, 255, 255))
+        };
+        fill(&mut frame, *area, 9., back);
+        write(&mut frame, bold, label, SMALL, area.0 + 15., area.1 + 19.5, text, 1.);
+    }
+    if !layout.output.1.is_empty() {
+        let hide = layout.hide_area(w);
+        let over = hovered == NotchHit::HideOutput;
+        fill(&mut frame, hide, 7., Color::from_rgba8(255, 255, 255, fade(if over { 70. } else { 36. })));
+        let wide = measure_text("Hide", 11., bold);
+        write(&mut frame, bold, "Hide", 11., (hide.0 + hide.2 - wide) * 0.5, hide.1 + 14., (230, 236, 236), 1.);
+        for (i, line) in layout.output.1.iter().enumerate() {
+            write(&mut frame, regular, line, SMALL, SIDE, layout.output.0 + i as f32 * LINE + 17., (240, 244, 244), 1.);
+        }
+    }
+    Some(frame)
+}
+
+/// The notch in its usual states, for pictures and tests.
+pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
+    static LABELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["Send".into(), "Not yet".into()]);
+    let base = NotchRows {
+        flash: None,
+        activity: Activity::Idle,
+        clock: "14:08:37",
+        seconds: 1.,
+        speech: "",
+        partial: "",
+        thinking: "",
+        tools: "",
+        tool_history: &[],
+        output: "",
+        show_compact_output: false,
+        network_badge: None,
+        cli_startup: None,
+        speaking: false,
+        running: false,
+        listening: false,
+        steps: (0, 0),
+        question: &[],
+        finished: false,
+        failed: false,
+        on_card: false,
+        stopped: false,
+        look: (0.6, 0.7),
+    };
+    vec![
+        ("resting", false, base),
+        ("listening", true, NotchRows { listening: true, speaking: true, partial: "Which bag is best for a week away", ..base }),
+        ("working", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing three bags", steps: (1, 3), ..base }),
+        ("asking", true, NotchRows { output: "Send this to Sam?", question: &LABELS, ..base }),
+        ("done", true, NotchRows { finished: true, listening: true, output: "Here it is. YouTube is open and playing.", ..base }),
+        ("answer", true, NotchRows { finished: true, on_card: true, output: "The newest video is a live recording.", ..base }),
+        ("failed", true, NotchRows { failed: true, output: "I could not open the page because the internet is off.", ..base }),
+        ("reply", true, NotchRows { show_compact_output: true, output: "Drew the house in Paint with a red roof and two windows.", ..base }),
+    ]
+}
+
+pub(super) fn picture(open: bool, rows: &NotchRows<'_>, scale: f32) -> Option<Pixmap> {
+    let (regular, bold) = (inter(false), inter(true));
+    let mut layout = layout(rows, regular, bold);
+    if !open {
+        (layout.size, layout.mood) = (REST, Mood::Resting);
+    }
+    let open = if open { 1. } else { 0. };
+    paint(&layout, layout.size, open, scale, &Motion::settled(&layout), NotchHit::None, regular, bold)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(name: &str) -> NotchRows<'static> {
+        samples().into_iter().find(|s| s.0 == name).unwrap().2
+    }
+
+    fn fitted(rows: &NotchRows<'_>) -> Layout {
+        layout(rows, inter(false), inter(true))
+    }
+
+    #[test]
+    fn the_notch_is_only_as_big_as_it_needs() {
+        let sizes: Vec<[f32; 2]> = samples().iter().map(|(_, _, rows)| fitted(rows).size).collect();
+        assert!(sizes.iter().all(|s| s[0] <= MAX_W && s[0] > REST[0]));
+        assert_eq!(fitted(&sample("working")).size[1], ROW);
+        assert!(fitted(&sample("listening")).size[1] > ROW && fitted(&sample("asking")).size[1] > ROW);
+        let long = "Reading every section of this very long page ".repeat(6);
+        let rows = NotchRows { thinking: &long, ..sample("working") };
+        assert!(fitted(&rows).size[0] <= MAX_W);
+        for (name, open, rows) in samples() {
+            let pixmap = picture(open, &rows, 2.).unwrap();
+            assert!(pixmap.pixels().iter().any(|p| p.red() > 200 && p.green() < 80), "{name} has a face");
+            if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+                pixmap.save_png(std::path::Path::new(&dir).join(format!("notch-{name}.png"))).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn it_says_what_it_does() {
+        let said = |rows: &NotchRows<'_>| status(rows);
+        assert_eq!(said(&sample("working")), (Mood::Working, "Comparing three bags".into()));
+        let quiet = NotchRows { thinking: "", activity: Activity::Reading, ..sample("working") };
+        assert_eq!(said(&quiet), (Mood::Curious, "Reading".into()));
+        assert_eq!(said(&NotchRows { speaking: true, ..quiet }).0, Mood::Listening);
+        assert_eq!(said(&NotchRows { network_badge: Some("Offline - retrying 1/3"), ..quiet }).1, "Offline - retrying 1/3");
+        let boot = NotchRows { activity: Activity::StartingCli, cli_startup: Some("Starting agy acp…"), ..quiet };
+        assert_eq!(said(&boot).1, "Starting agy acp…");
+        assert_eq!(said(&sample("asking")), (Mood::Asking, "Send this to Sam?".into()));
+        assert_eq!(said(&sample("done")), (Mood::Happy, "Here it is. YouTube is open and playing.".into()));
+        assert_eq!(said(&sample("answer")).1, "Here is your answer");
+        assert_eq!(said(&sample("failed")).0, Mood::Sorry);
+        assert_eq!(said(&NotchRows { stopped: true, ..quiet }).1, "Stopped");
+    }
+
+    #[test]
+    fn changes_are_smooth() {
+        let working = fitted(&sample("working"));
+        let mut motion = Motion::settled(&working);
+        let step = |motion: &mut Motion, layout: &Layout| motion.update(0.016, layout, 1., false, (0., 0.), 0.);
+        // More of the same sentence does not slide.
+        let grown = NotchRows { thinking: "Comparing three bags by price", steps: (2, 3), ..sample("working") };
+        step(&mut motion, &fitted(&grown));
+        assert!(motion.is_still() && motion.text == "Comparing three bags by price");
+        assert!(motion.filled > 1. && motion.filled < 1.5, "progress fills over several frames");
+        let done = fitted(&sample("done"));
+        step(&mut motion, &done);
+        assert!(!motion.is_still() && motion.before == "Comparing three bags by price" && motion.text == done.text);
+        (0..20).for_each(|_| step(&mut motion, &done));
+        assert!(motion.is_still() && motion.face.mood() == Mood::Happy);
+    }
+
+    #[test]
+    fn clicks_land_on_what_is_drawn() {
+        let asking = fitted(&sample("asking"));
+        assert_eq!(asking.buttons.len(), 2);
+        for (i, (a, _)) in asking.buttons.iter().enumerate() {
+            assert_eq!(asking.hit(asking.size, (a.0 + a.2) / 2., (a.1 + a.3) / 2.), NotchHit::Button(i));
+            assert!(a.2 < asking.size[0] && a.3 < asking.size[1]);
+        }
+        let working = fitted(&sample("working"));
+        let [w, h] = working.size;
+        assert_eq!(working.hit([w, h], w - 25., 21.), NotchHit::Stop);
+        assert_eq!(working.hit([w, h], working.mic_x(w), 21.), NotchHit::Mic);
+        assert_eq!(working.hit([w, h], 60., 21.), NotchHit::ToggleMode);
+        assert_eq!(working.hit([w, h], w + 5., 21.), NotchHit::None);
+        // Nothing runs, so there is no stop button, and the reply can be hidden.
+        let reply = fitted(&sample("reply"));
+        let hide = reply.hide_area(reply.size[0]);
+        assert_eq!(reply.hit(reply.size, hide.0 + 10., hide.1 + 10.), NotchHit::HideOutput);
+        assert!(!reply.stop);
+    }
+
+    #[test]
+    fn a_long_question_wraps_above_its_buttons() {
+        let long = "I found three trains that arrive before noon. Should I pick the one at 08:10, which is the cheapest?";
+        let asked = fitted(&NotchRows { output: long, ..sample("asking") });
+        assert!(asked.question.1.len() >= 2 && asked.text == "I have a question");
+        let long = "Here it is. YouTube is open and the newest live recording of the choir is playing in the first tab.";
+        let done = fitted(&NotchRows { output: long, ..sample("done") });
+        assert!(done.question.1.len() == 2 && done.text == "Done" && done.buttons.is_empty());
+        assert!(asked.buttons[0].0.1 >= asked.question.0 + asked.question.1.len() as f32 * LINE);
+    }
+}

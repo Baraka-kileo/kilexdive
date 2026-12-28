@@ -263,6 +263,9 @@ pub struct VoiceConfig {
     /// Expect English only, so that a cough or a short word is not heard as another language
     #[serde(default = "default_true")]
     pub english_only: bool,
+    /// Say short results aloud with a voice from this computer
+    #[serde(default = "default_true")]
+    pub speak_answers: bool,
     /// Opt-in on-device speaker filtering (off by default; Stop always bypasses speaker checks)
     #[serde(default = "default_false")]
     pub speaker_filter_enabled: bool,
@@ -350,6 +353,7 @@ impl Default for VoiceConfig {
             use_vulkan: false,
             contextual_correction: true,
             english_only: true,
+            speak_answers: true,
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,

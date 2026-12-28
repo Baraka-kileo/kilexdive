@@ -196,9 +196,7 @@ fn handle(input: Input) {
         }
         Input::Leave => hover(|st| {
             st.tracking_mouse = false;
-            st.hovered_row = None;
-            st.hovered_stop = false;
-            st.hovered_hide = false;
+            st.clear_hover();
         }),
     }
 }
@@ -211,9 +209,9 @@ fn pixels(x: f64, y: f64) -> (i32, i32) {
 
 fn hover(change: impl FnOnce(&mut NotchWindowState)) {
     let changed = state_slot().lock().as_mut().is_some_and(|st| {
-        let before = (st.hovered_row, st.hovered_stop, st.hovered_hide);
+        let before = (st.hovered_row, st.hovered);
         change(st);
-        before != (st.hovered_row, st.hovered_stop, st.hovered_hide)
+        before != (st.hovered_row, st.hovered)
     });
     if changed {
         render_and_present(Window);
@@ -222,6 +220,15 @@ fn hover(change: impl FnOnce(&mut NotchWindowState)) {
 
 pub(super) fn ensure_timer(_: Window, st: &mut NotchWindowState, run: bool) {
     st.timer_running = run;
+}
+
+/// The notch stays on the main display, where the camera housing is.
+pub(super) fn follow_display(_: &mut NotchWindowState, _active: bool) {}
+
+/// The middle of the notch.
+pub(super) fn home() -> (i32, i32) {
+    let (left, top, right, _) = buadive_cursor::active_monitor();
+    ((left + right) / 2, top + 20)
 }
 
 /// The next frame shows the panel again.

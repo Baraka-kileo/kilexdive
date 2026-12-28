@@ -6,7 +6,9 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
-pub const TRACKING: f32 = -0.06;
+/// Space added between letters, as a part of their size. This is what Inter's designer advises for
+/// sizes around 15 to 16.
+pub const TRACKING: f32 = -0.011;
 
 pub fn inter(semibold: bool) -> Option<&'static Font> {
     static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
@@ -323,34 +325,48 @@ pub fn draw_text(
     baseline_y: i32,
     rgb: (u8, u8, u8),
 ) {
+    draw_text_at(pixmap, font, text, px, start_x as f32, baseline_y, rgb, 1.);
+}
+
+/// Draws text at an exact position. Letters are placed to a third of a pixel, so the space between
+/// them stays even.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_at(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, x: f32, baseline_y: i32, rgb: (u8, u8, u8), opacity: f32) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     let data = pixmap.data_mut();
-    let mut pen_x = start_x as f32;
+    let mut pen_x = x;
+    // Light letters on a dark card look thinner than they are.
+    let light = u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2) > 480;
     let visual = shape_visual(text);
 
     for ch in visual.chars() {
         let (face, fallback) = face_for(font, ch);
-        let (metrics, bitmap) = face.rasterize(ch, px);
-        let gx0 = pen_x.round() as i32 + metrics.xmin;
+        let (metrics, thirds) = face.rasterize_subpixel(ch, px);
+        let place = (pen_x * 3.).round() as i32;
+        let (gx0, shift) = (place.div_euclid(3) + metrics.xmin, place.rem_euclid(3));
         let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
+        let across = metrics.width as i32 * 3;
 
         for row in 0..metrics.height {
             let dy = gy0 + row as i32;
             if dy < 0 || dy >= h {
                 continue;
             }
-            for col in 0..metrics.width {
-                let dx = gx0 + col as i32;
+            let line = &thirds[row * across as usize..][..across as usize];
+            for col in 0..=metrics.width as i32 {
+                let dx = gx0 + col;
                 if dx < 0 || dx >= w {
                     continue;
                 }
-                let cov = bitmap[row * metrics.width + col];
-                if cov == 0 {
+                let from = col * 3 - shift;
+                let sum: u32 = (from..from + 3).filter(|i| (0..across).contains(i)).map(|i| u32::from(line[i as usize])).sum();
+                if sum == 0 {
                     continue;
                 }
+                let cov = sum as f32 / 765.;
+                let sa = if light { cov.powf(0.85) } else { cov } * opacity;
                 let idx = ((dy * w + dx) * 4) as usize;
-                let sa = cov as f32 / 255.0;
                 let inv = 1.0 - sa;
                 data[idx] = (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
                 data[idx + 1] = (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
@@ -377,7 +393,7 @@ mod tests {
             let line = fit("Résumé — detailed project notes.pdf", 14., Some(font), 110.);
             assert!(line.ends_with('…'));
             assert!(measure_text(&line, 14., Some(font)) <= 110.);
-            assert_eq!(advance(10., 20.), 8.8);
+            assert!((advance(10., 20.) - 9.78).abs() < 0.001);
         }
     }
 
@@ -395,31 +411,4 @@ mod tests {
             assert_ne!(fb.lookup_glyph_index('\u{FEFB}'), 0);
         }
     }
-}
-
-/// Text for any background: a contrasting outline keeps it readable without a box behind it.
-/// Position and size are in points.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
-    let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
-    let radius = (1.6 * scale).round() as i32;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            if (dx, dy) != (0, 0) && dx * dx + dy * dy <= radius * radius + 1 {
-                draw_text(pixmap, font, text, px * scale, x + dx, y + dy, edge);
-            }
-        }
-    }
-    draw_text(pixmap, font, text, px * scale, x, y, face);
-}
-
-#[test]
-fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
-    let mut pixmap = Pixmap::new(200, 60).unwrap();
-    draw_outlined(&mut pixmap, inter(true).unwrap(), "Save", 15., 2., 10., 20., (255, 255, 255), (14, 14, 16));
-    let pixels = pixmap.pixels();
-    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() > 240));
-    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30));
-    let clear = pixels.iter().filter(|p| p.alpha() == 0).count();
-    assert!(clear * 2 > pixels.len(), "only the letters should be drawn");
 }

@@ -178,15 +178,25 @@ pub(crate) fn unit_at(_x: i32, _y: i32) -> f32 {
     1.
 }
 
+/// `(left, top, right, bottom)` of the main display.
+pub fn active_monitor() -> (i32, i32, i32, i32) {
+    monitor_at(0, 0).unwrap_or((0, 0, 1280, 720))
+}
+
 pub(crate) fn animations_on() -> bool {
     true
 }
 
 /// Pixels per point on the main display.
-pub(crate) fn main_scale() -> f32 {
+pub(crate) fn density_at(_x: i32, _y: i32) -> f32 {
     // Only reads a number, as in `usable_screen_at`.
     let mtm = unsafe { MainThreadMarker::new_unchecked() };
     objc2_app_kit::NSScreen::screens(mtm).firstObject().map_or(1., |s| s.backingScaleFactor() as f32).max(1.)
+}
+
+/// The user's own clicks are not followed on macOS yet.
+pub(crate) fn left_pressed() -> bool {
+    false
 }
 
 pub fn escape_down() -> bool {

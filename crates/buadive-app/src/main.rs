@@ -499,7 +499,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
-            if runner.status().running { continue; }
+            // A cough or "mm-hmm" while nothing runs is not a request.
+            if runner.status().running || buadive_agent::is_only_noise(&ev) { continue; }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }

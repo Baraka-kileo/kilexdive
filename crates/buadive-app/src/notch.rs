@@ -4,14 +4,12 @@ use buadive_core::{AppConfig, NotchMode, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, advance, draw_text};
-use keyframe::ease;
-use keyframe::functions::{EaseInOutCubic, EaseInOutQuart, EaseInOutQuad, EaseOutCubic};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Color, FillRule, FilterQuality, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint,
     Stroke, Transform,
 };
 #[cfg(windows)]
@@ -20,21 +18,17 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "notch/macos.rs"]
 mod platform;
+#[path = "notch/compact.rs"]
+mod compact;
 
 #[cfg(target_os = "macos")]
 pub use platform::attach;
 pub use platform::{rebind, registered, release_shortcut, wake};
-use platform::{ensure_timer, escape_down, hide, present, run_notch_window, Window};
+use platform::{ensure_timer, escape_down, follow_display, hide, home, present, run_notch_window, Window};
 
 /// Sleek, compact MacBook-Pro–style Dynamic Notch dimensions (logical px, DPI-scaled cleanly).
 const IDLE_W: i32 = 166;
 const IDLE_H: i32 = 26;
-const COMPACT_W: i32 = 342;
-const COMPACT_H: i32 = 36;
-const COMPACT_OUT_PAD_TOP: f32 = 8.0;
-const COMPACT_OUT_LINE_H: f32 = 16.0;
-const COMPACT_OUT_PAD_BOT: f32 = 11.0;
-const COMPACT_OUT_MAX_LINES: usize = 5;
 const EXP_W: i32 = 492;
 const EXP_BASE_H: i32 = 114;
 const ROW1_Y0: f32 = 6.0;
@@ -47,6 +41,11 @@ const MAX_EXPAND_LINES: usize = 7;
 
 /// Keep notch gently visible for 14s after BUADive finishes answering so the user can read Output!
 const OUTPUT_HOLD_SECS: u64 = 14;
+/// How long the end of a job is shown.
+const ENDING: Duration = Duration::from_secs(5);
+const STOPPED: Duration = Duration::from_millis(900);
+/// The face at rest dozes off after this long, and then stands still so that it costs nothing.
+const DOZE: Duration = Duration::from_secs(20);
 
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Whether the tray icon is up. Without it, a window hidden to the tray could not be reopened.
@@ -93,6 +92,7 @@ impl TrayCommand {
     }
 }
 
+#[derive(Clone, Copy)]
 struct NotchRows<'a> {
     flash: Option<(&'a str, f32)>,
     activity: Activity,
@@ -108,9 +108,20 @@ struct NotchRows<'a> {
     network_badge: Option<&'a str>,
     cli_startup: Option<&'a str>,
     speaking: bool,
-    compact: bool,
     running: bool,
     listening: bool,
+    /// Parts of the job that are done, and all of them.
+    steps: (usize, usize),
+    /// Labels of the answers to the question in `output`. Empty when nothing is asked.
+    question: &'a [String],
+    /// A job just ended, well or not. `output` says how.
+    finished: bool,
+    failed: bool,
+    /// The answer is on the screen already, so the notch only points out that it is there.
+    on_card: bool,
+    stopped: bool,
+    /// Where the pink pointer is, seen from the notch, from -1 to 1.
+    look: (f32, f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +130,8 @@ enum NotchHit {
     Stop,
     HideOutput,
     ToggleMode,
+    Mic,
+    Button(usize),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -139,7 +152,8 @@ struct NotchWindowState {
     expanded_row: Option<usize>,
     hovered_row: Option<usize>,
     hovered_stop: bool,
-    hovered_hide: bool,
+    /// What the mouse is over in the compact notch.
+    hovered: NotchHit,
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
@@ -147,8 +161,18 @@ struct NotchWindowState {
     last_tick: Instant,
     velocity: f32,
     scale: f32,
-    #[cfg(windows)]
-    last_screen_w: i32,
+    /// Current width and height of the compact notch in units, and how fast they change.
+    size: [f32; 2],
+    size_vel: [f32; 2],
+    /// What the compact notch showed last, for clicks. `None` while the detailed one is shown.
+    layout: Option<compact::Layout>,
+    motion: compact::Motion,
+    /// Since when nothing happens.
+    idle_since: Option<Instant>,
+    /// The user is speaking during a job.
+    interrupted: bool,
+    /// When the last result that was said aloud was published.
+    spoken: Option<Instant>,
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
@@ -196,7 +220,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         expanded_row: None,
         hovered_row: None,
         hovered_stop: false,
-        hovered_hide: false,
+        hovered: NotchHit::None,
         tracking_mouse: false,
         dismissed_output_at: None,
         animation_origin: Instant::now(),
@@ -204,8 +228,13 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         last_tick: Instant::now(),
         velocity: 0.0,
         scale: 1.0,
-        #[cfg(windows)]
-        last_screen_w: 0,
+        size: compact::REST,
+        size_vel: [0.0; 2],
+        layout: None,
+        motion: compact::Motion::new(buadive_cursor::face::Mood::Resting),
+        idle_since: None,
+        interrupted: false,
+        spoken: None,
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
@@ -280,27 +309,16 @@ fn toggle_notch_mode(hwnd: Window) {
     render_and_present(hwnd);
 }
 
-fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
-    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-    // Always use the sleek compact pill for passive background CLI cold-starts when idle!
-    pref_compact || (cli_booting && !running && !listening && !output_fresh)
-}
-
-/// The agent's status as the notch shows it. A reply written on the screen doesn't hold the notch open.
-fn live_status(st: &NotchWindowState) -> LiveStatus {
-    let mut live = st.shared.harness.status();
-    if st.shared.config.read().shows_answers_on_screen() {
-        live.output_updated_at = None;
-    }
-    live
-}
-
-/// Writes each reply on the screen as it arrives, and clears it when the next task starts.
+/// Writes each reply on the screen as it arrives, and clears it when the next task starts. Questions
+/// go in the notch, and "Opened YouTube" is not worth covering the screen for.
 fn update_caption(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     let on = st.shared.config.read().shows_answers_on_screen();
     let draft = live.draft_text.trim();
     if on && !draft.is_empty() {
+        if buadive_agent::is_receipt(draft) {
+            return;
+        }
         if draft.len() != st.drafted {
             st.drafted = draft.len();
             buadive_cursor::stream_caption(draft);
@@ -308,7 +326,9 @@ fn update_caption(st: &mut NotchWindowState) {
         return;
     }
     let text = live.output_text.trim();
-    let latest = live.output_updated_at.filter(|_| on && !text.is_empty() && !live.output_quiet);
+    let latest = live.output_updated_at.filter(|_| {
+        on && !text.is_empty() && !live.output_quiet && live.question.is_empty() && !buadive_agent::is_receipt(text)
+    });
     if latest == st.caption && st.drafted == 0 {
         return;
     }
@@ -340,44 +360,8 @@ fn is_compact_output_visible(
     output_updated_at.is_some_and(|at| dismissed_output_at != Some(at))
 }
 
-fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32) -> Vec<String> {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let max_w = (COMPACT_W as f32 - 74.0) * scale;
-    let px = 11.8 * scale;
-    wrap_text_lines(trimmed, font, px, max_w, COMPACT_OUT_MAX_LINES)
-}
-
-fn compact_output_target_h(output: &str, show: bool, font: Option<&Font>, scale: f32) -> f32 {
-    if !show {
-        return 0.0;
-    }
-    let lines = compact_output_lines(output, font, scale);
-    if lines.is_empty() {
-        return 0.0;
-    }
-    let n = lines.len().clamp(1, COMPACT_OUT_MAX_LINES) as f32;
-    (COMPACT_OUT_PAD_TOP + n * COMPACT_OUT_LINE_H + COMPACT_OUT_PAD_BOT).max(34.0)
-}
-
-fn compact_hide_button_bounds(lw: f32) -> (f32, f32, f32, f32) {
-    // Clean subtle monochrome "Hide" pill tucked on top-right of the compact output drawer
-    let x1 = lw - 10.0;
-    let x0 = x1 - 42.0;
-    let y0 = COMPACT_H as f32 + 5.0;
-    let y1 = y0 + 20.0;
-    (x0, y0, x1, y1)
-}
-
-fn stop_icon_bounds(anim_progress: f32, compact: bool) -> (f32, f32, f32, f32) {
-    if compact {
-        let w = IDLE_W as f32 + (COMPACT_W - IDLE_W) as f32 * anim_progress;
-        let cx = w - 20.0;
-        let cy = (IDLE_H as f32 + (COMPACT_H - IDLE_H) as f32 * anim_progress) * 0.5;
-        return (cx - 17.0, cy - 17.0, cx + 17.0, cy + 17.0);
-    }
+/// The stop button of the detailed notch.
+fn stop_icon_bounds(anim_progress: f32) -> (f32, f32, f32, f32) {
     let w = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * anim_progress;
     // Compact 24x24 circular stop icon button on top-right (Row 1), with generous click target
     let cx = w - 22.0;
@@ -405,55 +389,17 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     if st.anim_progress < 0.75 {
         return NotchHit::None;
     }
-    let live = live_status(st);
-    let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
-    let cli_booting = st
-        .shared
-        .harness
-        .providers
-        .startup_status_for(&active_provider)
-        .is_some()
-        || live.activity == Activity::StartingCli;
-    let compact_out = is_compact_output_visible(
-        &live.output_text,
-        live.output_updated_at,
-        st.dismissed_output_at,
-    );
-    let detailed_out = live.output_updated_at.is_some_and(|at| {
-        st.dismissed_output_at != Some(at)
-            && !live.output_text.trim().is_empty()
-            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-    });
-    let compact = is_effective_compact(
-        st,
-        live.running,
-        listening,
-        compact_out || detailed_out,
-        cli_booting,
-    );
     let lx = client_x as f32 / st.scale.max(0.5);
     let ly = client_y as f32 / st.scale.max(0.5);
+    if let Some(layout) = &st.layout {
+        return layout.hit(st.size, lx, ly);
+    }
     // Always show / hit-test the Stop kill-switch button whenever a task is running OR mic is listening!
-    if live.running || listening {
-        let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress, compact);
+    if st.shared.harness.status().running || st.shared.voice.is_listening() {
+        let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.anim_progress);
         if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
             return NotchHit::Stop;
         }
-    }
-    if compact {
-        let lw = IDLE_W as f32 + (COMPACT_W - IDLE_W) as f32 * st.anim_progress;
-        let total_h = COMPACT_H as f32 + st.extra_h;
-        if compact_out && st.extra_h > 12.0 {
-            let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
-            if lx >= hx0 - 4.0 && lx <= hx1 + 4.0 && ly >= hy0 - 3.0 && ly <= hy1 + 4.0 {
-                return NotchHit::HideOutput;
-            }
-        }
-        if lx >= 0.0 && lx <= lw && ly >= 0.0 && ly <= total_h {
-            return NotchHit::ToggleMode;
-        }
-        return NotchHit::None;
     }
     let g = compute_row_geometry(st.expanded_row, st.extra_h);
     if lx >= 0.0 && lx <= EXP_W as f32 && ly >= 0.0 && ly <= g.total_h {
@@ -462,17 +408,22 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
     NotchHit::None
 }
 
+impl NotchWindowState {
+    fn clear_hover(&mut self) {
+        self.hovered_row = None;
+        self.hovered_stop = false;
+        self.hovered = NotchHit::None;
+    }
+}
+
 fn update_hover(st: &mut NotchWindowState, client_x: i32, client_y: i32) {
+    st.clear_hover();
     if !st.expanded {
-        st.hovered_row = None;
-        st.hovered_stop = false;
-        st.hovered_hide = false;
         return;
     }
-    let hit = hit_test_expanded(st, client_x, client_y);
-    st.hovered_stop = hit == NotchHit::Stop;
-    st.hovered_hide = hit == NotchHit::HideOutput;
-    st.hovered_row = (hit == NotchHit::ToggleMode).then_some(0);
+    st.hovered = hit_test_expanded(st, client_x, client_y);
+    st.hovered_stop = st.hovered == NotchHit::Stop;
+    st.hovered_row = (st.hovered == NotchHit::ToggleMode).then_some(0);
 }
 
 fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
@@ -481,40 +432,58 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
     if st.expanded {
         match hit_test_expanded(st, x, y) {
             NotchHit::Stop => {
-                let live = live_status(st);
+                let live = st.shared.harness.status();
                 let _ = buadive_cursor::emergency_release_all_inputs();
                 st.shared.hub.request_cancel();
                 st.shared.voice.stop_listening();
+                buadive_voice::stop_speaking();
                 st.shared.harness.lens.clear();
                 st.expanded_row = None;
-                st.hovered_stop = false;
+                st.clear_hover();
                 st.dismissed_output_at = live.output_updated_at;
                 if live.running {
                     st.shared.harness.set_status_text("Stopping…");
                 }
-                st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
+                st.stop_flash_until = Some(Instant::now() + STOPPED);
                 st.last_tick = Instant::now();
                 ensure_timer(hwnd, st, true);
                 drop(guard);
                 render_and_present(hwnd);
             }
             NotchHit::HideOutput => {
-                let live = live_status(st);
+                let live = st.shared.harness.status();
                 st.dismissed_output_at = live.output_updated_at;
-                st.hovered_hide = false;
+                st.clear_hover();
                 st.last_tick = Instant::now();
                 ensure_timer(hwnd, st, true);
                 drop(guard);
                 render_and_present(hwnd);
             }
-            NotchHit::ToggleMode => {
-                let live = live_status(st);
-                let listening = st.shared.voice.is_listening();
-                let has_out = is_compact_output_visible(
-                    &live.output_text,
-                    live.output_updated_at,
-                    st.dismissed_output_at,
+            NotchHit::Mic => {
+                drop(guard);
+                toggle_mic(hwnd);
+            }
+            NotchHit::Button(i) => {
+                let live = st.shared.harness.status();
+                let Some(label) = live.question.get(i).cloned() else { return };
+                st.dismissed_output_at = live.output_updated_at;
+                st.clear_hover();
+                let words = label.split_whitespace().count();
+                st.shared.hub.send(
+                    buadive_core::SteerEvent::text_final(label, words).in_session(buadive_voice::next_session()),
                 );
+                st.last_tick = Instant::now();
+                ensure_timer(hwnd, st, true);
+            }
+            NotchHit::ToggleMode => {
+                let live = st.shared.harness.status();
+                let listening = st.shared.voice.is_listening();
+                let view = View::new(st);
+                // A question waits for one of its buttons or for the user's voice.
+                if view.asking {
+                    return;
+                }
+                let has_out = view.drawer || view.fresh;
                 // If only passively showing first-time CLI boot while idle, clicking starts mic
                 if !live.running && !listening && !has_out {
                     drop(guard);
@@ -528,7 +497,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                     let _ = cfg.save();
                 }
                 st.expanded_row = None;
-                st.hovered_hide = false;
+                st.clear_hover();
                 st.last_tick = Instant::now();
                 ensure_timer(hwnd, st, true);
                 drop(guard);
@@ -590,114 +559,212 @@ fn target_extra_height(
     EXPAND_PAD_TOP + n * EXPAND_LINE_H + EXPAND_PAD_BOT
 }
 
+/// Critically damped movement towards `target`.
+fn spring(at: &mut f32, speed: &mut f32, target: f32, rate: f32, dt: f32) {
+    let off = *at - target;
+    let decay = (-rate * dt).exp();
+    let v = *speed + rate * off;
+    *at = target + (off + v * dt) * decay;
+    *speed = (*speed - rate * v * dt) * decay;
+}
+
+/// Everything the notch shows, read once per frame.
+struct View {
+    voice: buadive_voice::VoiceUiState,
+    live: LiveStatus,
+    speech: String,
+    flash: Option<(String, f32)>,
+    cli_startup: Option<String>,
+    /// A subscription command line tool is starting.
+    booting: bool,
+    seconds: f32,
+    listening: bool,
+    speaking: bool,
+    compact: bool,
+    asking: bool,
+    /// The compact notch shows the reply below its first row.
+    drawer: bool,
+    /// The detailed notch stays open so that the reply can be read.
+    fresh: bool,
+    /// A job ended a moment ago, and that is still shown.
+    ending: bool,
+    on_card: bool,
+    stopped: bool,
+    look: (f32, f32),
+}
+
+impl View {
+    fn new(st: &NotchWindowState) -> Self {
+        let voice = st.shared.voice.ui_state();
+        let live = st.shared.harness.status();
+        let on_screen = st.shared.config.read().shows_answers_on_screen();
+        let listening = st.shared.voice.is_listening();
+        let provider = st.shared.config.read().provider.clone();
+        let starting = st.shared.harness.providers.startup_status_for(&provider);
+        let booting = starting.is_some() || live.activity == Activity::StartingCli;
+        let cli_startup = starting.or_else(|| voice.reloading.then(|| "Loading speech model…".to_string()));
+        let unread = is_compact_output_visible(&live.output_text, live.output_updated_at, st.dismissed_output_at);
+        let asking = unread && !live.running && !live.question.is_empty();
+        let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
+        let fresh = !pref_compact && !on_screen && !live.output_text.trim().is_empty()
+            && live.output_updated_at.is_some_and(|at| {
+                st.dismissed_output_at != Some(at) && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
+            });
+        let ending = unread && !live.running && !asking && live.output_updated_at.is_some_and(|at| at.elapsed() < ENDING);
+        // At rest there is only the small one.
+        let compact = pref_compact || asking || ending || (!live.running && !listening && !fresh);
+        let speaking = listening
+            && (!voice.partial_transcript.trim().is_empty()
+                || voice.rms_level > 0.014
+                || st.wave.iter().any(|&v| v > 0.18));
+        // Also when the user said "stop".
+        let stopped = st.stop_flash_until.is_some_and(|until| Instant::now() < until)
+            || (!live.running && live.output_text.trim().eq_ignore_ascii_case("Cancelled by user.")
+                && live.output_updated_at.is_some_and(|at| at.elapsed() < STOPPED));
+        let on_card = on_screen && !live.output_quiet && !buadive_agent::is_receipt(&live.output_text);
+        let flash = live.action_flash.as_ref().and_then(|(start, last, label)| {
+            let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
+            (strength > 0. && matches!(live.activity, Activity::Acting | Activity::Idle)
+                && !st.tracking_mouse && st.expanded_row.is_none()
+                && !st.shared.hub.is_cancelled()).then(|| (label.clone(), strength))
+        });
+        let look = buadive_cursor::pointer_position().map_or((0., 0.4), |(x, y)| {
+            let (hx, hy) = home();
+            let (dx, dy) = ((x - hx) as f32, (y - hy) as f32);
+            let far = dx.hypot(dy).max(1.);
+            (dx / far, dy / far)
+        });
+        Self {
+            speech: resolve_speech_text(&voice, &live, st.stop_flash_until),
+            seconds: st.animation_origin.elapsed().as_secs_f32() % 3600.,
+            drawer: pref_compact && !on_screen && unread && !asking,
+            voice, live, flash, cli_startup, booting, listening, speaking, compact, asking, fresh, ending, on_card, stopped, look,
+        }
+    }
+
+    fn rows(&self) -> NotchRows<'_> {
+        let live = &self.live;
+        NotchRows {
+            flash: self.flash.as_ref().map(|(label, strength)| (label.as_str(), *strength)),
+            activity: live.activity,
+            clock: &live.output_clock,
+            seconds: self.seconds,
+            speech: &self.speech,
+            partial: self.voice.partial_transcript.trim(),
+            thinking: &live.thinking_text,
+            tools: &live.tool_text,
+            tool_history: &live.tool_history,
+            output: &live.output_text,
+            show_compact_output: self.drawer,
+            network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
+            cli_startup: self.cli_startup.as_deref(),
+            speaking: self.speaking,
+            running: live.running,
+            listening: self.listening,
+            steps: live.steps,
+            question: if self.asking { &live.question } else { &[] },
+            finished: self.ending && live.succeeded,
+            failed: self.ending && !live.succeeded,
+            on_card: self.on_card,
+            stopped: self.stopped,
+            look: self.look,
+        }
+    }
+}
+
 fn tick_notch_animation(hwnd: Window) {
     {
         let mut guard = state_slot().lock();
         let Some(st) = guard.as_mut() else { return };
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
-        let voice = st.shared.voice.ui_state();
         update_caption(st);
-        let live = live_status(st);
-        if live.running
-            && !buadive_cursor::is_synthetic_escape_active()
-            && escape_down()
-        {
-            let _ = buadive_cursor::emergency_release_all_inputs();
-            st.shared.harness.lens.clear();
-            st.shared.hub.request_cancel();
+        let view = View::new(st);
+        let live = &view.live;
+        if !live.running && live.output_updated_at != st.spoken {
+            st.spoken = live.output_updated_at;
+            let cancelled = !is_compact_output_visible(&live.output_text, live.output_updated_at, None);
+            if !cancelled && st.shared.config.read().voice.speak_answers {
+                buadive_voice::speak(&live.output_text);
+            }
         }
-        let listening = st.shared.voice.is_listening();
-        let active_provider = st.shared.config.read().provider.clone();
-        let cli_startup = st
-            .shared
-            .harness
-            .providers
-            .startup_status_for(&active_provider);
-        let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
-        let compact_output_visible = is_compact_output_visible(
-            &live.output_text,
-            live.output_updated_at,
-            st.dismissed_output_at,
-        );
-        let detailed_output_fresh = live.output_updated_at.is_some_and(|at| {
-            st.dismissed_output_at != Some(at)
-                && !live.output_text.trim().is_empty()
-                && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-        });
-        let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-        let output_active = if pref_compact {
-            compact_output_visible
-        } else {
-            detailed_output_fresh
-        };
-        let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-        let speaking = listening
-            && (!voice.partial_transcript.trim().is_empty()
-                || voice.rms_level > 0.014
-                || st.wave.iter().any(|&v| v > 0.18));
+        if !buadive_cursor::is_synthetic_escape_active() && escape_down() {
+            buadive_voice::stop_speaking();
+            if live.running {
+                let _ = buadive_cursor::emergency_release_all_inputs();
+                st.shared.harness.lens.clear();
+                st.shared.hub.request_cancel();
+                st.stop_flash_until = Some(Instant::now() + STOPPED);
+            }
+        }
+        follow_display(st, live.running || view.listening);
+
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
-        st.expanded = mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
+        let busy = mic_feedback || view.listening || live.running || view.booting || view.ending || view.stopped;
+        st.expanded = busy || view.asking || view.drawer || view.fresh || st.expanded_row.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
-
-        // Critically damped spring for width/base expansion
-        let diff = st.anim_progress - target;
-        let rate = 24.0;
-        let decay = (-rate * dt).exp();
-        let v = st.velocity + rate * diff;
-        st.anim_progress = target + (diff + v * dt) * decay;
-        st.velocity = (st.velocity - rate * v * dt) * decay;
-
-        // Smooth spring for vertical expansion (compact output drawer OR detailed row drawer)
-        let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
-        let rows = NotchRows {
-            speech: &speech_str,
-            flash: None,
-            activity: live.activity,
-            clock: &live.output_clock,
-            seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
-            thinking: &live.thinking_text,
-            tools: &live.tool_text,
-            tool_history: &live.tool_history,
-            output: &live.output_text,
-            show_compact_output: compact && compact_output_visible,
-            partial: voice.partial_transcript.trim(),
-            network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
-            cli_startup: cli_startup.as_deref(),
-            speaking,
-            compact,
-            running: live.running,
-            listening,
-        };
-        let target_extra = if !st.expanded {
-            0.0
-        } else if compact {
-            compact_output_target_h(&live.output_text, compact_output_visible, st.font_reg, st.scale)
-        } else {
-            target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale)
-        };
-        let ediff = st.extra_h - target_extra;
-        let ev = st.extra_vel + rate * ediff;
-        st.extra_h = (target_extra + (ediff + ev * dt) * decay).max(0.0);
-        st.extra_vel = (st.extra_vel - rate * ev * dt) * decay;
-
-        for (bar, level) in st.wave.iter_mut().zip(voice.waveform) {
-            *bar += (level - *bar) * (1.0 - (-22.0 * dt).exp());
+        spring(&mut st.anim_progress, &mut st.velocity, target, 24.0, dt);
+        for (bar, level) in st.wave.iter_mut().zip(view.voice.waveform.iter()) {
+            *bar += (*level - *bar) * (1.0 - (-22.0 * dt).exp());
         }
 
-        let base_settled = (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04;
-        let extra_settled = (target_extra - st.extra_h).abs() < 0.2 && st.extra_vel.abs() < 0.5;
-        if base_settled && extra_settled {
+        let rows = view.rows();
+        let interrupted = live.running && !rows.partial.is_empty();
+        if interrupted && !st.interrupted {
+            st.motion.startle();
+        }
+        st.interrupted = interrupted;
+        st.idle_since = if st.expanded { None } else { st.idle_since.or_else(|| Some(Instant::now())) };
+        let idle = st.idle_since.map_or(Duration::ZERO, |since| since.elapsed());
+        let mut layout = compact::layout(&rows, st.font_reg, st.font_bold);
+        if !st.expanded {
+            use buadive_cursor::face::Mood;
+            layout.mood = if idle < DOZE { Mood::Resting } else { Mood::Sleepy };
+        }
+        let voice = st.wave.iter().copied().fold(0.0, f32::max);
+        st.motion.update(dt, &layout, st.anim_progress, !st.expanded, rows.look, voice);
+        let resting = if view.compact {
+            (st.extra_h, st.extra_vel) = (0.0, 0.0);
+            let wanted = if st.expanded { layout.size } else { compact::REST };
+            let mut there = true;
+            for (i, goal) in wanted.into_iter().enumerate() {
+                spring(&mut st.size[i], &mut st.size_vel[i], goal, 20.0, dt);
+                if (st.size[i] - goal).abs() < 0.2 && st.size_vel[i].abs() < 1.0 {
+                    (st.size[i], st.size_vel[i]) = (goal, 0.0);
+                } else {
+                    there = false;
+                }
+            }
+            there
+        } else {
+            let goal = if st.expanded { target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale) } else { 0.0 };
+            spring(&mut st.extra_h, &mut st.extra_vel, goal, 24.0, dt);
+            st.extra_h = st.extra_h.max(0.0);
+            // The compact notch grows or shrinks from here.
+            let t = st.anim_progress;
+            st.size = [
+                IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t,
+                IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + st.extra_h * t,
+            ];
+            st.size_vel = [0.0; 2];
+            let there = (goal - st.extra_h).abs() < 0.2 && st.extra_vel.abs() < 0.5;
+            if there {
+                (st.extra_h, st.extra_vel) = (goal, 0.0);
+            }
+            there
+        };
+        if resting && (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04 {
             st.anim_progress = target;
             st.velocity = 0.0;
-            st.extra_h = target_extra;
-            st.extra_vel = 0.0;
-            let keep_ticking = mic_feedback || live.running
-                || listening
-                || cli_booting
-                || st.stop_flash_until.is_some_and(|u| Instant::now() < u)
-                || (!pref_compact && detailed_output_fresh);
-            if !st.expanded || !keep_ticking {
+            // The face hops for a minute, then waits quietly for the answer.
+            let hopping = view.asking && live.output_updated_at.is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+            // While a result is read aloud, Esc still has to be noticed.
+            let quiet = if st.expanded {
+                !(busy || view.fresh || hopping) && st.motion.is_still()
+            } else {
+                idle > DOZE + Duration::from_secs(3)
+            };
+            if quiet && !buadive_voice::is_speaking() {
                 ensure_timer(hwnd, st, false);
             }
         }
@@ -740,191 +807,39 @@ fn render_and_present(hwnd: Window) {
     // because it is also what watches for Esc during a task.
     if st.shared.config.read().hide_notch {
         st.tracking_mouse = false;
-        st.hovered_row = None;
-        st.hovered_stop = false;
-        st.hovered_hide = false;
+        st.clear_hover();
         drop(guard);
         hide(hwnd);
         return;
     }
-    let voice = st.shared.voice.ui_state();
-    let live = live_status(st);
-    let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
-    let cli_startup = st
-        .shared
-        .harness
-        .providers
-        .startup_status_for(&active_provider)
-        .or_else(|| voice.reloading.then(|| "Loading speech model…".to_string()));
-    let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
-    let compact_output_visible = is_compact_output_visible(
-        &live.output_text,
-        live.output_updated_at,
-        st.dismissed_output_at,
-    );
-    let detailed_output_fresh = live.output_updated_at.is_some_and(|at| {
-        st.dismissed_output_at != Some(at)
-            && !live.output_text.trim().is_empty()
-            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-    });
-    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-    let output_active = if pref_compact {
-        compact_output_visible
+    let view = View::new(st);
+    let rows = view.rows();
+    let frame = if view.compact {
+        let layout = compact::layout(&rows, st.font_reg, st.font_bold);
+        let frame = compact::paint(
+            &layout, st.size, st.anim_progress, st.scale, &st.motion, st.hovered, st.font_reg, st.font_bold,
+        );
+        st.layout = Some(layout);
+        frame
     } else {
-        detailed_output_fresh
+        st.layout = None;
+        paint_notch(
+            st.anim_progress,
+            st.extra_h,
+            st.scale,
+            &st.wave,
+            &rows,
+            st.expanded_row,
+            st.hovered_row,
+            st.hovered_stop,
+            view.stopped,
+            st.font_reg,
+            st.font_bold,
+        )
     };
-    let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-    let speaking = listening
-        && (!voice.partial_transcript.trim().is_empty()
-            || voice.rms_level > 0.014
-            || st.wave.iter().any(|&v| v > 0.18));
-    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
-    let rows = NotchRows {
-        speech: &speech,
-        flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
-            let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
-            (strength > 0. && matches!(live.activity, Activity::Acting | Activity::Idle)
-                && !st.tracking_mouse && st.expanded_row.is_none()
-                && !st.shared.hub.is_cancelled()).then_some((label.as_str(), strength))
-        }),
-        activity: live.activity,
-        clock: &live.output_clock,
-        seconds: st.animation_origin.elapsed().as_secs_f32() % 60.0,
-        thinking: &live.thinking_text,
-        tools: &live.tool_text,
-        tool_history: &live.tool_history,
-        output: &live.output_text,
-        show_compact_output: compact && compact_output_visible,
-        partial: voice.partial_transcript.trim(),
-        network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
-        cli_startup: cli_startup.as_deref(),
-        speaking,
-        compact,
-        running: live.running,
-        listening,
-    };
-    let flashing = st.stop_flash_until.is_some_and(|until| Instant::now() < until);
-    if let Some(frame) = paint_notch(
-        st.anim_progress,
-        st.extra_h,
-        st.scale,
-        &st.wave,
-        &rows,
-        st.expanded_row,
-        st.hovered_row,
-        st.hovered_stop,
-        st.hovered_hide,
-        flashing,
-        st.font_reg,
-        st.font_bold,
-    ) {
+    if let Some(frame) = frame {
         present(hwnd, &frame, st.scale);
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CompactPhase {
-    StartingCli,
-    NetworkAlert,
-    Speaking,
-    Listening,
-    Thinking,
-    Verifying,
-    Acting,
-    Reading,
-    Watching,
-    Done,
-}
-
-fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
-    // Active execution (Thinking / Acting / Reading / Verifying / Watching) always takes priority
-    // over any background warm-up so the user sees live progress immediately.
-    if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
-        return (CompactPhase::NetworkAlert, net, String::new());
-    }
-    if rows.running {
-        return match rows.activity {
-            Activity::StartingCli => {
-                let lbl = rows.cli_startup.unwrap_or_else(|| {
-                    if rows.thinking.contains("agy") {
-                        "Starting agy acp…"
-                    } else if rows.thinking.contains("Codex") {
-                        "Starting Codex CLI…"
-                    } else if rows.thinking.contains("Claude") {
-                        "Starting Claude CLI…"
-                    } else {
-                        "Starting CLI…"
-                    }
-                });
-                (CompactPhase::StartingCli, lbl, "First start".into())
-            }
-            Activity::Thinking => (CompactPhase::Thinking, "Thinking", String::new()),
-            Activity::Verifying => (CompactPhase::Verifying, "Verifying", String::new()),
-            Activity::Acting => {
-                let sub = rows
-                    .flash
-                    .map(|(lbl, _)| lbl.to_string())
-                    .or_else(|| {
-                        let t = rows.tools.trim().trim_end_matches('…');
-                        (!t.is_empty()).then(|| t.to_string())
-                    })
-                    .unwrap_or_default();
-                (CompactPhase::Acting, "Acting", sub)
-            }
-            Activity::Reading => (CompactPhase::Reading, "Reading", String::new()),
-            Activity::Watching => (CompactPhase::Watching, "Watching", String::new()),
-            Activity::Idle => (CompactPhase::Thinking, "Working", String::new()),
-        };
-    }
-    if rows.speaking {
-        let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
-            rows.speech.to_string()
-        } else {
-            String::new()
-        };
-        return (CompactPhase::Speaking, "Speaking", sub);
-    }
-    if let Some(cli) = rows.cli_startup {
-        return (CompactPhase::StartingCli, cli, "First start".into());
-    }
-    if let Some(net) = rows.network_badge {
-        return (CompactPhase::NetworkAlert, net, String::new());
-    }
-    if rows.listening {
-        return (CompactPhase::Listening, "Listening", String::new());
-    }
-    if !rows.output.trim().is_empty() {
-        return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
-    }
-    (CompactPhase::Listening, "Muted", String::new())
-}
-
-/// Smooth ping-pong cycle in `[0.0, 1.0]` driven by `keyframe::ease`.
-fn kf_ping_pong(t: f32) -> f32 {
-    let p = t.rem_euclid(1.0);
-    if p < 0.5 {
-        p * 2.0
-    } else {
-        (1.0 - p) * 2.0
-    }
-}
-
-/// Builds a smooth circular vector arc path centered at `(cx, cy)` with radius `r`.
-fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, sweep_rad: f32, segments: usize) -> Option<tiny_skia::Path> {
-    let n = segments.max(4);
-    let mut pb = PathBuilder::new();
-    for i in 0..=n {
-        let a = start_rad + sweep_rad * (i as f32 / n as f32);
-        let x = cx + r * a.cos();
-        let y = cy + r * a.sin();
-        if i == 0 {
-            pb.move_to(x, y);
-        } else {
-            pb.line_to(x, y);
-        }
-    }
-    pb.finish()
 }
 
 fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool) {
@@ -951,383 +866,6 @@ fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_compact_notch(
-    t: f32,
-    extra_h: f32,
-    scale: f32,
-    wave: &[f32; 16],
-    rows: &NotchRows<'_>,
-    hovered_stop: bool,
-    hovered_hide: bool,
-    stop_flashing: bool,
-    regular: Option<&Font>,
-    bold: Option<&Font>,
-) -> Option<Pixmap> {
-    let lw = IDLE_W as f32 + (COMPACT_W - IDLE_W) as f32 * t;
-    let base_h = IDLE_H as f32 + (COMPACT_H - IDLE_H) as f32 * t;
-    let lh = base_h + extra_h * t;
-    let w = (lw * scale).round().max(1.0);
-    let h = (lh * scale).round().max(1.0);
-    let mut frame = Pixmap::new(w as u32, h as u32)?;
-
-    // Pure borderless obsidian notch — zero glow underneath, zero outline!
-    let bottom_r = (13.0 + t * 5.0 + (extra_h / 40.0).min(1.0) * 3.0) * scale;
-    let body = notch_path(w, h, bottom_r)?;
-    let mut paint = Paint::default();
-    paint.set_color(Color::BLACK);
-    paint.anti_alias = true;
-    frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
-
-    let transform = Transform::from_scale(scale, scale);
-    let cy = base_h * 0.5;
-    let (phase, primary_label, sub_label) = resolve_compact_phase(rows);
-    let sec = rows.seconds;
-
-    // Crisp BUA logo on left — zero glow or ring behind logo!
-    let logo_size = (15.0 + t * 3.0) * scale;
-    let logo_cx = 20.0 + t * 2.0;
-    let logo_scale = logo_size / 256.0;
-    frame.draw_pixmap(
-        0,
-        0,
-        bua_logo_pixmap().as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bicubic,
-            ..Default::default()
-        },
-        Transform::from_row(
-            logo_scale,
-            0.0,
-            0.0,
-            logo_scale,
-            logo_cx * scale - logo_size * 0.5,
-            cy * scale - logo_size * 0.5,
-        ),
-        None,
-    );
-
-    if t <= 0.68 {
-        // Idle collapsed pill monochrome resting wave
-        let bars = 16usize;
-        let wave_x0 = (IDLE_W as f32 * 0.5 - 12.0) * (1.0 - t) + 40.0 * t;
-        for i in 0..bars {
-            let u = i as f32 / (bars - 1) as f32;
-            let a = wave[i];
-            let ease_w = (u * std::f32::consts::PI).sin();
-            let active_amp = if rows.listening { a } else { a * 0.25 };
-            let height = 2.2 + t * (2.0 + active_amp * 10.5) * ease_w;
-            let bx = wave_x0 + i as f32 * 2.8;
-            let by = cy - height * 0.5;
-            let level = (108.0 + t * 78.0) as u8;
-            paint.set_color(wave_color(level, t, 240));
-            if let Some(bar) = rounded_rect(bx, by, 1.5, height, 0.75) {
-                frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
-            }
-        }
-        return Some(frame);
-    }
-
-    let alpha_f = ((t - 0.68) / 0.32).clamp(0.0, 1.0);
-    let alpha = (alpha_f * 255.0) as u8;
-
-    // Clean modern 100% monotone vector animations driven by the open-source `keyframe` crate!
-    let gx0 = 38.0;
-    let gcx = 52.0;
-    let round_stroke = |width: f32| Stroke {
-        width,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-
-    match phase {
-        CompactPhase::StartingCli => {
-            // Modern macOS/Linear variable-arc monochrome boot ring (`keyframe::EaseInOutCubic`)
-            paint.set_color(Color::from_rgba8(54, 54, 60, (180.0 * alpha_f) as u8));
-            if let Some(track) = PathBuilder::from_circle(gcx, cy, 6.2) {
-                frame.stroke_path(&track, &paint, &round_stroke(1.6), transform, None);
-            }
-            let cycle = (sec * 0.78).rem_euclid(1.0);
-            let rot = sec * 1.15 * std::f32::consts::TAU;
-            let sweep = ease(EaseInOutCubic, 0.75, 4.1, kf_ping_pong(cycle));
-            paint.set_color(Color::from_rgba8(244, 244, 247, alpha));
-            if let Some(arc) = arc_path(gcx, cy, 6.2, rot, sweep, 18) {
-                frame.stroke_path(&arc, &paint, &round_stroke(1.8), transform, None);
-            }
-        }
-        CompactPhase::Speaking => {
-            // Minimalist 7-bar monochrome symmetric acoustic equalizer (`keyframe::EaseInOutQuad`)
-            let n = 7usize;
-            for i in 0..n {
-                let u = i as f32 / (n - 1) as f32;
-                let bell = (u * std::f32::consts::PI).sin().powf(0.85);
-                let sample = wave[(i * 15) / (n - 1)];
-                let kf_p = kf_ping_pong(sec * 1.45 + i as f32 * 0.14);
-                let organic = ease(EaseInOutQuad, 0.18, 0.56, kf_p);
-                let level = (sample * 1.15).max(organic).min(1.0);
-                let bh = 3.0 + bell * level * 14.0;
-                let bx = gx0 + 2.0 + i as f32 * 3.6;
-                let by = cy - bh * 0.5;
-                let shade = (165.0 + 88.0 * (level * bell).clamp(0.0, 1.0)) as u8;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
-                if let Some(bar) = rounded_rect(bx, by, 1.9, bh, 0.95) {
-                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
-                }
-            }
-        }
-        CompactPhase::Listening => {
-            // Minimalist monochrome breathing aperture (`keyframe::EaseOutCubic` hairline ring + sharp dot)
-            let p = (sec * 0.65).rem_euclid(1.0);
-            let ring_r = ease(EaseOutCubic, 3.0, 8.6, p);
-            let ring_a = (ease(EaseOutCubic, 190.0, 0.0, p) * alpha_f) as u8;
-            if ring_a > 4 {
-                paint.set_color(Color::from_rgba8(228, 228, 232, ring_a));
-                if let Some(ring) = PathBuilder::from_circle(gcx, cy, ring_r) {
-                    frame.stroke_path(&ring, &paint, &round_stroke(1.2), transform, None);
-                }
-            }
-            let core_r = ease(EaseInOutQuad, 2.3, 3.0, kf_ping_pong(sec * 0.65));
-            paint.set_color(Color::from_rgba8(244, 244, 246, alpha));
-            if let Some(core) = PathBuilder::from_circle(gcx, cy, core_r) {
-                frame.fill_path(&core, &paint, FillRule::Winding, transform, None);
-            }
-        }
-        CompactPhase::Thinking => {
-            // Ultra-clean 3-dot monochrome staggered breathing wave (`keyframe::EaseInOutQuart`)
-            for i in 0..3 {
-                let p = kf_ping_pong(sec * 0.95 - i as f32 * 0.16);
-                let r = ease(EaseInOutQuart, 1.45, 2.55, p);
-                let dy = ease(EaseInOutQuart, 1.2, -1.6, p);
-                let shade = ease(EaseInOutQuart, 108.0, 248.0, p) as u8;
-                let ox = gcx - 7.5 + i as f32 * 7.5;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
-                if let Some(dot) = PathBuilder::from_circle(ox, cy + dy, r) {
-                    frame.fill_path(&dot, &paint, FillRule::Winding, transform, None);
-                }
-            }
-        }
-        CompactPhase::Verifying => {
-            // Crisp monochrome dual-arc opposing verification ring (`keyframe::EaseInOutCubic`)
-            let base = sec * 0.95 * std::f32::consts::TAU;
-            let sweep = ease(EaseInOutCubic, 1.1, 2.2, kf_ping_pong(sec * 0.6));
-            paint.set_color(Color::from_rgba8(242, 242, 245, alpha));
-            if let Some(a1) = arc_path(gcx, cy, 5.8, base, sweep, 14) {
-                frame.stroke_path(&a1, &paint, &round_stroke(1.6), transform, None);
-            }
-            paint.set_color(Color::from_rgba8(120, 120, 128, alpha));
-            if let Some(a2) = arc_path(gcx, cy, 5.8, base + std::f32::consts::PI, sweep, 14) {
-                frame.stroke_path(&a2, &paint, &round_stroke(1.5), transform, None);
-            }
-        }
-        CompactPhase::Acting => {
-            // Sleek monochrome 3-chevron kinetic glide (`keyframe::EaseInOutCubic`)
-            for i in 0..3 {
-                let p = kf_ping_pong(sec * 1.35 - i as f32 * 0.18);
-                let shade = ease(EaseInOutCubic, 74.0, 248.0, p) as u8;
-                let shift = ease(EaseInOutCubic, -0.8, 1.2, p);
-                let cx = gx0 + 5.5 + i as f32 * 6.8 + shift;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
-                let mut pb = PathBuilder::new();
-                pb.move_to(cx - 2.2, cy - 3.8);
-                pb.line_to(cx + 1.8, cy);
-                pb.line_to(cx - 2.2, cy + 3.8);
-                if let Some(chev) = pb.finish() {
-                    frame.stroke_path(&chev, &paint, &round_stroke(1.55), transform, None);
-                }
-            }
-        }
-        CompactPhase::Reading | CompactPhase::Watching => {
-            // Minimalist monochrome viewport outline + smooth eased horizontal scanner bar
-            paint.set_color(Color::from_rgba8(78, 78, 86, (195.0 * alpha_f) as u8));
-            if let Some(vp) = rounded_rect(gx0 + 3.0, cy - 5.5, 22.0, 11.0, 3.0) {
-                frame.stroke_path(&vp, &paint, &round_stroke(1.15), transform, None);
-            }
-            let scan_x = ease(EaseInOutCubic, gx0 + 5.6, gx0 + 20.6, kf_ping_pong(sec * 0.72));
-            paint.set_color(Color::from_rgba8(242, 242, 246, alpha));
-            if let Some(beam) = rounded_rect(scan_x, cy - 3.8, 1.8, 7.6, 0.9) {
-                frame.fill_path(&beam, &paint, FillRule::Winding, transform, None);
-            }
-        }
-        CompactPhase::NetworkAlert => {
-            // Clean monochrome 3-bar signal pulse
-            for i in 0..3 {
-                let bh = 4.2 + i as f32 * 3.0;
-                let p = kf_ping_pong(sec * 0.9 - i as f32 * 0.18);
-                let shade = ease(EaseInOutQuad, 92.0, 238.0, p) as u8;
-                paint.set_color(Color::from_rgba8(shade, shade, shade, alpha));
-                if let Some(bar) = rounded_rect(gx0 + 6.5 + i as f32 * 4.8, cy + 5.2 - bh, 2.6, bh, 1.1) {
-                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
-                }
-            }
-        }
-        CompactPhase::Done => {
-            // Minimalist crisp monochrome checkmark inside subtle zinc circle
-            paint.set_color(Color::from_rgba8(44, 44, 50, alpha));
-            if let Some(c) = PathBuilder::from_circle(gcx, cy, 7.0) {
-                frame.fill_path(&c, &paint, FillRule::Winding, transform, None);
-            }
-            paint.set_color(Color::from_rgba8(244, 244, 246, alpha));
-            let mut pb = PathBuilder::new();
-            pb.move_to(gcx - 3.1, cy + 0.1);
-            pb.line_to(gcx - 0.8, cy + 2.5);
-            pb.line_to(gcx + 3.4, cy - 2.3);
-            if let Some(chk) = pb.finish() {
-                frame.stroke_path(&chk, &paint, &round_stroke(1.55), transform, None);
-            }
-        }
-    }
-
-    // Always show monochrome Stop kill-switch button whenever active (running, listening, or speaking)!
-    let stop_active = rows.running || rows.listening || rows.speaking;
-    let text_right = if stop_active {
-        let stop_cx = lw - 20.0;
-        let stop_cy = cy;
-        if let Some(circle) = PathBuilder::from_circle(stop_cx, stop_cy, 10.0) {
-            let circle_color = if stop_flashing {
-                Color::from_rgba8(240, 240, 244, alpha)
-            } else if hovered_stop {
-                Color::from_rgba8(62, 62, 68, alpha)
-            } else {
-                Color::from_rgba8(32, 32, 36, alpha)
-            };
-            paint.set_color(circle_color);
-            frame.fill_path(&circle, &paint, FillRule::Winding, transform, None);
-        }
-        let sq_color = if stop_flashing {
-            Color::from_rgba8(16, 16, 18, alpha)
-        } else if hovered_stop || stop_active {
-            Color::from_rgba8(250, 250, 252, alpha)
-        } else {
-            Color::from_rgba8(212, 212, 218, alpha)
-        };
-        paint.set_color(sq_color);
-        if let Some(sq) = rounded_rect(stop_cx - 3.3, stop_cy - 3.3, 6.6, 6.6, 1.6) {
-            frame.fill_path(&sq, &paint, FillRule::Winding, transform, None);
-        }
-        lw - 38.0
-    } else {
-        lw - 14.0
-    };
-
-    // Primary bold monochrome label + subtle inline context (suppressed for Done when output drawer is open)
-    draw_mic(&mut frame, text_right - 8., cy, scale, alpha, rows.listening);
-    let text_right = text_right - 22.;
-    let text_x = 74.0;
-    let max_text_w = (text_right - text_x).max(40.0) * scale;
-    let face_bold = bold.or(regular);
-    let face_reg = regular.or(bold);
-    let primary_px = 12.6 * scale;
-    let sub_px = 11.2 * scale;
-    let baseline = ((cy + 4.3) * scale) as i32;
-
-    if let Some(fb) = face_bold {
-        let shown_primary = truncate_head(primary_label, fb, primary_px, max_text_w);
-        draw_text(
-            &mut frame,
-            fb,
-            &shown_primary,
-            primary_px,
-            (text_x * scale) as i32,
-            baseline,
-            scale_rgb((248, 248, 252), alpha_f),
-        );
-
-        let primary_w = buadive_cursor::typography::measure_text(&shown_primary, primary_px, Some(fb));
-        let rem_w = max_text_w - primary_w - 8.0 * scale;
-        let transcribing = rows.listening && !rows.partial.is_empty();
-        let inline_sub = if transcribing {
-            rows.partial
-        } else if phase == CompactPhase::Done && rows.show_compact_output {
-            rows.clock
-        } else {
-            sub_label.trim()
-        };
-        if !inline_sub.is_empty() && rem_w > 34.0 * scale {
-            if let Some(fr) = face_reg {
-                let dot_prefix = "· ";
-                let dot_w = buadive_cursor::typography::measure_text(dot_prefix, sub_px, Some(fr));
-                let body_max = (rem_w - dot_w).max(20.0 * scale);
-                let shown_body = if transcribing || phase == CompactPhase::Speaking {
-                    truncate_tail(inline_sub, fr, sub_px, body_max)
-                } else {
-                    truncate_head(inline_sub, fr, sub_px, body_max)
-                };
-                let shown_sub = format!("{dot_prefix}{shown_body}");
-                draw_text(
-                    &mut frame,
-                    fr,
-                    &shown_sub,
-                    sub_px,
-                    (text_x * scale + primary_w + 6.0 * scale) as i32,
-                    baseline,
-                    scale_rgb(if transcribing { (195,195,201) } else { (156,156,164) }, alpha_f),
-                );
-            }
-        }
-    }
-
-    // Expandable & Hideable Agent Output Drawer right below the compact bar!
-    if extra_h > 10.0 && rows.show_compact_output && !rows.output.trim().is_empty() {
-        let out_alpha = ((extra_h - 10.0) / 18.0).clamp(0.0, 1.0) * alpha_f;
-        let out_a_u8 = (out_alpha * 255.0) as u8;
-        let top_y = COMPACT_H as f32;
-
-        // Subtle monochrome hairline separating header bar and output drawer
-        paint.set_color(Color::from_rgba8(255, 255, 255, (24.0 * out_alpha) as u8));
-        if let Some(sep) = rounded_rect(14.0, top_y, lw - 28.0, 1.0, 0.5) {
-            frame.fill_path(&sep, &paint, FillRule::Winding, transform, None);
-        }
-
-        // Subtle monochrome "Hide" button tucked top-right of the output drawer
-        let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
-        paint.set_color(Color::from_rgba8(
-            if hovered_hide { 58 } else { 30 },
-            if hovered_hide { 58 } else { 30 },
-            if hovered_hide { 64 } else { 34 },
-            out_a_u8,
-        ));
-        if let Some(pill) = rounded_rect(hx0, hy0, hx1 - hx0, hy1 - hy0, 6.0) {
-            frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
-        }
-        if let Some(fb) = face_bold {
-            let hide_px = 10.2 * scale;
-            let hw = buadive_cursor::typography::measure_text("Hide", hide_px, Some(fb));
-            let hx = ((hx0 + hx1) * 0.5 * scale - hw * 0.5) as i32;
-            let hy = (((hy0 + hy1) * 0.5 + 3.4) * scale) as i32;
-            let col = if hovered_hide {
-                scale_rgb((250, 250, 252), out_alpha)
-            } else {
-                scale_rgb((186, 186, 194), out_alpha)
-            };
-            draw_text(&mut frame, fb, "Hide", hide_px, hx, hy, col);
-        }
-
-        // Wrapped monochrome agent reply text
-        if let Some(fr) = face_reg {
-            let lines = compact_output_lines(rows.output, Some(fr), scale);
-            let px = 11.8 * scale;
-            for (i, line) in lines.iter().enumerate() {
-                let ly = top_y + COMPACT_OUT_PAD_TOP + 11.5 + (i as f32) * COMPACT_OUT_LINE_H;
-                if ly + 4.0 > lh {
-                    break;
-                }
-                draw_text(
-                    &mut frame,
-                    fr,
-                    line,
-                    px,
-                    (16.0 * scale) as i32,
-                    (ly * scale) as i32,
-                    scale_rgb((236, 236, 240), out_alpha),
-                );
-            }
-        }
-    }
-
-    Some(frame)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn paint_notch(
     t: f32,
     extra_h: f32,
@@ -1337,25 +875,10 @@ fn paint_notch(
     expanded_row: Option<usize>,
     hovered_row: Option<usize>,
     hovered_stop: bool,
-    hovered_hide: bool,
     stop_flashing: bool,
     regular: Option<&Font>,
     bold: Option<&Font>,
 ) -> Option<Pixmap> {
-    if rows.compact {
-        return paint_compact_notch(
-            t,
-            extra_h,
-            scale,
-            wave,
-            rows,
-            hovered_stop,
-            hovered_hide,
-            stop_flashing,
-            regular,
-            bold,
-        );
-    }
     let lw = IDLE_W as f32 + (EXP_W - IDLE_W) as f32 * t;
     let lh = IDLE_H as f32 + (EXP_BASE_H - IDLE_H) as f32 * t + extra_h * t;
     let w = (lw * scale).round().max(1.0);
@@ -1686,82 +1209,23 @@ fn action_flash_holds_through_a_burst_and_fades_out() {
 }
 
 #[test]
-fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
-    let base = NotchRows {
-        flash: None,
-        activity: Activity::Idle,
-        clock: "",
-        seconds: 0.25,
-        speech: "",
-        thinking: "",
-        tools: "",
-        tool_history: &[],
-        output: "",
-        show_compact_output: false,
-        partial: "",
-        network_badge: None,
-        cli_startup: None,
-        speaking: false,
-        compact: true,
-        running: false,
-        listening: true,
-    };
-    let (p, lbl, _) = resolve_compact_phase(&base);
-    assert!(p == CompactPhase::Listening && lbl == "Listening");
-
-    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1, "Muted");
-    let retry = NotchRows {
-        running: true,
-        activity: Activity::Thinking,
-        network_badge: Some("Offline - retrying 1/3"),
-        ..base
-    };
-    assert_eq!(resolve_compact_phase(&retry).1, "Offline - retrying 1/3");
-
-    let speaking = NotchRows {
-        speaking: true,
-        speech: "open youtube",
-        ..base
-    };
-    let (p, lbl, sub) = resolve_compact_phase(&speaking);
-    assert!(p == CompactPhase::Speaking && lbl == "Speaking" && sub == "open youtube");
-
-    let cli_boot = NotchRows {
-        cli_startup: Some("Starting agy acp…"),
-        activity: Activity::StartingCli,
-        ..base
-    };
-    let (p, lbl, sub) = resolve_compact_phase(&cli_boot);
-    assert!(p == CompactPhase::StartingCli && lbl == "Starting agy acp…" && sub == "First start");
-
-    let acting = NotchRows {
-        running: true,
-        activity: Activity::Acting,
-        flash: Some(("Clicking Search", 1.0)),
-        ..base
-    };
-    let (p, lbl, sub) = resolve_compact_phase(&acting);
-    assert!(p == CompactPhase::Acting && lbl == "Acting" && sub == "Clicking Search");
+fn a_reply_stays_until_it_is_hidden_and_a_new_one_shows_again() {
+    let t1 = Instant::now();
+    assert!(is_compact_output_visible("Calculator shows 100.", Some(t1), None));
+    assert!(!is_compact_output_visible("Calculator shows 100.", Some(t1), Some(t1)));
+    let t2 = t1 + Duration::from_millis(50);
+    assert!(is_compact_output_visible("The newest video is a live recording.", Some(t2), Some(t1)));
+    assert!(!is_compact_output_visible("Cancelled by user.", Some(t2), None));
 }
 
 #[test]
-fn compact_output_drawer_expands_hides_and_reappears_on_new_output() {
-    let t1 = Instant::now();
-    // 1. Agent publishes first reply -> drawer expands
-    assert!(is_compact_output_visible("Calculator shows 100.", Some(t1), None));
-    assert!(compact_output_target_h("Calculator shows 100.", true, None, 1.0) >= 34.0);
-
-    // 2. User reads and clicks Hide -> that output stays hidden
-    assert!(!is_compact_output_visible("Calculator shows 100.", Some(t1), Some(t1)));
-    assert_eq!(compact_output_target_h("Calculator shows 100.", false, None, 1.0), 0.0);
-
-    // 3. Agent publishes a brand-new output -> drawer automatically re-expands with new output!
-    let t2 = t1 + Duration::from_millis(50);
-    assert!(is_compact_output_visible("Opened YouTube and navigated to MrBeast.", Some(t2), Some(t1)));
-    // 4. Replacing an unhidden output stays visible immediately
-    assert!(is_compact_output_visible("New replacement output.", Some(t2), None));
-    // 5. Cancellation notices never pop open a sticky output drawer
-    assert!(!is_compact_output_visible("Cancelled by user.", Some(t2), None));
+fn the_notch_settles_at_its_new_size() {
+    let (mut at, mut speed) = (66., 0.);
+    for _ in 0..60 {
+        spring(&mut at, &mut speed, 300., 20., 0.016);
+        assert!((66. ..=300.5).contains(&at));
+    }
+    assert!((at - 300f32).abs() < 0.2 && speed.abs() < 1.);
 }
 
 /// Grey while resting, pink as the notch opens.
@@ -1918,9 +1382,15 @@ pub fn preview(path: &str) -> Result<()> {
         network_badge: None,
         cli_startup: None,
         speaking: false,
-        compact: false,
         running: false,
         listening: true,
+        steps: (0, 0),
+        question: &[],
+        finished: false,
+        failed: false,
+        on_card: false,
+        stopped: false,
+        look: (0., 0.),
     };
     // Render detailed 4-row preview
     paint_notch(
@@ -1931,7 +1401,6 @@ pub fn preview(path: &str) -> Result<()> {
         &rows,
         None,
         None,
-        false,
         false,
         false,
         regular,
@@ -1948,124 +1417,16 @@ pub fn preview(path: &str) -> Result<()> {
             tools: if activity == Activity::Watching { "Watching for changes…" } else { "Drawing the house…" },
             ..rows
         };
-        paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false, false,
+        paint_notch(1., 0., 1.5, &levels, &sample, None, None, false, false,
             regular, bold).ok_or_else(|| anyhow!("Could not paint activity"))?
             .save_png(format!("{}-{name}.png", path.trim_end_matches(".png")))?;
     }
 
-    // Render sleek monotone Compact Notch previews (including expandable/hideable output drawer!)
     let stem = path.trim_end_matches(".png");
-    let compact_samples = [
-        (
-            "compact-speaking",
-            NotchRows {
-                compact: true,
-                speaking: true,
-                listening: true,
-                running: false,
-                speech: "open youtube and go to mrbeast",
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-listening",
-            NotchRows {
-                compact: true,
-                speaking: false,
-                listening: true,
-                running: false,
-                speech: "Listening…",
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-starting-cli",
-            NotchRows {
-                compact: true,
-                activity: Activity::StartingCli,
-                cli_startup: Some("Starting agy acp…"),
-                listening: false,
-                running: false,
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-offline",
-            NotchRows {
-                compact: true,
-                running: true,
-                listening: false,
-                network_badge: Some("Offline - retrying 2/3"),
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-thinking",
-            NotchRows {
-                partial: "actually, go back to the first tab",
-                compact: true,
-                activity: Activity::Thinking,
-                running: true,
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-acting",
-            NotchRows {
-                compact: true,
-                activity: Activity::Acting,
-                running: true,
-                flash: Some(("Clicking Search", 1.0)),
-                tools: "Clicking Search…",
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-watching",
-            NotchRows {
-                compact: true,
-                activity: Activity::Watching,
-                running: true,
-                tools: "Watching for changes…",
-                output: "",
-                ..rows
-            },
-            0.0,
-        ),
-        (
-            "compact-output",
-            NotchRows {
-                compact: true,
-                activity: Activity::Idle,
-                running: false,
-                listening: false,
-                show_compact_output: true,
-                output: "Calculator shows 25 × 4 = 100. Ready for your next command whenever you want.",
-                ..rows
-            },
-            compact_output_target_h(
-                "Calculator shows 25 × 4 = 100. Ready for your next command whenever you want.",
-                true,
-                regular,
-                1.5,
-            ),
-        ),
-    ];
-    for (suffix, sample, eh) in compact_samples {
-        paint_notch(1.0, eh, 1.5, &levels, &sample, None, None, false, false, false, regular, bold)
-            .ok_or_else(|| anyhow!("Could not paint {suffix}"))?
-            .save_png(format!("{stem}-{suffix}.png"))?;
+    for (name, open, sample) in compact::samples() {
+        compact::picture(open, &sample, 1.5)
+            .ok_or_else(|| anyhow!("Could not paint {name}"))?
+            .save_png(format!("{stem}-compact-{name}.png"))?;
     }
 
     // Also render expanded Row 4 (Output) preview alongside for visual verification!
@@ -2083,7 +1444,6 @@ pub fn preview(path: &str) -> Result<()> {
         &rows,
         Some(3),
         Some(3),
-        false,
         false,
         false,
         regular,
