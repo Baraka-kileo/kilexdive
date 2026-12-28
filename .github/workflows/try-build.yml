@@ -1,0 +1,52 @@
+name: Build a version to try
+# Makes a private download for testing. It never publishes a release.
+on:
+  push:
+    branches: [experience]
+    paths-ignore: ['plan/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pictures:
+    name: Drawing tests and pictures
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: New-Item -ItemType Directory -Force pictures
+      - run: cargo test --locked -p buadive-cursor
+        env:
+          BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\pictures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures
+          path: pictures
+          retention-days: 7
+
+  build:
+    name: Windows app
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo rustc --locked --release -p buadive-app --bin buadive -- -C target-feature=+crt-static
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      - run: ./target/release/buadive.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buadive-to-try
+          if-no-files-found: error
+          path: target/release/buadive.exe
+          retention-days: 7

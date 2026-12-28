@@ -64,6 +64,25 @@ pub(crate) fn capture_scaled_bgra(
     out_w: i32,
     out_h: i32,
 ) -> Result<Vec<u8>> {
+    // Reserve the slower smooth scaling for fine-text 480p / 720p captures.
+    capture_scaled(target_hwnd, (left, top, width, height), out_w, out_h, out_h > 360)
+}
+
+/// Finds content, not fine print, so it uses the fast scaling. The title is only needed on macOS:
+/// this app's own panels are never part of a Windows capture.
+pub(crate) fn capture_without(
+    _title: Option<&'static str>, region: (i32, i32, i32, i32), out_w: i32, out_h: i32,
+) -> Result<Vec<u8>> {
+    capture_scaled(None, region, out_w, out_h, false)
+}
+
+fn capture_scaled(
+    target_hwnd: Option<isize>,
+    (left, top, width, height): (i32, i32, i32, i32),
+    out_w: i32,
+    out_h: i32,
+    smooth: bool,
+) -> Result<Vec<u8>> {
     let target_hwnd = target_hwnd.map(as_hwnd);
     unsafe {
         let screen_dc = GetDC(None);
@@ -86,7 +105,7 @@ pub(crate) fn capture_scaled_bgra(
         let old_dst = SelectObject(dst_dc, dst_bmp);
         // Use fast COLORONCOLOR up to 360p (5-8x faster than HALFTONE CPU resampling on 4K displays!)
         // and reserve HALFTONE for fine-text 480p / 720p captures.
-        if out_h <= 360 {
+        if !smooth {
             SetStretchBltMode(dst_dc, COLORONCOLOR);
         } else {
             SetStretchBltMode(dst_dc, HALFTONE);

@@ -4,6 +4,10 @@
 pub const CELL: i32 = 2;
 /// The open notch reaches this far down. It is left out of captures, so it would look blank.
 pub const NOTCH: i32 = 170;
+/// Left, top, right and bottom.
+pub type Bounds = (i32, i32, i32, i32);
+/// Clear space between a note and its item or other notes.
+const GAP: i32 = 14 / CELL;
 const MARGIN: usize = (24 / CELL) as usize;
 /// Clear space kept around the text.
 const PAD: usize = (8 / CELL) as usize;
@@ -27,6 +31,38 @@ impl Area {
     pub fn beats(&self, now: &Area) -> bool {
         !now.is_blank() && self.covered * 3 < now.covered * 2
     }
+}
+
+/// Fills an area with hard edges, so that it counts as full of content.
+pub fn block(bgra: &mut [u8], cols: usize, rows: usize, (l, t, r, b): Bounds) {
+    let within = |v: i32, most: usize| v.clamp(0, most as i32) as usize;
+    for y in within(t, rows)..within(b, rows) {
+        for x in within(l, cols)..within(r, cols) {
+            let shade = if (x + y) % 2 == 0 { 0 } else { 255 };
+            bgra[(y * cols + x) * 4..][..3].fill(shade);
+        }
+    }
+}
+
+/// The closest points of two areas that do not overlap.
+pub fn link(from: Bounds, to: Bounds) -> ((i32, i32), (i32, i32)) {
+    let nearest = |a: (i32, i32), b: (i32, i32)| {
+        if a.1 < b.0 {
+            (a.1, b.0)
+        } else if b.1 < a.0 {
+            (a.0, b.1)
+        } else {
+            let shared = (a.0.max(b.0) + a.1.min(b.1)) / 2;
+            (shared, shared)
+        }
+    };
+    let (x0, x1) = nearest((from.0, from.2), (to.0, to.2));
+    let (y0, y1) = nearest((from.1, from.3), (to.1, to.3));
+    ((x0, y0), (x1, y1))
+}
+
+fn touches(a: Bounds, b: Bounds, gap: i32) -> bool {
+    a.0 < b.2 + gap && b.0 < a.2 + gap && a.1 < b.3 + gap && b.1 < a.3 + gap
 }
 
 pub struct ScreenMap {
@@ -96,6 +132,63 @@ impl ScreenMap {
             })
     }
 
+    /// The best place beside `target`: covering nothing matters most, then being close and level with
+    /// it, then an arrow that crosses nothing. All sizes are in samples.
+    pub fn near(&self, target: Bounds, w: usize, h: usize, taken: &[Bounds]) -> Option<Area> {
+        let edge = GAP as usize;
+        if self.cols < w + edge * 2 || self.rows < h + edge * 2 {
+            return None;
+        }
+        let mut best: Option<(i64, Area)> = None;
+        for y in (edge..=self.rows - h - edge).step_by(4) {
+            for x in (edge..=self.cols - w - edge).step_by(4) {
+                let own = (x as i32, y as i32, (x + w) as i32, (y + h) as i32);
+                if touches(own, target, GAP) || taken.iter().any(|t| touches(own, *t, GAP)) {
+                    continue;
+                }
+                let (from, to) = link(own, target);
+                let far = ((to.0 - from.0) as f32).hypot((to.1 - from.1) as f32) as i64;
+                let level = i64::from((own.1 + own.3 - target.1 - target.3).abs() / 2);
+                let limit = best.map_or(i64::MAX, |b| b.0);
+                let mut cost = far * 2 + level;
+                if cost >= limit {
+                    continue;
+                }
+                let Some(area) = self.at(x, y, w, h) else { continue };
+                if !area.is_blank() {
+                    cost += 400 + area.covered / 50;
+                }
+                if cost >= limit {
+                    continue;
+                }
+                cost += self.crossed(from, to, taken);
+                if cost < limit {
+                    best = Some((cost, area));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// How much an arrow between two points would cross.
+    fn crossed(&self, from: (i32, i32), to: (i32, i32), taken: &[Bounds]) -> i64 {
+        let (dx, dy) = ((to.0 - from.0) as f32, (to.1 - from.1) as f32);
+        let steps = (dx.hypot(dy) / 4.) as i32;
+        let mut cost = 0;
+        for i in 1..steps {
+            let part = i as f32 / steps as f32;
+            let (x, y) = (from.0 + (dx * part) as i32, from.1 + (dy * part) as i32);
+            if taken.iter().any(|t| touches((x, y, x + 1, y + 1), *t, 0)) {
+                cost += 60;
+            }
+            let (left, top) = ((x - 2).max(0) as usize, (y - 2).max(0) as usize);
+            if left + 5 <= self.cols && top + 5 <= self.rows {
+                cost += self.sum(&self.detail, left, top, 5, 5) / 40;
+            }
+        }
+        cost
+    }
+
     /// Average brightness from 0 to 255.
     pub fn brightness(&self, area: Area, w: usize, h: usize) -> i64 {
         self.sum(&self.luma, area.x, area.y, w, h) / (w * h).max(1) as i64
@@ -139,6 +232,42 @@ mod tests {
         let map = screen(255, 90, |x, y| (100..300).contains(&x) && (104..108).contains(&y));
         let area = map.best(120, 60).unwrap();
         assert!(area.is_blank() && (area.y > 108 || area.y + 60 < 104), "{area:?}");
+    }
+
+    #[test]
+    fn a_note_goes_level_beside_its_item() {
+        let map = screen(250, 0, |x, y| x < 80 && y > 60);
+        let target = (10, 100, 80, 112);
+        let area = map.near(target, 100, 20, &[]).unwrap();
+        assert!(area.is_blank() && area.x >= 80 && area.x < 110, "{area:?}");
+        assert!((area.y as i32 + 10 - 106).abs() <= 4, "{area:?}");
+        // The next note does not go on top of the first one.
+        let first = (area.x as i32, area.y as i32, area.x as i32 + 100, area.y as i32 + 20);
+        let second = map.near((10, 116, 80, 128), 100, 20, &[first]).unwrap();
+        let second = (second.x as i32, second.y as i32, second.x as i32 + 100, second.y as i32 + 20);
+        assert!(!touches(first, second, 1), "{first:?} {second:?}");
+    }
+
+    #[test]
+    fn a_note_works_in_a_corner_and_on_a_full_page() {
+        let blank = screen(250, 0, |_, _| false);
+        for target in [(0, 0, 20, 10), (380, 290, 400, 300)] {
+            let area = blank.near(target, 100, 20, &[]).unwrap();
+            assert!(area.x + 100 <= COLS && area.y + 20 <= ROWS);
+        }
+        let full = screen(250, 0, |_, _| true);
+        assert!(full.near((100, 100, 140, 110), 100, 20, &[]).is_some());
+        assert!(full.near((0, 0, 400, 300), 100, 20, &[]).is_none());
+    }
+
+    #[test]
+    fn a_blocked_area_is_avoided() {
+        let mut bgra = vec![250; COLS * ROWS * 4];
+        block(&mut bgra, COLS, ROWS, (-20, 0, 300, 900));
+        let map = ScreenMap::new(&bgra, COLS, ROWS).unwrap();
+        assert!(!map.at(100, 100, 50, 20).unwrap().is_blank());
+        assert!(map.at(320, 100, 50, 20).unwrap().is_blank());
+        assert_eq!(link((0, 0, 10, 10), (30, 2, 40, 6)), ((10, 4), (30, 4)));
     }
 
     #[test]

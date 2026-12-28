@@ -15,3 +15,4 @@ Add a branch line so CI also runs on pushes to `experience`. If GitHub shows wor
 one CI run on `experience` has finished and its Windows result is written here.
 
 ## Learned
+28 December 2026: all Windows tests of the unchanged code pass on GitHub, in about 7 minutes. No test failed before we started. The Mac run was still waiting for a machine.

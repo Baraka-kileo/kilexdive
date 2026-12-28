@@ -117,8 +117,9 @@ pub fn show_screen_annotations(
     Ok(count)
 }
 
-/// Immediately hides and clears all active on-screen annotations.
+/// Immediately hides and clears all active on-screen annotations and notes.
 pub fn clear_screen_annotations() -> Result<()> {
+    crate::notes::clear_notes();
     if let Some(tx) = OVERLAY.get() {
         let _ = tx.send(AnnotateCmd::Clear);
     }
@@ -513,7 +514,7 @@ pub fn parse_color(name: Option<&str>) -> (u8, u8, u8) {
     }
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);

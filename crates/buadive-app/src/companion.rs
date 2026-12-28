@@ -2646,7 +2646,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
-            .children(cfg!(target_os = "macos").then(|| toggle_row(
+            .child(toggle_row(
                 "Answers on screen",
                 "Write replies on a blank part of the screen instead of in the notch, and skip confirmations of things you can see. Esc hides a reply.",
                 s.cfg_snapshot.answers_on_screen,
@@ -2657,7 +2657,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     crate::notch::wake();
                 },
                 k,
-            )))
+            ))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),

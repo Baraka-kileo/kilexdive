@@ -1,6 +1,6 @@
 //! Answers written straight onto the screen, without a panel behind them.
-use crate::placement::{CELL, NOTCH, ScreenMap};
-use crate::panel::{escape_down, main_scale, monitor_at, Panel};
+use crate::placement::{block, Bounds, CELL, NOTCH, ScreenMap};
+use crate::panel::{escape_down, main_scale, monitor_at, pump_messages, unit_at, Panel};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_outlined, inter, measure_text};
 use fontdue::Font;
@@ -20,6 +20,13 @@ const EDGE: f32 = 6.;
 const FADE: f32 = 0.25;
 /// Pause between words.
 const PACE: Duration = Duration::from_millis(40);
+
+/// Where the answer is now, so that notes keep clear of it.
+static AREA: parking_lot::Mutex<Option<Bounds>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn area() -> Option<Bounds> {
+    *AREA.lock()
+}
 
 enum Message {
     /// An answer so far. More may follow.
@@ -178,17 +185,19 @@ fn continues(old: &[String], new: &[String]) -> bool {
 }
 
 fn run(rx: mpsc::Receiver<Message>) {
-    let Ok(panel) = Panel::new("", TITLE) else { return };
+    let Ok(panel) = Panel::new("BUADiveAnswerClass", TITLE) else { return };
     let mut visible = false;
     let hide = |visible: &mut bool| {
         panel.set_visible(false);
         *visible = false;
+        *AREA.lock() = None;
     };
     let mut shown: Option<Shown> = None;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
     let mut dismissed = false;
     let mut opacity = 0.;
     loop {
+        pump_messages();
         let busy = shown.as_ref().is_some_and(|s| {
             opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
@@ -239,7 +248,10 @@ fn run(rx: mpsc::Receiver<Message>) {
         if next != opacity || wrote {
             opacity = next;
             panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.pixmap.width() as f32 / size(s.spot.width, 1).0, opacity);
+            let (w, h) = on_screen(s.spot.width, s.room);
+            *AREA.lock() = Some((s.spot.x, s.spot.y, s.spot.x + w as i32, s.spot.y + h as i32));
             if !visible {
+                panel.raise();
                 panel.set_visible(true);
                 visible = true;
             }
@@ -254,12 +266,18 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
     let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
     let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
         .ok()
-        .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
+        .and_then(|mut bgra| {
+            for (l, t, r, b) in crate::notes::areas() {
+                let note = ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL);
+                block(&mut bgra, cols as usize, rows as usize, note);
+            }
+            ScreenMap::new(&bgra, cols as usize, rows as usize)
+        });
     let Some(map) = map else {
         // The screen can't be read.
         return current.or_else(|| {
             let room = wrap(text, inter(true), WIDTHS[0]).len();
-            let (w, h) = size(WIDTHS[0], room);
+            let (w, h) = on_screen(WIDTHS[0], room);
             let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
             (room > 0).then_some((Spot { x, y, width: WIDTHS[0], light: false, busy: true }, room))
         });
@@ -270,7 +288,7 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
 
 fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
     let cells = |width, room| {
-        let (w, h) = size(width, room);
+        let (w, h) = on_screen(width, room);
         ((w as i32 / CELL + 1) as usize, (h as i32 / CELL + 1) as usize)
     };
     let now = current.and_then(|(s, room)| {
@@ -347,6 +365,12 @@ fn only_words_over_other_content_are_shaded() {
 
 fn size(width: f32, lines: usize) -> (f32, f32) {
     (width + EDGE * 2., lines as f32 * LINE + EDGE * 2.)
+}
+
+/// The size in screen positions, which are pixels on Windows and points on macOS.
+fn on_screen(width: f32, lines: usize) -> (f32, f32) {
+    let ((w, h), unit) = (size(width, lines), unit_at(0, 0));
+    (w * unit, h * unit)
 }
 
 fn blank(width: f32, lines: usize) -> Option<Pixmap> {

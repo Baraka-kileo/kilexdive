@@ -173,6 +173,15 @@ impl Drop for Panel {
 
 pub(crate) use crate::screenshot::display_at as monitor_at;
 
+/// macOS sizes are in points already.
+pub(crate) fn unit_at(_x: i32, _y: i32) -> f32 {
+    1.
+}
+
+pub(crate) fn animations_on() -> bool {
+    true
+}
+
 /// Pixels per point on the main display.
 pub(crate) fn main_scale() -> f32 {
     // Only reads a number, as in `usable_screen_at`.

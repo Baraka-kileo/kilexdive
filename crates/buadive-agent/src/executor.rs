@@ -8,9 +8,9 @@ use buadive_cursor::{
     emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
-    mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
+    mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_notes, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
-    AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
+    Note, MAX_NOTES, MAX_NOTE_WORDS, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
@@ -71,6 +71,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "draw_strokes" => "Drawing",
         "snippet" => "Capturing region",
         "screenshot" => "Capturing screen",
+        "note" => "Writing notes",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
         "show_numbers" => "Showing numbers",
@@ -1512,6 +1513,19 @@ impl ToolExecutor {
                         mime_type: shot.mime_type,
                         base64_data: shot.base64_data,
                     });
+                }
+            }
+
+            "note" | "annotate_screen" | "highlight"
+                if tool == "note" || is_only_notes(args, last_snap) =>
+            {
+                let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (notes, missing) = parse_notes(args, last_snap)?;
+                let count = show_notes(notes, append)?;
+                summary = format!("Wrote {count} note(s) on screen");
+                output = format!("Wrote {count} note(s) beside their items. They stay until Esc or the item moves.");
+                if !missing.is_empty() {
+                    output += &format!(" Not on screen, so not noted: {}. Do not claim to have shown these.", missing.join(", "));
                 }
             }
 
@@ -3101,6 +3115,74 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
     }
 }
 
+/// The items of a note request, or the request itself when it is a single note.
+fn note_items(args: &Value) -> Vec<&Value> {
+    match args.get("items").and_then(|v| v.as_array()) {
+        Some(items) => items.iter().collect(),
+        None => vec![args],
+    }
+}
+
+fn first_text<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| item.get(*k).and_then(|v| v.as_str())).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn note_target<'a>(item: &Value, snap: Option<&'a UiSnapshot>) -> Option<&'a UiNode> {
+    let snap = snap?;
+    let node = match first_text(item, &["at"]) {
+        // `at` is an id, or else the item's name.
+        Some(at) => snap.find_node(Some(at), None).or_else(|| snap.find_node(None, Some(at))),
+        None => {
+            let (id, name) = (first_text(item, &["id"]), first_text(item, &["name"]));
+            if id.is_none() && name.is_none() { return None; }
+            snap.find_node(id, name)
+        }
+    };
+    node.filter(|n| !n.rect.is_empty())
+}
+
+/// True if an older style highlight only puts words beside known items, which notes do better.
+fn is_only_notes(args: &Value, snap: Option<&UiSnapshot>) -> bool {
+    let items = note_items(args);
+    !items.is_empty()
+        && items.len() <= MAX_NOTES
+        && items.iter().all(|item| {
+            matches!(item.get("type").and_then(|v| v.as_str()), None | Some("box" | "rect" | "highlight" | "label"))
+                && first_text(item, &["say", "label", "text"])
+                    .is_some_and(|s| s.split_whitespace().count() <= MAX_NOTE_WORDS)
+                && note_target(item, snap).is_some()
+        })
+}
+
+/// Finds each item and its words. Also returns the items that are not on the screen.
+fn parse_notes(args: &Value, snap: Option<&UiSnapshot>) -> Result<(Vec<Note>, Vec<String>)> {
+    let items = note_items(args);
+    if items.len() > MAX_NOTES {
+        return Err(anyhow!("At most {MAX_NOTES} notes at once. Keep the most useful ones, or answer with done."));
+    }
+    let (mut notes, mut missing) = (Vec::new(), Vec::new());
+    for item in items {
+        let at = first_text(item, &["at", "id", "name"]).unwrap_or("an item without 'at'");
+        let Some(say) = first_text(item, &["say", "label", "text"]) else {
+            return Err(anyhow!("note needs 'say' for {at}: a few words to write beside it"));
+        };
+        if say.split_whitespace().count() > MAX_NOTE_WORDS {
+            return Err(anyhow!("The note for {at} is too long. Use at most 8 words, or answer with done."));
+        }
+        match note_target(item, snap) {
+            Some(node) => notes.push(Note {
+                target: (node.rect.left, node.rect.top, node.rect.right, node.rect.bottom),
+                text: say.to_owned(),
+            }),
+            None => missing.push(format!("'{at}'")),
+        }
+    }
+    if notes.is_empty() {
+        return Err(anyhow!("Nothing noted: {} not on the screen. Use an id from the current list.", missing.join(", ")));
+    }
+    Ok((notes, missing))
+}
+
 fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
@@ -3795,6 +3877,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ann.len(), 2); // Box + pointer Arrow!
+
+        // Notes: found by id or name, and honest about what is not there.
+        let (notes, missing) = parse_notes(
+            &serde_json::json!({"items": [
+                {"at": "e18", "say": "Run this"}, {"at": "setup.exe", "say": "Same one"}, {"at": "e99", "say": "Gone"}
+            ]}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0], Note { target: (400, 320, 640, 348), text: "Run this".into() });
+        assert_eq!(notes[1].target, notes[0].target);
+        assert_eq!(missing, ["'e99'"]);
+        let long = "word ".repeat(MAX_NOTE_WORDS + 1);
+        for bad in [
+            serde_json::json!({"at": "e99", "say": "Gone"}),
+            serde_json::json!({"at": "e18"}),
+            serde_json::json!({"at": "e18", "say": long}),
+            serde_json::json!({"items": vec![serde_json::json!({"at": "e18", "say": "x"}); MAX_NOTES + 1]}),
+        ] {
+            assert!(parse_notes(&bad, Some(&snap)).is_err(), "{bad}");
+        }
+        assert!(is_only_notes(&serde_json::json!({"id": "e18", "label": "Here", "arrow": false}), Some(&snap)));
+        assert!(!is_only_notes(&serde_json::json!({"type": "circle", "id": "e18", "label": "Here"}), Some(&snap)));
+        assert!(!is_only_notes(&serde_json::json!({"x": 1, "y": 2, "width": 9, "height": 9}), Some(&snap)));
 
         let reg = parse_region_scope(&serde_json::json!({"name": "setup.exe"}), Some(&snap)).unwrap();
         assert!(matches!(reg, ScreenshotScope::Region { left: 384, top: 304, .. }));

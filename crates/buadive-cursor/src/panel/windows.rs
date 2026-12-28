@@ -9,10 +9,12 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TranslateMessage,
+    RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -74,6 +76,11 @@ impl Panel {
         present_layered(self.0, x, y, pixmap, opacity);
     }
 
+    /// Windows positions are in pixels, so the pixmap is shown as it is.
+    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, _scale: f32, opacity: f32) {
+        self.present(x, y, pixmap, opacity);
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(
@@ -111,6 +118,33 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         let r = info.rcMonitor;
         (r.left, r.top, r.right, r.bottom)
     })
+}
+
+/// Pixels per unit of size at a point, from the user's screen scaling.
+pub(crate) fn unit_at(x: i32, y: i32) -> f32 {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let (mut across, mut down) = (96u32, 96u32);
+    let read = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down) };
+    if read.is_ok() { (across as f32 / 96.).clamp(1., 4.) } else { 1. }
+}
+
+/// Pixels per unit of size on the main display.
+pub(crate) fn main_scale() -> f32 {
+    unit_at(0, 0)
+}
+
+/// False if the user turned animations off in Windows.
+pub(crate) fn animations_on() -> bool {
+    let mut on = 1i32;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut i32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_err() || on != 0
 }
 
 pub(crate) fn escape_down() -> bool {

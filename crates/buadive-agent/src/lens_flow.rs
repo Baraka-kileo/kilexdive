@@ -100,10 +100,10 @@ pub fn format_lens_prompt(
     let (l, t, r, b) = selection.gesture.physical_bounds();
     let mode_rule = match selection.mode {
         LensMode::ShowMe => {
-            "MODE=SHOW_ME: Explain what the selected control/region does and place a brief callout beside it via annotate_screen WITHOUT clicking or activating it."
+            "MODE=SHOW_ME: Explain what the selected control/region does and place a brief note beside it via `note` WITHOUT clicking or activating it."
         }
         LensMode::AssistMe => {
-            "MODE=ASSIST_ME: Highlight the next recommended control with annotate_screen, wait for the user's own action, and advance only after the screen changes."
+            "MODE=ASSIST_ME: Point at the next recommended control with `note`, wait for the user's own action, and advance only after the screen changes."
         }
         LensMode::DoIt => {
             "MODE=DO_IT: Use the selected source/destination endpoints as structured targets. Verify both endpoints before acting. A visual gesture alone NEVER grants authorization for sends, posts, purchases, or deletions."
