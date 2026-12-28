@@ -549,6 +549,13 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
+        if let Some(request) = buadive_core::later::parse(raw).filter(|_| !self.text_steerer.has_started()) {
+            if let Some(deps) = &self.deps {
+                deps.hub.send_later(request);
+            }
+            self.goal_edit = TextEdit::new("");
+            return;
+        }
         if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));

@@ -2,6 +2,7 @@ pub mod app_command;
 pub mod app_notes;
 pub mod config;
 pub mod indonesian;
+pub mod later;
 pub mod memory;
 pub mod network;
 pub mod paths;
@@ -17,6 +18,7 @@ pub use config::{
     AppConfig, ByokConfig, HotkeyConfig, NotchMode, ProviderKind, ReasoningEffort, SpeechModel,
     VoiceConfig, VoiceFeedbackMode,
 };
+pub use later::Later;
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,

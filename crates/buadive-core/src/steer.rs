@@ -310,6 +310,7 @@ impl SteerEvent {
 pub struct SteeringHub {
     tx: broadcast::Sender<SteerEvent>,
     app_tx: broadcast::Sender<AppCommand>,
+    later_tx: broadcast::Sender<crate::later::Later>,
     cancel_flag: Arc<AtomicBool>,
     cancel_epoch: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
@@ -326,9 +327,11 @@ impl SteeringHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
         let (app_tx, _) = broadcast::channel(16);
+        let (later_tx, _) = broadcast::channel(16);
         Self {
             tx,
             app_tx,
+            later_tx,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
@@ -352,6 +355,16 @@ impl SteeringHub {
     /// Returns false when nothing is listening, as in a command-line run without the app window.
     pub fn send_app_commands(&self, commands: &[AppCommand]) -> bool {
         commands.iter().all(|command| self.app_tx.send(*command).is_ok())
+    }
+
+    /// Requests about the list of things to do later. They never touch a running task.
+    pub fn subscribe_later(&self) -> broadcast::Receiver<crate::later::Later> {
+        self.later_tx.subscribe()
+    }
+
+    /// Returns false when nothing is listening.
+    pub fn send_later(&self, request: crate::later::Later) -> bool {
+        self.later_tx.send(request).is_ok()
     }
 
     pub fn reset_for_run(&self) {

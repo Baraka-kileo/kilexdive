@@ -174,7 +174,10 @@ impl IncrementalWordSteerer {
             return SteerDecision::None;
         }
         // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
-        if !self.has_started && buadive_core::app_command::may_become(trimmed) {
+        // The same goes for things to remember for later.
+        if !self.has_started
+            && (buadive_core::app_command::may_become(trimmed) || buadive_core::later::may_become(trimmed))
+        {
             return SteerDecision::None;
         }
         let all_words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
@@ -625,6 +628,15 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn things_to_remember_do_not_start_a_task_while_they_are_spoken() {
+        let mut steerer = IncrementalWordSteerer::new(3);
+        for part in ["Hey remember this", "Hey remember this the button is", "Hey remember this the button is too small "] {
+            assert!(matches!(steerer.on_partial(part, false), SteerDecision::None), "{part}");
+        }
+        assert!(!steerer.has_started());
+    }
 
     #[test]
     fn app_commands_do_not_start_a_task_while_they_are_spoken() {

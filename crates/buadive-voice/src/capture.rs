@@ -930,6 +930,10 @@ fn run_continuous_listening(
                         hub.request_cancel();
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
+                    } else if let Some(request) = buadive_core::later::parse(&chosen_raw)
+                        .filter(|_| !steerer.has_started())
+                    {
+                        hub.send_later(request);
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
                         .filter(|_| !steerer.has_started())
                     {

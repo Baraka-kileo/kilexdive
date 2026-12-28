@@ -482,6 +482,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let new_session_bg = Arc::clone(&new_session_signal);
     rt.spawn(async move {
         let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+        let mut offered = buadive_core::later::list();
         loop {
             let ev = match events.recv().await {
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
@@ -506,8 +507,24 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             let config = settings.read().clone();
             match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
+                    let done = outcome.success;
                     active_session = Some(outcome);
                     notch::wake();
+                    // Offer what the user asked to remember during the job, once it has been read.
+                    let list = buadive_core::later::list();
+                    if done && list.iter().any(|item| !offered.contains(item)) {
+                        let idle = runner.clone();
+                        let words = buadive_core::later::describe(&list);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(9)).await;
+                            if !idle.status().running {
+                                buadive_cursor::show_caption(&words, buadive_cursor::reading_time(&words));
+                            }
+                        });
+                    }
+                    if done {
+                        offered = list;
+                    }
                 }
                 Err(e) => {
                     runner.set_status_text(format!("Error: {e:#}"));

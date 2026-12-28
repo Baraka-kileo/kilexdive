@@ -1,5 +1,5 @@
 //! Carries out spoken or typed commands that control BUA Dive itself.
-use buadive_core::{AppCommand, AppConfig, SteeringHub};
+use buadive_core::{AppCommand, AppConfig, SteerEvent, SteeringHub};
 use buadive_voice::VoiceEngine;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,26 @@ pub fn spawn(
     config: Arc<RwLock<AppConfig>>,
     open_window: Arc<AtomicBool>,
 ) {
+    let mut later = hub.subscribe_later();
+    let jobs = hub.clone();
+    rt.spawn(async move {
+        loop {
+            let request = match later.recv().await {
+                Ok(request) => request,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            let (words, job) = buadive_core::later::carry_out(request);
+            if !words.is_empty() {
+                buadive_cursor::show_caption(&words, buadive_cursor::reading_time(&words));
+            }
+            if let Some(job) = job {
+                let job = format!("New task: {job}");
+                let count = job.split_whitespace().count();
+                jobs.send(SteerEvent::text_final(job, count));
+            }
+        }
+    });
     let mut commands = hub.subscribe_app_commands();
     rt.spawn(async move {
         loop {
