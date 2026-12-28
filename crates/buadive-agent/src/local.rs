@@ -343,7 +343,7 @@ pub fn launch_with_catalog_state(
     // CRITICAL: instant browser nav hotkeys ("go back" -> alt+left, "close tab" -> ctrl+w)
     // MUST ONLY fire on a finalized utterance! On a live partial ("Now go back."), the user may
     // still be saying "...to WhatsApp", so firing alt+left mid-sentence breaks the current tab!
-    if let Some(action) = instant_scroll(&cmd).or_else(|| is_final.then(|| instant_nav_hotkey(&cmd)).flatten()) {
+    if let Some(action) = instant_scroll(&cmd).or_else(|| is_final.then(|| everyday(&cmd)).flatten()) {
         return Some(action);
     }
     // Finalized bare well-known site/app utterance (e.g. user says "LinkedIn." or "Excalidraw."
@@ -543,6 +543,26 @@ const REDO: &str = "ctrl+y";
 
 fn key(letter: &str) -> String {
     format!("{}+{letter}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" })
+}
+
+fn everyday(cmd: &str) -> Option<(&'static str, Value)> {
+    instant_nav_hotkey(cmd)
+        .or_else(|| crate::commands::find(cmd))
+        .or_else(|| instant_nav_hotkey(&crate::commands::plain(cmd)))
+}
+
+/// All steps of a finished request in which no part needs the AI.
+pub(crate) fn chain(text: &str, apps: Option<&AppCatalog>) -> Option<Vec<LocalLaunch>> {
+    crate::commands::chain(text, |part| launch_with_catalog_state(part, true, apps))
+}
+
+/// What is still to do of a finished request that needs no AI, after the steps that `ran` already.
+pub(crate) fn rest_of_chain(text: &str, ran: &[(&'static str, Value)], apps: Option<&AppCatalog>) -> Vec<LocalLaunch> {
+    let steps = chain(text, apps).unwrap_or_default();
+    if steps.len() <= ran.len() || !steps.iter().zip(ran).all(|(s, (tool, args))| s.tool == *tool && s.args == *args) {
+        return Vec::new();
+    }
+    steps.into_iter().skip(ran.len()).collect()
 }
 
 /// Instant <20ms local fast-path for standard browser/desktop navigation, editing, zoom,

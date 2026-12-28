@@ -213,7 +213,7 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
     cfg.network_health_monitoring = false;
 
     let out = harness
-        .run_task("Open Calculator", cfg, None)
+        .run_task("Open Calculator and tell me a story", cfg, None)
         .await
         .unwrap();
     assert!(!out.success, "unreachable provider must not report success");
@@ -229,6 +229,93 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
         "expected network diagnosis, got: {}",
         out.summary
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_without_ai_need_no_connection() {
+    let traces = TraceStore::new();
+    let harness = AgentHarness::new(
+        ProviderEngine::new(),
+        ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+        traces.clone(),
+        SteeringHub::new(),
+    );
+    let mut cfg = AppConfig::default();
+    cfg.provider = ProviderKind::OpenAiByok;
+    cfg.model = "never-reached".into();
+    cfg.byok.openai_base_url = "http://127.0.0.1:1/v1".into();
+    cfg.byok.openai_api_key = "test-key".into();
+    cfg.animate_cursor = false;
+    cfg.network_health_monitoring = false;
+    for (said, actions) in [
+        ("Scroll down", 1),
+        ("Again", 1),
+        ("Press the page down key", 1),
+        ("Scroll down, press escape and then scroll up.", 3),
+    ] {
+        let out = harness.run_task(said, cfg.clone(), None).await.unwrap();
+        let run = traces.get_run(&out.run_id).unwrap();
+        eprintln!("[SPEED] \"{said}\": {} ms, {} AI calls", out.total_ms, run.metrics.model_calls);
+        assert!(out.success, "{said}: {}", out.summary);
+        assert_eq!((run.metrics.local_actions as usize, run.metrics.model_calls as usize), (actions, 0), "{said}");
+        assert!(out.total_ms < 2500, "{said} took {} ms", out.total_ms);
+    }
+}
+
+/// The same answer at the same pace, with and without starting steps while it is still being written.
+#[tokio::test(flavor = "multi_thread")]
+async fn steps_start_while_the_answer_is_still_written() {
+    const REST_OF_ANSWER: Duration = Duration::from_millis(1500);
+    let mut started = Vec::new();
+    for streaming in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(sock);
+                let _ = read_http_request(&mut reader).await;
+                let mut sock = reader.into_inner();
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(head.as_bytes()).await;
+                let first = "{\"steps\":[{\"tool\":\"scroll\",\"args\":{\"direction\":\"down\",\"amount\":3}},";
+                let _ = sock.write_all(sse_chunk(first).as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(REST_OF_ANSWER).await;
+                let rest = "{\"tool\":\"done\",\"args\":{\"summary\":\"The last name is Zed.\"}}]}";
+                let _ = sock.write_all(sse_chunk(rest).as_bytes()).await;
+                let _ = sock.write_all(b"data: [DONE]\n\n").await;
+            }
+        });
+        let traces = TraceStore::new();
+        let providers = ProviderEngine::new();
+        let harness = AgentHarness::new(
+            providers.clone(),
+            ToolExecutor::new(shared_uia(), None, AppCatalog::new_indexed()),
+            traces.clone(),
+            SteeringHub::new(),
+        );
+        let mut cfg = AppConfig::default();
+        cfg.provider = ProviderKind::OpenAiByok;
+        cfg.model = "speed-test".into();
+        cfg.byok.openai_base_url = format!("http://{addr}");
+        cfg.byok.openai_api_key = "test-key".into();
+        cfg.animate_cursor = false;
+        cfg.streaming_execution = streaming;
+        cfg.network_health_monitoring = false;
+        let out = harness.run_task("What is the last name in the list below this one?", cfg, None).await.unwrap();
+        server.abort();
+        let run = traces.get_run(&out.run_id).unwrap();
+        let first = run.metrics.first_dispatch_ms.expect("the scroll ran");
+        eprintln!("[SPEED] streaming={streaming}: first step after {first} ms, all done after {} ms", out.total_ms);
+        assert!(out.success, "{}", out.summary);
+        let scrolls = run.events.iter().filter(|e| {
+            matches!(e.kind, TraceEventKind::ToolCall | TraceEventKind::StreamAction) && e.tool_name.as_deref() == Some("scroll")
+        });
+        assert_eq!(scrolls.count(), 1, "the step must run once");
+        started.push(first);
+    }
+    assert!(started[1] + 1000 < started[0], "early start gained too little: {started:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -91,30 +91,63 @@ pub(crate) fn opened_the_next(next: Option<&PlannedStep>, after: &UiSnapshot) ->
     })
 }
 
-/// A click that may run while the AI still writes the later steps. Only what leads somewhere: a button can
-/// send or delete, and its name does not tell that in every language.
-pub(crate) fn may_start_early(step: &PlannedStep, snap: Option<&UiSnapshot>, screen_moved: bool) -> bool {
-    if step.tool != "click" || ["x", "right", "double", "button", "one_of"].iter().any(|k| step.args.get(k).is_some()) {
-        return false;
-    }
+/// Whether the step after this one can be found by waiting for its name.
+pub(crate) fn names_its_target(step: &PlannedStep) -> bool {
+    has_target(step) && arg(step, "name").is_some() && arg(step, "id").is_none() && step.args.get("x").is_none()
+}
+
+/// A step that may run while the AI still writes the later ones, after `settle_target`. Clicks only on what
+/// leads somewhere: a button can send or delete, and its name does not tell that in every language. Typing
+/// only into one certain box, without Enter, once the user has `finished` speaking.
+pub(crate) fn may_start_early(step: &PlannedStep, snap: Option<&UiSnapshot>, screen_moved: bool, finished: bool) -> bool {
+    let has = |keys: &[&str]| keys.iter().any(|k| step.args.get(k).is_some());
+    let on = |key: &str| step.args.get(key).is_some_and(|v| v.as_bool() != Some(false));
+    let roles: &[&str] = match step.tool.as_str() {
+        "click" if !has(&["x", "right", "double", "button", "one_of"]) => &["link", "tab", "item"],
+        "type_text" if finished && !has(&["x"]) && !on("press_enter") && !on("clear") => &["edit"],
+        "scroll" => return snap.is_some() && !has(&["x", "y", "id", "name"]),
+        _ => return false,
+    };
     let Some(snap) = snap else { return false };
     let id = match (arg(step, "id"), arg(step, "name")) {
         (Some(id), None) if !screen_moved => id.to_string(),
-        (_, Some(name)) => match seen(&snap.nodes, name, false) {
+        (Some(id), Some(name)) if snap.nodes.iter().any(|n| n.id == id && n.name.trim() == name) => id.to_string(),
+        (None, Some(name)) => match seen(&snap.nodes, name, false) {
             Seen::One(id) => id,
             _ => return false,
         },
         _ => return false,
     };
     snap.nodes.iter().find(|n| n.id == id).is_some_and(|n| {
-        matches!(n.role.as_str(), "link" | "tab" | "item")
+        roles.contains(&n.role.as_str())
             && n.is_enabled
             && !n.is_protected
             && !is_consequential_step("click", &serde_json::json!({"name": n.name}))
     })
 }
 
+/// Two readings of a page that has stopped growing. The list has a limit, so its length says nothing.
+fn at_rest(before: &UiSnapshot, now: &UiSnapshot) -> bool {
+    let known = |n: &&UiNode| !before.nodes.iter().any(|b| b.name == n.name && b.role == n.role);
+    now.nodes.len() >= 5 && now.window.title == before.window.title && now.nodes.iter().filter(known).count() <= 2
+}
+
 impl ToolExecutor {
+    /// Reads the screen until the page has stopped growing, for a short time at most.
+    pub(crate) async fn settle_page(&self, shown: &mut Option<UiSnapshot>) {
+        const MOST: Duration = Duration::from_millis(1200);
+        let started = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let Ok(now) = self.uia.snapshot_foreground(90).await else { return };
+            let rests = shown.as_ref().is_some_and(|before| at_rest(before, &now));
+            *shown = Some(now);
+            if rests || started.elapsed() >= MOST {
+                return;
+            }
+        }
+    }
+
     /// Watches the screen until the named control is there. `shown` holds what was last read, also on
     /// failure, since every reading gives the controls new numbers.
     pub(crate) async fn wait_for_control(
@@ -257,12 +290,40 @@ mod tests {
             node("e2", "btn", "Tuma", 100),
             node("e3", "link", "Delete", 200),
         ]);
-        let early = |args: Value, moved| may_start_early(&step("click", args), Some(&now), moved);
+        let early = |args: Value, moved| may_start_early(&step("click", args), Some(&now), moved, false);
         assert!(early(json!({"id": "e1"}), false));
         assert!(early(json!({"name": "Liked Songs"}), true));
         assert!(!early(json!({"id": "e1"}), true));
         assert!(!early(json!({"id": "e2"}), false));
         assert!(!early(json!({"id": "e3"}), false));
         assert!(!early(json!({"name": "Liked Songs", "double": true}), false));
+    }
+
+    #[test]
+    fn typing_starts_early_only_in_one_certain_box() {
+        let mut secret = node("e4", "edit", "PIN", 300);
+        secret.is_protected = true;
+        let now = screen(vec![node("e1", "edit", "Subject", 0), node("e2", "btn", "Title", 100), node("e3", "edit", "To", 200),
+            node("e5", "edit", "To", 400), secret]);
+        let early = |args: Value, finished| may_start_early(&step("type_text", args), Some(&now), true, finished);
+        assert!(early(json!({"name": "Subject", "text": "Hi"}), true));
+        assert!(early(json!({"id": "e3", "name": "To", "text": "Hi"}), true));
+        assert!(!early(json!({"name": "Subject", "text": "Hi"}), false));
+        for args in [json!({"text": "Hi"}), json!({"name": "To", "text": "Hi"}), json!({"name": "Title", "text": "Hi"}),
+            json!({"name": "PIN", "text": "1"}), json!({"name": "Subject", "text": "Hi", "press_enter": true}),
+            json!({"name": "Subject", "text": "Hi", "clear": true}), json!({"id": "e9", "name": "Subject", "text": "Hi"})] {
+            assert!(!early(args.clone(), true), "{args}");
+        }
+        let scroll = |args: Value| may_start_early(&step("scroll", args), Some(&now), true, false);
+        assert!(scroll(json!({"direction": "down"})) && !scroll(json!({"direction": "down", "x": 5, "y": 5})));
+    }
+
+    #[test]
+    fn a_page_rests_when_nothing_new_comes() {
+        let page = |names: &[&str]| screen(names.iter().map(|n| node("e", "link", n, 0)).collect());
+        let half = page(&["a", "b", "c", "d", "e"]);
+        assert!(at_rest(&half, &half));
+        assert!(!at_rest(&half, &page(&["a", "f", "g", "h", "i"])));
+        assert!(!at_rest(&page(&["a"]), &page(&["a"])));
     }
 }

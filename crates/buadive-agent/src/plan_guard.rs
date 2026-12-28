@@ -8,8 +8,7 @@
 //! - Speculative first-press candidate scoring & risk prefetch while the planner streams.
 
 use buadive_providers::{is_consequential_step, PlannedStep};
-use buadive_uia::{Rect, UiLayer, UiNode, UiSnapshot};
-use std::collections::HashSet;
+use buadive_uia::{UiLayer, UiSnapshot};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepExpectation {
@@ -360,75 +359,10 @@ impl WindowPinnedStreamGuard {
     }
 }
 
-/// Pre-evaluated speculative candidate for the first press of a task (Freefall `first_press.py`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FirstPressPrefetch {
-    pub element_id: String,
-    pub name: String,
-    pub role: String,
-    pub rect: Rect,
-    pub is_consequential: bool,
-    pub is_protected: bool,
-}
-
-const STOP_WORDS: &[&str] = &[
-    "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "this", "that", "it",
-    "is", "be", "click", "press", "tap", "hit", "open", "please", "can", "you",
-];
-
-fn content_words(text: &str) -> HashSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.to_ascii_lowercase())
-        .filter(|w| !w.is_empty() && !STOP_WORDS.contains(&w.as_str()))
-        .collect()
-}
-
-/// Deterministically guesses the single pressable element whose name best matches `task`
-/// so the execution gate can pre-compute its safety risk with 0 ms overhead while the model thinks.
-/// Returns `None` if no control matches or if two controls tie for top score.
-pub fn guess_first_press(task: &str, snap: &UiSnapshot) -> Option<FirstPressPrefetch> {
-    let spoken = content_words(task);
-    if spoken.is_empty() {
-        return None;
-    }
-    let mut scored: Vec<(usize, &UiNode)> = snap
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.is_enabled
-                && !n.name.trim().is_empty()
-                && matches!(
-                    n.role.as_str(),
-                    "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "item"
-                )
-        })
-        .take(32)
-        .filter_map(|n| {
-            let overlap = spoken.intersection(&content_words(&n.name)).count();
-            (overlap > 0).then_some((overlap, n))
-        })
-        .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let (best_score, best) = *scored.first()?;
-    if scored.get(1).is_some_and(|(second, _)| *second == best_score) {
-        return None;
-    }
-    let args = serde_json::json!({ "id": best.id, "name": best.name });
-    Some(FirstPressPrefetch {
-        element_id: best.id.clone(),
-        name: best.name.clone(),
-        role: best.role.clone(),
-        rect: best.rect,
-        is_consequential: is_consequential_step("click", &args),
-        is_protected: best.is_protected,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buadive_uia::{UiAction, WindowInfo};
+    use buadive_uia::{UiAction, UiNode, WindowInfo};
     use serde_json::json;
 
     fn mk_snap(nodes: Vec<UiNode>, title: &str) -> UiSnapshot {
@@ -512,29 +446,6 @@ mod tests {
         guard.on_fresh_observation(200);
         assert_eq!(guard.pinned_hwnd(), 200);
         assert!(!guard.should_hold_stream_step(&click));
-    }
-
-    #[test]
-    fn guess_first_press_picks_unique_overlap_and_flags_risk() {
-        let snap = mk_snap(
-            vec![
-                btn("e1", "Export Report", None),
-                btn("e2", "Delete Draft", None),
-                btn("e3", "Cancel", None),
-            ],
-            "Docs",
-        );
-        let export = guess_first_press("Click Export Report", &snap).unwrap();
-        assert_eq!(export.element_id, "e1");
-        assert!(!export.is_consequential);
-
-        let del = guess_first_press("Delete the draft", &snap).unwrap();
-        assert_eq!(del.element_id, "e2");
-        assert!(del.is_consequential);
-
-        // Tie returns None
-        let tie_snap = mk_snap(vec![btn("e1", "Open File", None), btn("e2", "Open Folder", None)], "App");
-        assert!(guess_first_press("Open", &tie_snap).is_none());
     }
 
     #[test]

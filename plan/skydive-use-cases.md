@@ -31,3 +31,14 @@ Judged from our design, not yet tried in the app. Each group needs one general a
 5. Explore and test: a written checklist of screens, what was tried, what happened, kept over a long job (4, 7).
 6. Look through many files or pictures at once (7, 6).
 7. Phone page to talk to the PC (12).
+
+## How each ability can be built (design, nothing here is tried yet)
+- **Watch:** the AI names once what to wait for. The app compares that small area itself and calls the AI only when it changes.
+- **PC sound:** Windows can hand over its own sound apart from the microphone. Never treat it as the user's command. Check the load of two speech streams on this laptop.
+- **Fast steps:** the AI gives a small rule set ("if this appears, do that", "hold until"), the app runs it without asking again. "Stop" always works.
+- **Make the file, not the clicks:** a beat as a MIDI file, a cut as a timeline file the editor can import. Then open it in the app. Also avoids tiny pixel controls.
+- **Many files:** put small pictures of many clips on one numbered sheet, so one look covers dozens.
+- **Explore and test:** the app, not the AI, keeps the list of screens, tried buttons, results and what is left. Never presses send, buy or delete while exploring.
+- **Phone:** a page on the home network, paired by a code shown on the PC.
+- **Quiz speed:** open the lookup tab early and get the next answer ready while the page changes.
+- **Not possible or not useful:** 3D home without the headset, reflex games, seeing protected films (black picture).

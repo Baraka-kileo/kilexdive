@@ -165,6 +165,8 @@ impl ToolExecutor {
             new_snapshot: None,
             attached_image,
             aborted_by_user: hub.is_cancelled(),
+            proven: false,
+            still_opening: false,
         })
     }
 

@@ -30,6 +30,25 @@ pub struct ExecutedAction {
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
+    /// The PC itself saw that it worked.
+    pub proven: bool,
+    /// The new page is in front, but not all of it may be there.
+    pub still_opening: bool,
+}
+
+/// How to look at the screen after a step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Look {
+    No,
+    /// The next step waits for its own control, so a new page only has to be in front.
+    Arrived,
+    Settled,
+}
+
+impl From<bool> for Look {
+    fn from(look: bool) -> Self {
+        if look { Self::Settled } else { Self::No }
+    }
 }
 
 #[derive(Clone)]
@@ -96,6 +115,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
 pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
     let (verb, target) = match tool {
+        "open_url" if arg("url").starts_with("ms-settings:") => ("Opening", "Settings"),
         "open_url" => ("Opening", arg("url").split_once("://").map_or(arg("url"), |(_, s)| s)
             .split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").trim_start_matches("www.")),
         "open_app" => ("Opening", arg("app")),
@@ -171,9 +191,12 @@ impl ToolExecutor {
 
     pub(crate) async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
-        observe_after: bool, cancel_hub: Option<SteeringHub>,
+        look: impl Into<Look>, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
         let started = Instant::now();
+        let look = look.into();
+        let observe_after = look != Look::No;
+        let mut proven = false;
         // A drawing gives a whole box, which it reads itself.
         let placed = if tool == "draw" { None } else { self.numbers.with_screen_position(args)? };
         let args = placed.as_ref().unwrap_or(args);
@@ -958,6 +981,7 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
+                    let before = if value_set || text.is_empty() { None } else { self.focused_box().await };
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
@@ -965,15 +989,29 @@ impl ToolExecutor {
                     if !value_set && !text.is_empty() && !paste_long_text(text).await? {
                         type_unicode_text(text)?;
                     }
+                    // Looked at before Enter, which may empty the box. Some apps show new text late, and some
+                    // never tell what is in the box, so nothing is ever typed again from here.
+                    let checking = Instant::now();
+                    let (mut now, mut landed) = (None, None);
+                    if !value_set && (before.is_some() || !press_enter) {
+                        loop {
+                            now = self.focused_box().await;
+                            landed = text_landed(before.as_ref(), now.as_ref(), text, clear);
+                            if landed != Some(false) || checking.elapsed() >= Duration::from_millis(250) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
                     if press_enter {
                         send_hotkey("enter")?;
                     }
+                    proven = landed == Some(true) && !press_enter;
                     // Typing goes wherever the cursor is, so say where that was.
-                    let query = tokio::time::timeout(Duration::from_millis(300), self.uia.query_focused());
-                    let place = match query.await {
-                        Ok(Ok(Some(n))) if !press_enter => typed_place(&n),
-                        _ => String::new(),
-                    };
+                    let mut place = now.as_ref().filter(|_| !press_enter).map(typed_place).unwrap_or_default();
+                    if landed == Some(false) {
+                        place += &format!(", but {SAME_AS_BEFORE}. Look before typing it again");
+                    }
                     output = format!(
                         "Typed {} chars{}{place}",
                         text.chars().count(),
@@ -2131,7 +2169,15 @@ impl ToolExecutor {
             }
         }
 
-        let new_snapshot = if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
+        let quick = if look == Look::Arrived && place.is_none() && matches!(tool, "open_url" | "open_app") {
+            self.uia.snapshot_foreground(90).await.ok().filter(|now| has_arrived(tool, args, last_snap, now))
+        } else {
+            None
+        };
+        let still_opening = quick.is_some();
+        let new_snapshot = if still_opening {
+            quick
+        } else if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
             // disappears, or changes from its baseline value (instantly cancellable via Stop!).
@@ -2393,6 +2439,9 @@ impl ToolExecutor {
             }
         }
 
+        proven |= tool == "open_url" && new_snapshot.as_ref().is_some_and(|now| has_arrived(tool, args, last_snap, now))
+            || tool == "open_app" && new_snapshot.as_ref().is_some_and(|now| has_arrived(tool, args, None, now));
+        crate::commands::remember(tool, args);
         Ok(ExecutedAction {
             tool: tool.to_string(),
             summary,
@@ -2401,7 +2450,13 @@ impl ToolExecutor {
             new_snapshot,
             attached_image,
             aborted_by_user,
+            proven,
+            still_opening,
         })
+    }
+
+    async fn focused_box(&self) -> Option<UiNode> {
+        tokio::time::timeout(Duration::from_millis(300), self.uia.query_focused()).await.ok()?.ok()?
     }
 
     pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
@@ -2907,6 +2962,42 @@ fn tidy_page(text: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Said when a box shows the same as before the typing.
+pub(crate) const SAME_AS_BEFORE: &str = "the box still reads the same";
+
+/// Whether the text is in the box now, or `None` when the app does not tell.
+fn text_landed(before: Option<&UiNode>, now: Option<&UiNode>, text: &str, clear: bool) -> Option<bool> {
+    let (before, now) = (before?, now?);
+    let is_box = |n: &UiNode| n.role == "edit" && !n.is_protected;
+    if !is_box(before) || !is_box(now) || before.name != now.name || text.trim().is_empty() {
+        return None;
+    }
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let after = plain(now.value.as_deref()?);
+    let holds = after.contains(&plain(text));
+    match before.value.as_deref().map(plain) {
+        Some(old) if old == after => if clear && holds { Some(true) } else { Some(false) },
+        _ => holds.then_some(true),
+    }
+}
+
+/// Whether the page or app that was opened is the one in front now.
+fn has_arrived(tool: &str, args: &Value, before: Option<&UiSnapshot>, now: &UiSnapshot) -> bool {
+    if buadive_uia::is_self_process(&now.window.process_name) {
+        return false;
+    }
+    if tool == "open_app" {
+        return crate::reply::name_to_open(tool, args)
+            .is_some_and(|name| crate::reply::name_in_window(&name, &now.window.title, &now.window.process_name).is_some());
+    }
+    let address = |snap: &UiSnapshot| {
+        let page = snap.nodes.iter().find(|n| n.role == "doc")?;
+        page.value.clone().filter(|url| url.starts_with("http"))
+    };
+    let now = address(now);
+    tool == "open_url" && now.is_some() && now != before.and_then(address)
 }
 
 /// Said when typed text did not go into a text box.
@@ -4199,6 +4290,38 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn typed_text_is_seen_or_not_or_unknown() {
+        let field = |value: Option<&str>| UiNode { role: "edit".into(), name: "Subject".into(), value: value.map(Into::into), ..Default::default() };
+        let landed = |before, now, clear| super::text_landed(Some(&field(before)), Some(&field(now)), "Hello  you", clear);
+        assert_eq!(landed(None, Some("Hello you"), false), Some(true));
+        assert_eq!(landed(Some("Hi"), Some("Hi Hello you"), false), Some(true));
+        assert_eq!(landed(Some("Hi"), Some("Hi"), false), Some(false));
+        assert_eq!(landed(Some("Hello you"), Some("Hello you"), true), Some(true));
+        // Corrected by the app, or not told at all.
+        assert_eq!(landed(Some("Hi"), Some("Hi Hallo you"), false), None);
+        assert_eq!(landed(None, None, false), None);
+        assert_eq!(super::text_landed(None, Some(&field(Some("Hello you"))), "Hello you", false), None);
+    }
+
+    #[test]
+    fn an_opened_page_counts_only_with_a_new_address() {
+        let page = |url: &str| {
+            let mut s = UiSnapshot::default();
+            s.window.process_name = "chrome.exe".into();
+            s.nodes.push(UiNode { role: "doc".into(), value: Some(url.into()), ..Default::default() });
+            s
+        };
+        let args = serde_json::json!({"url": "https://a.com/two"});
+        let old = page("https://a.com/one");
+        assert!(super::has_arrived("open_url", &args, Some(&old), &page("https://a.com/two")));
+        assert!(!super::has_arrived("open_url", &args, Some(&old), &old));
+        assert!(!super::has_arrived("open_url", &args, Some(&old), &page("about:blank")));
+        let app = serde_json::json!({"app": "chrome"});
+        assert!(super::has_arrived("open_app", &app, None, &old));
+        assert!(!super::has_arrived("open_app", &serde_json::json!({"app": "notepad"}), None, &old));
     }
 
     #[test]

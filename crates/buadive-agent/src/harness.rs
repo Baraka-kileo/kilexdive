@@ -1,6 +1,6 @@
 use crate::agenda::{self, Change, Paused};
 use crate::controller::{self, ControllerDecision, EvidenceNeed};
-use crate::executor::ToolExecutor;
+use crate::executor::{Look, ToolExecutor};
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
 use crate::prepare::SessionPreparer;
@@ -741,12 +741,21 @@ impl AgentHarness {
             readiness_ttl,
         );
         let mut bot_game: Option<crate::bot::Game> = None;
+        // What is left of a request in which no part needs the AI, and the words it was made from.
+        let mut chain: std::collections::VecDeque<crate::local::LocalLaunch> = Default::default();
+        let mut chain_for = String::new();
+        let mut ran_locally: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        // The page was opened while the AI still wrote, and nobody waited for the rest of it.
+        let mut page_still_opening = false;
         let mut progress = Progress::default();
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let rescue_model =
             crate::model_profile::rescue_model(&cfg.stuck_escalation_model, &cfg.provider, &cfg.model);
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
+            if std::mem::take(&mut page_still_opening) && pinned_hwnd.is_none() {
+                last_snap = None;
+            }
             if cfg.model.trim().is_empty() {
                 final_summary = "No model selected. Choose a model in Settings.".into();
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
@@ -1155,7 +1164,16 @@ impl AgentHarness {
             }
 
             // The instant commands read the whole text as one request, so a corrected one goes to the model.
-            if last_action_report.is_empty() && pinned_hwnd.is_none() && !input.text.contains(CORRECTION_MARK) {
+            if chain_for != input.text {
+                chain.clear();
+            }
+            if chain.is_empty() && input.is_final && model_executed_actions == 0 && !input.text.contains(CORRECTION_MARK) {
+                chain = crate::local::rest_of_chain(&input.text, &ran_locally, Some(&self.executor.apps)).into();
+                chain_for = input.text.clone();
+            }
+            if (last_action_report.is_empty() || !chain.is_empty())
+                && pinned_hwnd.is_none() && !input.text.contains(CORRECTION_MARK)
+            {
                 // DIVE3 §3.3: Zero-LLM `"Show numbers"` / `"Hide numbers"` / `"Click number 7"`
                 // voice fast-path (<20 ms). Malformed/out-of-range numbers cancel cleanly.
                 if input.is_final {
@@ -1362,9 +1380,18 @@ impl AgentHarness {
                 }
 
                 let prefix = pending_launch.filter(|(first, _)| input.extends(first));
-                let has_more = prefix.is_some();
-                let direct = prefix
-                    .map(|(_, action)| action)
+                let queued = chain.pop_front();
+                let has_more = if queued.is_some() { !chain.is_empty() } else { prefix.is_some() };
+                // A command that is complete in itself does not wait for the AI to be reachable.
+                let mut without_ai = queued.is_some() || prefix.is_none();
+                let playback = || {
+                    let (tool, args) = crate::local::playback(&input.text, last_snap.as_ref()?)?;
+                    Some(crate::local::LocalLaunch { tool, args, has_trailing_clause: false })
+                };
+                let direct = queued
+                    .or_else(|| prefix.map(|(_, action)| action))
+                    // "Mute" and "full screen" mean the video when one is in front.
+                    .or_else(playback)
                     .or_else(|| {
                         if !cfg.controller_observation_mode {
                             match &ctrl_decision {
@@ -1389,21 +1416,13 @@ impl AgentHarness {
                         crate::local::point_out(&input.text, last_snap.as_ref()?)
                     })
                     .or_else(|| {
-                        crate::local::playback(&input.text, last_snap.as_ref()?).map(|(tool, args)| {
-                            crate::local::LocalLaunch {
-                                tool,
-                                args,
-                                has_trailing_clause: false,
-                            }
-                        })
-                    })
-                    .or_else(|| {
                         let launch = crate::local::click_visible_button(&input.text, last_snap.as_ref()?)?;
                         // While the user still speaks, only a full name that no longer name starts with.
                         (input.is_final || crate::local::names_it_fully(&input.text, last_snap.as_ref()?)).then_some(launch)
                     });
+                without_ai &= direct.as_ref().is_some_and(|launch| !launch.has_trailing_clause);
                 if !model_ready
-                    && (direct.is_some()
+                    && (direct.is_some() && !without_ai
                         || crate::bot::requested(&input.text)
                         || crate::tictactoe::requested(&input.text))
                 {
@@ -1566,7 +1585,7 @@ impl AgentHarness {
                         action_cancel_generation: cancel_epoch,
                         current_cancel_generation: self.hub.cancel_epoch(),
                         action_dom_generation: exec_gate.dom_generation(),
-                        provider_ready: model_ready,
+                        provider_ready: model_ready || without_ai,
                         tool,
                         args: &args,
                         bound_window: None,
@@ -1621,7 +1640,7 @@ impl AgentHarness {
                             &args,
                             last_snap.as_ref(),
                             &cfg,
-                            has_trailing,
+                            has_trailing && (chain.is_empty() || crate::reply::name_to_open(tool, &args).is_some()),
                             Some(self.hub.clone()),
                         );
                         tokio::pin!(local_exec_fut);
@@ -1675,6 +1694,7 @@ impl AgentHarness {
                             }
                             task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
                             plan_log.worked(&input.text, tool);
+                            ran_locally.push((tool, args.clone()));
                             {
                                 let mut st = self.live_status.write();
                                 st.tool_text = action.summary.clone();
@@ -1726,7 +1746,7 @@ impl AgentHarness {
                                 }
                             }
                             if redirected {
-                                if last_snap.is_none() {
+                                if last_snap.is_none() && chain.is_empty() {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                                     if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                                 }
@@ -1747,6 +1767,7 @@ impl AgentHarness {
                             break;
                         }
                         Err(e) => {
+                            chain.clear();
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()));
@@ -2319,11 +2340,6 @@ impl AgentHarness {
             let planned_for = input.clone();
             let mut plan_revised = false;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
-            // DIVE3 §3.4: Speculatively score the top pressable UIA candidate while the planner streams
-            // so matching non-risky clicks clear the gate with 0ms extra analysis.
-            let first_press_prefetch = last_snap
-                .as_ref()
-                .and_then(|s| crate::plan_guard::guess_first_press(&input.text, s));
             let turn_future = providers
                 .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
             tokio::pin!(turn_future);
@@ -2332,7 +2348,9 @@ impl AgentHarness {
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
-            let mut last_streamed_sig: Option<String> = None;
+            let mut last_opened: Option<String> = None;
+            let mut streamed_so_far = 0u64;
+            let mut all_proven = true;
             // The screen this plan is made on. Its numbers mean nothing on a later screen.
             let plan_snap = last_snap.clone();
             // Steps run in order: once one has to wait for the whole plan, so do the ones after it.
@@ -2376,23 +2394,25 @@ impl AgentHarness {
                     }
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
-                        let early_click = !last_snap.as_ref().is_some_and(is_canvas_app_snap)
+                        streamed_so_far += 1;
+                        let mut s_act = s_act;
+                        crate::ahead::settle_target(&mut s_act.step, plan_snap.as_ref(), last_snap.as_ref());
+                        let still_in_front = || foreground_hwnd() == last_snap.as_ref().map(|s| s.window.hwnd);
+                        let early = !last_snap.as_ref().is_some_and(is_canvas_app_snap)
                             && crate::ahead::may_start_early(
-                                &s_act.step, last_snap.as_ref(), !streamed_batch_reports.is_empty())
+                                &s_act.step, last_snap.as_ref(), !streamed_batch_reports.is_empty(), planned_for.is_final)
+                            && (s_act.step.tool == "click" || still_in_front())
                             && !needs_whole_sentence(
                                 &planned_for, &input.text, std::slice::from_ref(&s_act.step), last_snap.as_ref());
+                        // The final plan counts its steps from 1. With other numbers a step could run twice.
                         if !stream_open
+                            || s_act.seq != streamed_so_far
                             || s_act.is_consequential
-                            || !(early_click || matches!(
+                            || !(early || matches!(
                                 s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps"))
                             || stream_guard.should_hold_stream_step(&s_act.step)
                         {
                             stream_open = false;
-                            continue;
-                        }
-                        // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab!)
-                        let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
-                        if last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -2415,8 +2435,19 @@ impl AgentHarness {
                             current_window: None,
                             consequential_authorized: false,
                         });
-                        if verdict == GateVerdict::Allow {
-                            last_streamed_sig = Some(s_sig);
+                        if verdict != GateVerdict::Allow {
+                            stream_open = false;
+                            continue;
+                        }
+                        // Opening the same thing twice in a row is a slip. It counts as done.
+                        let opens = matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab")
+                            .then(|| format!("{}:{}", s_act.step.tool, s_act.step.args));
+                        if opens.is_some() && opens == last_opened {
+                            streamed_batch_reports.push(format!("- {}: already done by the step before it", s_act.step.tool));
+                            continue;
+                        }
+                        last_opened = opens;
+                        {
                             stream_guard.note_dispatched(&s_act.step);
                             streamed_actions_count += 1;
                             if !first_dispatch_recorded {
@@ -2434,17 +2465,22 @@ impl AgentHarness {
                                 )
                                 .with_tool(&s_act.step.tool, s_act.step.args.clone()),
                             );
-                            let ran = self
-                                .executor
-                                .execute_observed(
-                                    &s_act.step.tool,
-                                    &s_act.step.args,
-                                    last_snap.as_ref(),
-                                    &cfg,
-                                    true,
-                                    Some(self.hub.clone()),
-                                )
-                                .await;
+                            let run = self.executor.execute_observed(
+                                &s_act.step.tool,
+                                &s_act.step.args,
+                                last_snap.as_ref(),
+                                &cfg,
+                                Look::Arrived,
+                                Some(self.hub.clone()),
+                            );
+                            let ran = tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => {
+                                    let _ = emergency_release_all_inputs();
+                                    continue;
+                                }
+                                ran = run => ran,
+                            };
                             if let Err(err) = &ran {
                                 stream_open = false;
                                 stream_failed = true;
@@ -2461,6 +2497,8 @@ impl AgentHarness {
                                     let e_ms = started.elapsed().as_millis() as u64;
                                     self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(e_ms));
                                 }
+                                all_proven &= exec.proven || !is_mutating_desktop_tool(&exec.tool);
+                                page_still_opening = exec.still_opening;
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
                                 plan_log.worked(&planned_for.text, &exec.tool);
@@ -2523,9 +2561,16 @@ impl AgentHarness {
                                 // If the updated utterance now matches an instant <20ms local fast-path
                                 // (e.g. "But can you open LinkedIn" / "Cool so can you go to chess.com")
                                 // before Turn 1 has executed anything, preempt the slow LLM call immediately!
-                                let preempt_for_local = last_action_report.is_empty()
-                                    && pinned_hwnd.is_none()
-                                    && instant_launch(&input, &self.executor.apps).is_some();
+                                let preempt_for_local = pinned_hwnd.is_none()
+                                    && if last_action_report.is_empty() {
+                                        instant_launch(&input, &self.executor.apps).is_some()
+                                    } else {
+                                        // "Open Notepad" ran while they spoke, "and maximize it" came after it.
+                                        input.is_final && !ran_locally.is_empty() && model_executed_actions == 0
+                                            && !input.text.contains(CORRECTION_MARK)
+                                            && !crate::local::rest_of_chain(
+                                                &input.text, &ran_locally, Some(&self.executor.apps)).is_empty()
+                                    };
                                 if correction || restart_for_revision || obsolete_tiny_partial || preempt_for_local || (!ev.extends(&input) && !same_session) {
                                     // Explicit reversal/correction, local fast-path preemption, or tiny <6w
                                     // partial superseded by full utterance: cancel obsolete turn immediately!
@@ -2552,6 +2597,10 @@ impl AgentHarness {
                 }
             };
             stream_watcher.abort();
+            // Whatever happens to the rest of this plan, the AI must know what already ran.
+            if !streamed_batch_reports.is_empty() {
+                last_action_report = streamed_batch_reports.join("\n");
+            }
             if transition.is_some() { continue; }
 
             if restarted_for_steer && !self.hub.is_cancelled() {
@@ -3238,8 +3287,27 @@ impl AgentHarness {
                     // Do NOT wrap the whole batch in BatchCursorScope: each atomic click (<2ms),
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
+                    let one_part = task_record.steps().1 <= 1;
                     let look_before_done = needs_a_look(&batch_steps, task_record.steps().1);
+                    let risky = batch_steps.iter().any(cannot_be_undone);
                     let mut later_steps: std::collections::VecDeque<PlannedStep> = batch_steps.iter().skip(1).cloned().collect();
+                    if page_still_opening {
+                        let next = batch_steps.iter().enumerate().find(|(at, _)| !exec_gate.already_executed(&ActionKey {
+                            run_id: run_id.clone(),
+                            plan_revision: turn_plan_rev,
+                            seq: (at + 1) as u64,
+                        }));
+                        // A named control is waited for below. Anything else needs the finished page.
+                        if !next.is_some_and(|(_, step)| step.tool == "done") {
+                            page_still_opening = false;
+                            if !next.is_some_and(|(_, step)| crate::ahead::names_its_target(step)) {
+                                tokio::select! {
+                                    _ = self.hub.cancelled() => {}
+                                    _ = self.executor.settle_page(&mut last_snap) => {}
+                                }
+                            }
+                        }
+                    }
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         let next_step = later_steps.pop_front();
                         // Never replay an action that already executed incrementally during streaming!
@@ -3281,24 +3349,6 @@ impl AgentHarness {
                             });
                             match verdict {
                                 GateVerdict::Allow => {
-                                    if idx == 0 && planned.tool == "click" {
-                                        if let Some(ref pf) = first_press_prefetch {
-                                            let id_hit = planned.args.get("id").and_then(|v| v.as_str()) == Some(pf.element_id.as_str());
-                                            let name_hit = planned.args.get("name").and_then(|v| v.as_str())
-                                                .is_some_and(|n| n.eq_ignore_ascii_case(&pf.name));
-                                            if (id_hit || name_hit) && !pf.is_consequential && !pf.is_protected {
-                                                self.traces.push_event(
-                                                    &run_id,
-                                                    TraceEvent::new(
-                                                        step,
-                                                        TraceEventKind::LocalDecision,
-                                                        "Speculative first_press hit (0ms gate)",
-                                                        format!("Matched prefetched safe target {} \"{}\"", pf.element_id, pf.name),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }
                                     if cfg.confirm_dialog_enabled
                                         && pinned_hwnd.is_none()
                                         && buadive_providers::is_consequential_step(&planned.tool, &planned.args)
@@ -3486,7 +3536,12 @@ impl AgentHarness {
                                 break;
                             }
                             // Sending, or typing that may have gone elsewhere, was planned blind. Look first.
-                            if look_before_done || batch_reports.iter().any(|r| r.contains(crate::executor::NO_TEXT_BOX)) {
+                            // When the PC saw every step work, there is nothing left to look for.
+                            let seen_to_work = one_part && all_proven && !risky;
+                            if look_before_done && !seen_to_work
+                                || batch_reports.iter().any(|r| r.contains(crate::executor::NO_TEXT_BOX)
+                                    || r.contains(crate::executor::SAME_AS_BEFORE))
+                            {
                                 recovery_note = "Not done yet: look at the screen now. Is it really in the right place, and sent if they asked for that? If not, put it right. Then finish.".into();
                                 break;
                             }
@@ -3698,6 +3753,11 @@ impl AgentHarness {
                             }
                         }
                         let observe_after = step_needs_observe[idx];
+                        let look = match &next_step {
+                            _ if !observe_after => Look::No,
+                            Some(next) if crate::ahead::names_its_target(next) => Look::Arrived,
+                            _ => Look::Settled,
+                        };
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom")
                             || crate::executor::waits_for_click(&planned.tool, &planned.args);
                         let awaited = if idx > 0 {
@@ -3723,7 +3783,7 @@ impl AgentHarness {
                                     Some(given) => self.executor.execute_asked(
                                         &planned.tool, &planned.args, last_snap.as_ref(), &cfg, hub, given).await,
                                     None => self.executor.execute_observed(
-                                        &planned.tool, &planned.args, last_snap.as_ref(), &cfg, observe_after, Some(hub)).await,
+                                        &planned.tool, &planned.args, last_snap.as_ref(), &cfg, look, Some(hub)).await,
                                 }
                             };
                             tokio::pin!(exec_fut);
@@ -3930,6 +3990,7 @@ impl AgentHarness {
                                         "- [LAYOUT CHANGED]: Dropdown/filter changed — do NOT reuse old (x,y) click coordinates from earlier turns; re-read fresh UIA IDs/positions (or take a 360p screenshot) for shifted icons!".into(),
                                     );
                                 }
+                                all_proven &= exec.proven || !is_mutating_desktop_tool(&exec.tool);
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
                                 total_actions_count += 1;
@@ -4481,8 +4542,27 @@ fn needs_a_look(steps: &[PlannedStep], parts: usize) -> bool {
     };
     let acting = steps.iter().filter(acts).count();
     acting > 0 && (parts > 1 || acting > 2)
-        // The bin command checks its own result.
-        || steps.iter().any(|s| s.tool != "recycle_files" && buadive_providers::is_consequential_step(&s.tool, &s.args))
+        || steps.iter().any(cannot_be_undone)
+}
+
+/// Sends, pays or deletes, by the first word of the button, also in Swahili and a few other languages.
+/// Only for looking at the result: "Submit" on every page of a form is fine to press.
+fn cannot_be_undone(step: &PlannedStep) -> bool {
+    const FIRST_WORDS: &[&str] = &["send", "submit", "post", "publish", "pay", "checkout", "buy", "order", "delete", "remove",
+        "tuma", "lipa", "futa", "nunua", "chapisha", "enviar", "pagar", "eliminar", "envoyer", "payer", "supprimer", "senden",
+        "bezahlen", "löschen"];
+    // The bin command checks its own result.
+    if step.tool == "recycle_files" {
+        return false;
+    }
+    let name = step.args.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    buadive_providers::is_consequential_step(&step.tool, &step.args)
+        || step.tool == "click" && words.len() <= 3 && words.first().is_some_and(|w| FIRST_WORDS.contains(w))
+}
+
+fn foreground_hwnd() -> Option<isize> {
+    buadive_cursor::foreground_window_rect().map(|w| w.0)
 }
 
 #[test]
@@ -4514,6 +4594,8 @@ fn jobs_with_several_steps_are_looked_at_before_done() {
     assert!(needs_a_look(&[click("Maoni"), typed.clone(), click("Tuma"), done.clone()], 0));
     assert!(needs_a_look(&[click("Tuma"), done.clone()], 2));
     assert!(needs_a_look(&[click("Send"), done.clone()], 0));
+    assert!(needs_a_look(&[click("Tuma"), done.clone()], 0));
+    assert!(!needs_a_look(&[click("Payment history"), done.clone()], 0));
     assert!(!needs_a_look(&[click("Play"), done.clone()], 0));
     assert!(!needs_a_look(&[step("note", serde_json::json!({})), done], 3));
 }

@@ -3,6 +3,7 @@ mod bot;
 mod search;
 mod agenda;
 mod ahead;
+mod commands;
 mod draw_tool;
 mod eyes;
 mod links;

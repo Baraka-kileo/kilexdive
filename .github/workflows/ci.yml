@@ -43,6 +43,9 @@ jobs:
           restore-keys: test-${{ matrix.part }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
       - name: Test
         run: cargo test --locked --no-fail-fast ${{ matrix.packages }}
+      - name: Speed
+        if: matrix.part == 'agent'
+        run: cargo test --locked -p buadive-agent --test dive2_loopback -- --nocapture --test-threads=1 commands_without steps_start warm_mini
       - name: Run Dive Arena replay gates
         if: matrix.part == 'app'
         run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
