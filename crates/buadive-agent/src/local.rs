@@ -850,6 +850,20 @@ fn last_request(goal: &str) -> &str {
     if before.split(|c: char| !c.is_alphanumeric()).any(|w| DOES.contains(&w)) { goal } else { &goal[at + 2..] }
 }
 
+/// What to move and where to, from "drag playing football to Sunday".
+pub(crate) fn drag_names(goal: &str) -> Option<(String, String)> {
+    let cmd = command(last_request(goal));
+    let rest = ["drag ", "move "].iter().find_map(|p| cmd.strip_prefix(p))?;
+    let (what, to) = rest.rsplit_once(" to ")?;
+    let plain = |s: &str| {
+        let s = s.trim().trim_start_matches(',').trim();
+        let s = ["the ", "my ", "this "].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s);
+        s.trim_end_matches([',', '.']).trim().to_string()
+    };
+    let (what, to) = (plain(what), plain(to));
+    (what.len() >= 3 && to.len() >= 3 && to.split_whitespace().count() <= 5).then_some((what, to))
+}
+
 /// "Show me the create button" names a control, unlike "show me how this works" or "show me my mail".
 fn shown_control(cmd: &str) -> Option<String> {
     let cmd = cmd.strip_prefix("a ").unwrap_or(cmd);
@@ -1160,6 +1174,17 @@ mod tests {
         }
         for goal in ["Go to settings", "Open liked songs and play one", "What is home"] {
             assert!(click_visible_button(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn a_drag_names_the_item_and_the_place() {
+        for goal in ["Can you drag, uh, playing football to Sunday?", "Drag playing football to Sunday.",
+            "Thanks. Move the playing football to Sunday"] {
+            assert_eq!(drag_names(goal), Some(("playing football".into(), "sunday".into())), "{goal}");
+        }
+        for goal in ["Drag it", "Go to Sunday", "What moved to Sunday"] {
+            assert_eq!(drag_names(goal), None, "{goal}");
         }
     }
 

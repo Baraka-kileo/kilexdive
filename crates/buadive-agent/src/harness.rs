@@ -1967,6 +1967,30 @@ impl AgentHarness {
                     turn_prompt.push_str(&mem_ctx);
                 }
             }
+            if input.is_final
+                && let Some((what, to)) = crate::local::drag_names(&input.text)
+                && let Some(snap) = last_snap.as_ref()
+            {
+                // The short list often leaves out the place to drop on, and the AI then measures pictures for it.
+                let mut places = String::new();
+                for name in [what, to] {
+                    let query = self.executor.uia.query_controls(snap.window.hwnd, Vec::new(), Some(name.clone()), 8);
+                    let Ok(Ok(found)) = tokio::time::timeout(Duration::from_millis(900), query).await else { continue };
+                    for n in found.iter().filter(|n| n.name.to_lowercase().contains(&name)) {
+                        let r = &n.rect;
+                        places.push_str(&format!("{} \"{}\" x={}..{} y={}..{}\n", n.role,
+                            n.name.chars().take(70).collect::<String>(), r.left, r.right, r.top, r.bottom));
+                    }
+                }
+                if !places.is_empty() {
+                    turn_prompt.push_str(&format!("[DRAG] Screen positions found for this drag:\n{places}Drag now from the middle of the item. For a column such as a day, use the middle of the column's x and keep the item's own y, unless a time is given. Several places can share a name: pick the one in the same grid as the item, not a small side calendar. No screenshot first.\n"));
+                }
+            }
+            if input.text.to_lowercase().contains("krillion")
+                || last_snap.as_ref().is_some_and(|s| s.window.title.to_lowercase().contains("krillion"))
+            {
+                turn_prompt.push_str(&format!("{}\n", crate::prompt::KRILLION));
+            }
             if crate::local::location_query(&input.text).is_some() {
                 turn_prompt.push_str("[LOCATE] Point out the requested file, control or text on the screen. If it is in the UI list, use note with its id now, without a screenshot. Only if it is not listed, take one screenshot and box it with annotate_screen. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
             }
