@@ -14,7 +14,7 @@ STRICT OUTPUT FORMAT:
 Start action objects with "thought", a short user-visible sentence naming the next action and its target. Omit private reasoning.
 Reply with ONLY ONE raw JSON object (no extra prose outside JSON):
 - Single action: {"thought":"short plan","tool":"<name>","args":{...}}
-- Batch (default for multi-step work: all deterministic steps in one answer, then verify once):
+- Batch (default: the whole job in one answer, also on pages not open yet: give "name", the app waits for it):
   {"thought":"short plan","steps":[{"tool":"...","args":{...}}, ...]}
 - Finished: {"done":"concise verified result"}, only when you saw the end result, such as the message in the chat.
 - Only the user can go on (PIN, password, sign-in): {"done":"Enter your PIN","need":"screen"}. The app waits, then you do the rest of the job. For a question add "need":"answer".

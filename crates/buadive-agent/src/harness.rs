@@ -2331,6 +2331,11 @@ impl AgentHarness {
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
             let mut last_streamed_sig: Option<String> = None;
+            // The screen this plan is made on. Its numbers mean nothing on a later screen.
+            let plan_snap = last_snap.clone();
+            // Steps run in order: once one has to wait for the whole plan, so do the ones after it.
+            let mut stream_open = true;
+            let mut stream_failed = false;
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
                 last_snap.as_ref().map_or(0, |s| s.window.hwnd),
             );
@@ -2369,10 +2374,18 @@ impl AgentHarness {
                     }
                     res = &mut turn_future => break Some(res),
                     Some(s_act) = stream_act_rx.recv(), if stream_enabled && pinned_hwnd.is_none() => {
-                        if s_act.is_consequential
-                            || !matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps")
+                        let early_click = !last_snap.as_ref().is_some_and(is_canvas_app_snap)
+                            && crate::ahead::may_start_early(
+                                &s_act.step, last_snap.as_ref(), !streamed_batch_reports.is_empty())
+                            && !needs_whole_sentence(
+                                &planned_for, std::slice::from_ref(&s_act.step), last_snap.as_ref());
+                        if !stream_open
+                            || s_act.is_consequential
+                            || !(early_click || matches!(
+                                s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab" | "list_apps"))
                             || stream_guard.should_hold_stream_step(&s_act.step)
                         {
+                            stream_open = false;
                             continue;
                         }
                         // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab!)
@@ -2419,7 +2432,7 @@ impl AgentHarness {
                                 )
                                 .with_tool(&s_act.step.tool, s_act.step.args.clone()),
                             );
-                            if let Ok(exec) = self
+                            let ran = self
                                 .executor
                                 .execute_observed(
                                     &s_act.step.tool,
@@ -2429,8 +2442,14 @@ impl AgentHarness {
                                     true,
                                     Some(self.hub.clone()),
                                 )
-                                .await
-                            {
+                                .await;
+                            if let Err(err) = &ran {
+                                stream_open = false;
+                                stream_failed = true;
+                                streamed_batch_reports.push(format!(
+                                    "- {} ERROR: {err:#}. The steps after it were not run.", s_act.step.tool));
+                            }
+                            if let Ok(exec) = ran {
                                 exec_total_ms += exec.duration_ms;
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;
@@ -3033,6 +3052,13 @@ impl AgentHarness {
                             continue;
                         }
                     }
+                    // The rest was planned for a screen that never came.
+                    if stream_failed {
+                        task_record.reopen(&ticked);
+                        plan_log.failed(&planned_for.text);
+                        last_action_report = streamed_batch_reports.join("\n");
+                        continue;
+                    }
                     if reviewing_paint {
                         let small_stroke_fix = steps.len() == 1
                             && steps[0].tool == "draw_strokes"
@@ -3180,7 +3206,9 @@ impl AgentHarness {
                     // scroll (<0.1ms), and Blender hotkey (~25ms) saves & restores the user's
                     // physical cursor immediately so the user keeps full independent cursor control!
                     let look_before_done = needs_a_look(&batch_steps, task_record.steps().1);
+                    let mut later_steps: std::collections::VecDeque<PlannedStep> = batch_steps.iter().skip(1).cloned().collect();
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
+                        let next_step = later_steps.pop_front();
                         // Never replay an action that already executed incrementally during streaming!
                         let step_seq = (idx + 1) as u64;
                         let step_key = ActionKey {
@@ -3191,6 +3219,7 @@ impl AgentHarness {
                         if exec_gate.already_executed(&step_key) {
                             continue;
                         }
+                        crate::ahead::settle_target(&mut planned, plan_snap.as_ref(), last_snap.as_ref());
                         if planned.tool != "done" {
                             let cur_win = last_snap.as_ref().map(|s| WindowBinding {
                                 hwnd: s.window.hwnd,
@@ -3535,23 +3564,6 @@ impl AgentHarness {
                             break;
                         }
 
-                        // If this is step 2+ of a batch and references an ID from pre_batch_snap,
-                        // enrich with its exact element name so re-lookup survives DOM shifts!
-                        if idx > 0 {
-                            if let (Some(pre), Some(obj)) = (&pre_batch_snap, planned.args.as_object_mut()) {
-                                if !obj.contains_key("name") {
-                                    if let Some(id_str) = obj.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()) {
-                                        if let Some(orig) = pre.find_node(Some(&id_str), None) {
-                                            if !orig.name.is_empty() {
-                                                obj.insert("name".into(), serde_json::Value::String(orig.name.clone()));
-                                                obj.remove("id");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
                         // A watch may resolve to different buttons on the final round.
                         // Bind only after the watch, never to an ID from before submission.
                         if planned.tool == "click" {
@@ -3655,9 +3667,25 @@ impl AgentHarness {
                         let observe_after = step_needs_observe[idx];
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom")
                             || crate::executor::waits_for_click(&planned.tool, &planned.args);
+                        let awaited = if idx > 0 {
+                            crate::ahead::waits_for(&planned, plan_snap.as_ref(), last_snap.as_ref())
+                        } else {
+                            None
+                        };
+                        // Looking again gives everything new numbers. Left empty if new words cut the wait
+                        // short, so that the screen is read again.
+                        let mut shown = if awaited.is_some() { last_snap.take() } else { None };
+                        let mut waited_ms = 0;
                         let exec_res = {
                             let exec_fut = async {
                                 let hub = self.hub.clone();
+                                if let Some(name) = &awaited {
+                                    let wait_started = Instant::now();
+                                    let there = self.executor.wait_for_control(name, &mut shown, pinned_hwnd).await;
+                                    waited_ms = wait_started.elapsed().as_millis() as u64;
+                                    there?;
+                                }
+                                let last_snap = if awaited.is_some() { &shown } else { &last_snap };
                                 match consent {
                                     Some(given) => self.executor.execute_asked(
                                         &planned.tool, &planned.args, last_snap.as_ref(), &cfg, hub, given).await,
@@ -3715,6 +3743,11 @@ impl AgentHarness {
                                 }
                             }
                         };
+                        if awaited.is_some() {
+                            last_snap = shown;
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                "Waited for a planned control", "").with_duration(waited_ms));
+                        }
                         let Some(exec_res) = exec_res else {
                             break;
                         };
@@ -3941,8 +3974,11 @@ impl AgentHarness {
                                             }
                                         }
                                     }
+                                    let expected = crate::plan_guard::StepExpectation::from_step(&planned).is_empty()
+                                        && !crate::plan_guard::has_browser_downloads_popup(&new_snap)
+                                        && crate::ahead::opened_the_next(next_step.as_ref(), &new_snap);
                                     last_snap = Some(new_snap);
-                                    if let crate::plan_guard::PlanStepVerdict::Halt { reason } = post_verdict {
+                                    if let crate::plan_guard::PlanStepVerdict::Halt { reason } = post_verdict && !expected {
                                         self.traces.push_event(
                                             &run_id,
                                             TraceEvent::new(

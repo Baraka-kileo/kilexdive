@@ -2,6 +2,7 @@ mod shapes;
 mod bot;
 mod search;
 mod agenda;
+mod ahead;
 mod eyes;
 mod local;
 mod reply;
