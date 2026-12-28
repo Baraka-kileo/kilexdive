@@ -155,7 +155,7 @@ pub(crate) fn chain(text: &str, one: impl Fn(&str) -> Option<Action>) -> Option<
     let parts: Vec<&str> = parts
         .into_iter()
         .map(|p| p.trim().trim_start_matches("and ").trim_start_matches("then ").trim())
-        .filter(|p| !p.is_empty())
+        .filter(|p| !matches!(*p, "" | "and" | "then"))
         .collect();
     if !(2..=MOST_CLAUSES).contains(&parts.len()) {
         return None;
