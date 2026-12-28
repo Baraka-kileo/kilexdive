@@ -133,6 +133,8 @@ pub fn build_som_candidates(snap: &UiSnapshot) -> Vec<SomCandidate> {
 #[derive(Default)]
 pub struct NumberOverlayStore {
     inner: Mutex<Option<(isize, Instant, Vec<SomCandidate>)>>,
+    /// The part of the screen in the picture that the planner saw last, and the size of that picture.
+    picture: Mutex<Option<([i32; 4], [u32; 2])>>,
 }
 
 impl NumberOverlayStore {
@@ -142,6 +144,46 @@ impl NumberOverlayStore {
 
     pub fn set(&self, hwnd: isize, items: Vec<SomCandidate>) {
         *self.inner.lock() = Some((hwnd, Instant::now() + NUMBER_OVERLAY_TTL, items));
+    }
+
+    pub fn set_picture(&self, shot: &buadive_cursor::ScreenshotResult) {
+        *self.picture.lock() = Some((
+            [shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height],
+            [shot.img_width.max(1), shot.img_height.max(1)],
+        ));
+    }
+
+    /// Turns `px`, a position in the last picture, into the `x` and `y` on the screen. Planners make
+    /// mistakes in this sum. `None` when there is no `px`.
+    pub fn with_screen_position(&self, args: &serde_json::Value) -> anyhow::Result<Option<serde_json::Value>> {
+        let Some(px) = args.get("px").filter(|v| !v.is_null()) else { return Ok(None) };
+        let at = |i: usize| px.get(i).and_then(|v| v.as_f64());
+        let (Some(ix), Some(iy)) = (at(0), at(1)) else {
+            return Ok(None);
+        };
+        // The example value, copied along with the id or name that is really meant.
+        let named = args.get("id").or_else(|| args.get("name")).is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+        if named && ((ix, iy) == (0., 0.) || self.picture.lock().is_none()) {
+            return Ok(None);
+        }
+        let Some(([left, top, width, height], [w, h])) = *self.picture.lock() else {
+            anyhow::bail!("There is no picture yet for px. Use an id, or take a screenshot first.");
+        };
+        anyhow::ensure!(
+            ix >= 0. && iy >= 0. && ix <= w as f64 && iy <= h as f64,
+            "px ({ix},{iy}) is outside the last picture, which is {w}x{h}."
+        );
+        let mut args = args.clone();
+        if let Some(map) = args.as_object_mut() {
+            map.remove("px");
+            // The middle of the picture's pixel, which stands for several on the screen.
+            let on_screen = |i: f64, from: i32, size: i32, of: u32| {
+                from + (((i + 0.5) * size as f64 / of as f64) as i32).min(size - 1)
+            };
+            map.insert("x".into(), on_screen(ix, left, width, w).into());
+            map.insert("y".into(), on_screen(iy, top, height, h).into());
+        }
+        Ok(Some(args))
     }
 
     pub fn clear(&self) {
@@ -174,6 +216,19 @@ impl NumberOverlayStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positions_in_a_picture_become_positions_on_the_screen() {
+        let store = NumberOverlayStore::new();
+        let args = serde_json::json!({"name": "Create", "px": [320, 90]});
+        assert!(store.with_screen_position(&serde_json::json!({"px": [320, 90]})).is_err(), "nothing was seen yet");
+        assert!(store.with_screen_position(&args).unwrap().is_none(), "the name is enough");
+        *store.picture.lock() = Some(([-1920, 100, 1920, 1080], [640, 360]));
+        let placed = store.with_screen_position(&args).unwrap().unwrap();
+        assert_eq!(placed, serde_json::json!({"name": "Create", "x": -1920 + 961, "y": 100 + 271}));
+        assert!(store.with_screen_position(&serde_json::json!({"px": [700, 90]})).is_err());
+        assert!(store.with_screen_position(&serde_json::json!({"x": 5, "y": 6})).unwrap().is_none());
+    }
 
     #[test]
     fn parses_digits_words_and_rejects_out_of_range_numbers() {

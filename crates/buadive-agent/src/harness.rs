@@ -945,9 +945,10 @@ impl AgentHarness {
                 let warm_kind = cfg.provider.clone();
                 let warm_model = cfg.model.clone();
                 let warm_effort = cfg.reasoning_effort;
+                let warm_prompt = build_turn_system_prompt(&cfg, &warm_model, warm_effort);
                 tokio::spawn(async move {
                     let _ = warm_providers
-                        .warm_up_session(warm_kind, &warm_model, warm_effort, system_prompt())
+                        .warm_up_session(warm_kind, &warm_model, warm_effort, &warm_prompt)
                         .await;
                 });
 
@@ -1853,7 +1854,7 @@ impl AgentHarness {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                 if let Some((img, note, detail)) =
-                    capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                    capture_visual_verify_frame(&self.executor.numbers, verify_passes, MAX_VISUAL_VERIFY_PASSES)
                 {
                     verification_frame = true;
                     auto_shot_note = format!("{}\n", note);
@@ -1900,11 +1901,12 @@ impl AgentHarness {
                             buadive_cursor::ScreenshotScope::Window
                         };
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
+                            self.executor.numbers.set_picture(&shot);
                             if is_paint_draw {
                                 paper = shot.blank_paper();
                             }
                             auto_shot_note = format!(
-                                "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. To click something seen only here: \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
                                 res.label(),
                                 shot.img_width,
                                 shot.img_height,
@@ -2768,7 +2770,7 @@ impl AgentHarness {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                         if let Some((img, note, detail)) =
-                            capture_visual_verify_frame(verify_passes, MAX_VISUAL_VERIFY_PASSES)
+                            capture_visual_verify_frame(&self.executor.numbers, verify_passes, MAX_VISUAL_VERIFY_PASSES)
                         {
                             pending_images.clear();
                             pending_images.push(img);
@@ -2834,6 +2836,7 @@ impl AgentHarness {
                             &[],
                             &cands,
                         ) {
+                            self.executor.numbers.set_picture(&shot);
                             let legend = if !applied.is_empty() {
                                 if let Some(ref s) = last_snap {
                                     self.executor.numbers.set(s.window.hwnd, applied.clone());
@@ -2848,7 +2851,7 @@ impl AgentHarness {
                                 base64_data: shot.base64_data,
                             });
                             recovery_note = format!(
-                                "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or exact coordinates!",
+                                "[VISUAL CHECK BEFORE CLAIMING MISSING]: You claimed a requested document or control was not on screen without checking the live pixels. Inspect this 360p screenshot ({}x{}, origin=({},{}), orig={}x{}) and the refreshed 160-node DOM{}. If the item IS visible on screen, click/download it now using its UIA id, Set-of-Mark number, or its place in this picture as \"px\":[ix,iy]!",
                                 shot.img_width,
                                 shot.img_height,
                                 shot.orig_left,
@@ -3345,6 +3348,7 @@ impl AgentHarness {
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                                 if let Some((img, note, detail)) = capture_visual_verify_frame(
+                                    &self.executor.numbers,
                                     verify_passes,
                                     MAX_VISUAL_VERIFY_PASSES,
                                 ) {
@@ -4555,6 +4559,7 @@ fn is_visual_creation_batch(
 }
 
 fn capture_visual_verify_frame(
+    seen: &crate::numbers::NumberOverlayStore,
     pass: usize,
     max_passes: usize,
 ) -> Option<(ChatImage, String, String)> {
@@ -4564,6 +4569,7 @@ fn capture_visual_verify_frame(
         &[],
     )
     .ok()?;
+    seen.set_picture(&shot);
     let kb = (shot.size_bytes + 512) / 1024;
     let max_x = shot.orig_left + shot.orig_width as i32;
     let max_y = shot.orig_top + shot.orig_height as i32;
@@ -5257,7 +5263,7 @@ pub(crate) fn mentions_problem(summary: &str) -> bool {
     })
 }
 
-fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
+pub fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
         .build_system_prompt(system_prompt());
     if cfg.shows_answers_on_screen() {

@@ -69,6 +69,17 @@ fn command(goal: &str) -> String {
             "would you",
             "please",
             "just",
+            "mm-hmm",
+            "mm",
+            "hmm",
+            "we",
+            "let me",
+            "let us",
+            "let's",
+            "help me",
+            "i want to",
+            "i want you to",
+            "i need you to",
         ] {
             if let Some(after) = rest.strip_prefix(prefix) {
                 if after.starts_with([' ', ',', '?', '.', '!']) {
@@ -1181,6 +1192,14 @@ pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_words_before_a_command_do_not_need_the_ai() {
+        for said in ["We open YouTube.", "Let me open YouTube", "Mm-hmm, okay, can you help me open YouTube?", "I want you to open YouTube"] {
+            assert_eq!(command(said), "open youtube", "{said}");
+        }
+        assert_eq!(command("Weather in Dodoma"), "weather in dodoma");
+    }
     #[test]
     fn location_questions_highlight_one_visible_match_without_opening_it() {
         let make = |name: &str, top| serde_json::from_value::<buadive_uia::UiNode>(json!({

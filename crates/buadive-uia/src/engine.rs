@@ -46,6 +46,11 @@ enum UiaCommand {
         most: usize,
         reply: oneshot::Sender<Result<String>>,
     },
+    ControlsAt {
+        hwnd: isize,
+        at: (i32, i32),
+        reply: oneshot::Sender<Result<Vec<UiNode>>>,
+    },
     QueryRegion {
         hwnd: isize,
         region: Rect,
@@ -159,6 +164,9 @@ impl UiaEngine {
                         }
                         UiaCommand::PageText { hwnd, most, reply } => {
                             let _ = reply.send(backend.page_text(hwnd, most));
+                        }
+                        UiaCommand::ControlsAt { hwnd, at, reply } => {
+                            let _ = reply.send(backend.controls_at(hwnd, at));
                         }
                         UiaCommand::QueryRegion { hwnd, region, limit, reply } => {
                             let _ = reply.send(backend.query_region(hwnd, region, limit));
@@ -280,6 +288,16 @@ impl UiaEngine {
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "query_controls", Duration::from_millis(2500)).await
+    }
+
+    /// The controls under a point and just beside it. Far quicker than `query_region`, since it asks for
+    /// these points only and not for the whole window.
+    pub async fn controls_at(&self, hwnd: isize, at: (i32, i32)) -> Result<Vec<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ControlsAt { hwnd, at, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "controls_at", Duration::from_millis(600)).await
     }
 
     /// The whole text of the page or document in a window, also what is scrolled out of sight.

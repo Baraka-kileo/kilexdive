@@ -783,9 +783,10 @@ impl CompanionState {
         let kind = self.cfg_snapshot.provider.clone();
         let model = self.cfg_snapshot.model.clone();
         let effort = self.cfg_snapshot.reasoning_effort;
+        let prompt = buadive_agent::build_turn_system_prompt(&self.cfg_snapshot, &model, effort);
         deps.runtime.spawn(async move {
             let _ = providers
-                .warm_up_session(kind, &model, effort, buadive_agent::system_prompt())
+                .warm_up_session(kind, &model, effort, &prompt)
                 .await;
         });
     }

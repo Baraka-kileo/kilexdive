@@ -145,6 +145,41 @@ impl Backend {
         query_controls_targeted(&self.automation, &self.cache_req, h, roles, name_hint, limit, &mut self.element_cache)
     }
 
+    pub fn controls_at(&mut self, hwnd: isize, (x, y): (i32, i32)) -> Result<Vec<UiNode>> {
+        let h = or_foreground(hwnd);
+        let win_rect = window_info_from_hwnd(h, false).rect;
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut owner)) };
+        let mut out: Vec<UiNode> = Vec::new();
+        for (dx, dy) in [(0, 0), (0, 12), (0, -12), (12, 0), (-12, 0)] {
+            let point = windows::Win32::Foundation::POINT { x: x + dx, y: y + dy };
+            unsafe {
+                let Ok(mut elem) = self.automation.ElementFromPointBuildCache(point, &self.cache_req) else { continue };
+                // A notification of another app may lie on top.
+                if elem.CurrentProcessId().is_ok_and(|p| p as u32 != owner) {
+                    continue;
+                }
+                let walker = self.automation.ControlViewWalker()?;
+                // The words and picture inside a button are found first, the button is around them.
+                for _ in 0..6 {
+                    if let Some((mut node, rect)) = extract_node(&elem, 1, &win_rect)
+                        && matches!(node.role.as_str(), "btn" | "link" | "tab" | "menu" | "item" | "chk" | "rad")
+                    {
+                        if !out.iter().any(|n| n.rect == rect) {
+                            node.id = format!("p{}", out.len() + 1);
+                            self.element_cache.insert(node.id.clone(), (elem, rect));
+                            out.push(node);
+                        }
+                        break;
+                    }
+                    let Ok(parent) = walker.GetParentElementBuildCache(&elem, &self.cache_req) else { break };
+                    elem = parent;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn page_text(&mut self, hwnd: isize, most: usize) -> Result<String> {
         let h = or_foreground(hwnd);
         unsafe {

@@ -159,6 +159,8 @@ impl ToolExecutor {
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
         let started = Instant::now();
+        let placed = self.numbers.with_screen_position(args)?;
+        let args = placed.as_ref().unwrap_or(args);
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
@@ -697,11 +699,23 @@ impl ToolExecutor {
                 // A position read from a small picture is often a few pixels off and hits the button beside
                 // it. With a name, the real control near that position is used instead.
                 let mut seen_near = None;
-                if let (None, Some(name), Some(at)) = (id, name, explicit_xy) {
-                    let roles = ["btn", "link", "tab", "menu", "item", "chk"].map(String::from).to_vec();
-                    let query = self.uia.query_controls(window, roles, Some(name.to_string()), 12);
-                    if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_millis(600), query).await {
-                        seen_near = nearest_named(found, name, at);
+                if let (None, Some(at)) = (id, explicit_xy) {
+                    let under = self.uia.controls_at(window, at).await.unwrap_or_default();
+                    seen_near = under.iter().find(|n| name.is_some_and(|name| alike(&n.name, name))).cloned();
+                    if let (None, Some(name)) = (&seen_near, name) {
+                        let roles = ["btn", "link", "tab", "menu", "item", "chk"].map(String::from).to_vec();
+                        let query = self.uia.query_controls(window, roles, Some(name.to_string()), 12);
+                        if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_millis(600), query).await {
+                            seen_near = nearest_named(found, name, at);
+                        }
+                    }
+                    if seen_near.is_none() {
+                        seen_near = small_control_at(under, at, name.is_some());
+                        if let (Some(node), Some(name)) = (&seen_near, name)
+                            && buadive_providers::is_consequential_step("click", &serde_json::json!({"name": node.name}))
+                        {
+                            return Err(anyhow!("At that place is \"{}\", not \"{name}\". Nothing was clicked. Use the id of the right control.", node.name));
+                        }
                     }
                 }
                 let mut matched_node: Option<&UiNode> = seen_near
@@ -731,7 +745,27 @@ impl ToolExecutor {
                     });
                 summary = format!("Clicking \"{}\"", short_label(&target_label, 20));
 
-                let coords = matched_node.map(|n| n.center()).or(explicit_xy);
+                // Checked before the pointer moves, so that it goes where the click will be.
+                let live_center = match matched_node {
+                    Some(node) if node.is_protected => {
+                        return Err(anyhow!("Blocked: '{}' is a protected password field", node.name));
+                    }
+                    Some(node) => {
+                        let center = match self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await {
+                            Ok(buadive_uia::TargetVerification::Matched { center }) => center,
+                            Ok(buadive_uia::TargetVerification::StaleTarget { reason }) => {
+                                return Err(anyhow!("stale_target: {reason}; refresh controls before clicking"));
+                            }
+                            Ok(buadive_uia::TargetVerification::ProtectedField { name }) => {
+                                return Err(anyhow!("Blocked: '{name}' is a protected password field"));
+                            }
+                            Ok(buadive_uia::TargetVerification::NotCached) | Err(_) => node.center(),
+                        };
+                        Some(middle_in_view(center, node.rect, last_snap.map(|s| s.window.rect)))
+                    }
+                    None => None,
+                };
+                let coords = live_center.or(explicit_xy);
                 if let Some((cx, cy)) = coords {
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
@@ -754,38 +788,7 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else if let Some(node) = matched_node {
-                    if node.is_protected {
-                        return Err(anyhow!(
-                            "Blocked: '{}' is a protected password field",
-                            node.name
-                        ));
-                    }
-                    // DIVE3 §3.1: Re-verify live UIA properties right before clicking so
-                    // moving/reordering lists or morphed destructive labels abort safely.
-                    let mut live_center = node.center();
-                    if let Ok(ver) = self
-                        .uia
-                        .verify_target(&node.id, &node.role, &node.name, node.rect)
-                        .await
-                    {
-                        match ver {
-                            buadive_uia::TargetVerification::Matched { center } => {
-                                live_center = center;
-                            }
-                            buadive_uia::TargetVerification::StaleTarget { reason } => {
-                                return Err(anyhow!(
-                                    "stale_target: {reason}; refresh controls before clicking"
-                                ));
-                            }
-                            buadive_uia::TargetVerification::ProtectedField { name } => {
-                                return Err(anyhow!(
-                                    "Blocked: '{}' is a protected password field",
-                                    name
-                                ));
-                            }
-                            buadive_uia::TargetVerification::NotCached => {}
-                        }
-                    }
+                    let live_center = live_center.unwrap_or_else(|| node.center());
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
@@ -859,7 +862,12 @@ impl ToolExecutor {
                             node.name
                         ));
                     }
-                    let (cx, cy) = node.center();
+                    // The page may have moved since it was read.
+                    let center = match self.uia.verify_target(&node.id, &node.role, "", node.rect).await {
+                        Ok(buadive_uia::TargetVerification::Matched { center }) => center,
+                        _ => node.center(),
+                    };
+                    let (cx, cy) = middle_in_view(center, node.rect, last_snap.map(|s| s.window.rect));
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
                             let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false)
@@ -1526,6 +1534,9 @@ impl ToolExecutor {
                     max_width,
                 )?;
                 let shot = res.screenshot;
+                if attach {
+                    self.numbers.set_picture(&shot);
+                }
                 summary = format!(
                     "Snippet {}x{}{}",
                     shot.orig_width,
@@ -1540,7 +1551,7 @@ impl ToolExecutor {
                     extra.push(format!("Saved PNG to {p}."));
                 }
                 output = format!(
-                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click a visual pixel (ix,iy) in this snippet: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
+                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -1936,6 +1947,7 @@ impl ToolExecutor {
                 } else {
                     String::new()
                 };
+                self.numbers.set_picture(&shot);
                 summary = format!(
                     "Captured {} {} ({}KB)",
                     shot.resolution,
@@ -1943,7 +1955,7 @@ impl ToolExecutor {
                     (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click a visual pixel (ix,iy) in this image, convert to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -2716,8 +2728,47 @@ fn nearest_named(nodes: Vec<UiNode>, name: &str, (x, y): (i32, i32)) -> Option<U
     };
     nodes
         .into_iter()
-        .filter(|n| n.name.trim().to_lowercase() == name && !n.rect.is_empty() && far(n) <= 220)
-        .min_by_key(|n| far(n))
+        .filter(|n| alike(&n.name, &name) && !n.rect.is_empty() && far(n) <= 220)
+        // An exact name goes before one that only contains the words.
+        .min_by_key(|n| (n.name.trim().to_lowercase() != name, far(n)))
+}
+
+/// Whether two names are the same control. A page adds to the visible words, as in "Shape of You
+/// 4 minutes, 24 seconds", and a planner adds what it sees, as in "Create button".
+fn alike(real: &str, asked: &str) -> bool {
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && !matches!(*w, "button" | "icon" | "link" | "tab" | "the"))
+            .map(String::from).collect()
+    };
+    let (real, asked) = (words(real), words(asked));
+    !real.is_empty() && !asked.is_empty() && (real.starts_with(&asked) || asked == real)
+}
+
+/// The control that a position read from a picture was meant for: the one under it, or the only one just
+/// beside it when a named control was meant. A big one is left alone: the place inside it may matter.
+fn small_control_at(nodes: Vec<UiNode>, (x, y): (i32, i32), beside: bool) -> Option<UiNode> {
+    let small = |n: &&UiNode| n.rect.width() <= 420 && n.rect.height() <= 160;
+    let under = |n: &&UiNode| x >= n.rect.left && x < n.rect.right && y >= n.rect.top && y < n.rect.bottom;
+    if let Some(node) = nodes.iter().filter(under).min_by_key(|n| n.rect.area()) {
+        return Some(node).filter(small).cloned();
+    }
+    match nodes.as_slice() {
+        [only] if beside => Some(only).filter(small).cloned(),
+        _ => None,
+    }
+}
+
+/// The middle of the part of a control that is inside its window. A card that is half scrolled away has
+/// its own middle at the edge or outside.
+fn middle_in_view((cx, cy): (i32, i32), rect: buadive_uia::Rect, window: Option<buadive_uia::Rect>) -> (i32, i32) {
+    let Some(window) = window.filter(|w| !w.is_empty()) else { return (cx, cy) };
+    let along = |c: i32, size: i32, from: i32, to: i32| {
+        let (a, b) = ((c - size / 2).max(from), (c + size / 2).min(to));
+        // A menu may lie wholly outside its window.
+        if a < b { (a + b) / 2 } else { c }
+    };
+    (along(cx, rect.width(), window.left, window.right), along(cy, rect.height(), window.top, window.bottom))
 }
 
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
@@ -3967,6 +4018,16 @@ mod tests {
             "rect": {"left": left, "top": 80, "right": left + 40, "bottom": 120}
         })).unwrap();
         let all = || vec![make("q1", "Search", 900), make("q2", "Create", 950), make("q3", "Create", 100)];
+        assert_eq!(small_control_at(all(), (905, 84), false).unwrap().id, "q1", "the top of a button means the button");
+        assert!(small_control_at(all(), (945, 100), true).is_none(), "between two buttons");
+        assert_eq!(small_control_at(vec![make("q1", "Search", 900)], (945, 100), true).unwrap().id, "q1");
+        assert!(alike("Shape of You (Official Music Video) 4 minutes, 24 seconds", "Shape of You (Official Music Video)"));
+        let place = |left, top, right, bottom| buadive_uia::Rect { left, top, right, bottom };
+        let window = Some(place(0, 0, 1000, 700));
+        assert_eq!(middle_in_view((300, 100), place(200, 80, 400, 120), window), (300, 100));
+        assert_eq!(middle_in_view((300, 700), place(200, 600, 400, 800), window), (300, 650), "half below the edge");
+        assert_eq!(middle_in_view((1200, 100), place(1100, 80, 1300, 120), window), (1200, 100), "a menu outside");
+        assert!(alike("Create", "Create button") && !alike("Create post", "Create a video") && !alike("", "Create"));
         assert_eq!(nearest_named(all(), "create", (920, 100)).unwrap().id, "q2");
         assert!(nearest_named(all(), "Create", (500, 600)).is_none());
         assert!(nearest_named(all(), "Notifications", (920, 100)).is_none());

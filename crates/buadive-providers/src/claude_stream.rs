@@ -52,12 +52,26 @@ impl LiveClaudeProcess {
         account: Option<uuid::Uuid>,
         model: &str,
         effort: ReasoningEffort,
+        system_prompt: &str,
         use_env: bool,
     ) -> Result<Self> {
         let cwd = std::env::temp_dir().join("buadive-claude-cwd");
         let _ = std::fs::create_dir_all(&cwd);
 
-        let args = build_claude_stream_args(model, effort);
+        // Too long for a command line. Its name follows from its content, so two processes that
+        // start together never disturb each other's file.
+        let file = (!system_prompt.is_empty()).then(|| {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            system_prompt.hash(&mut hash);
+            cwd.join(format!("instructions-{:016x}.txt", hash.finish()))
+        });
+        if let Some(file) = &file
+            && std::fs::read_to_string(file).ok().as_deref() != Some(system_prompt)
+        {
+            std::fs::write(file, system_prompt).context("could not write the instructions for Claude")?;
+        }
+        let args = build_claude_stream_args(model, effort, file.as_deref());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut cmd = spawn_cli_command(exe, &arg_refs);
         cmd.current_dir(&cwd)
@@ -145,7 +159,7 @@ impl LiveClaudeProcess {
             active_turn,
             child: Arc::new(Mutex::new(Some(child))),
             turns_sent: 0,
-            last_system_prompt: String::new(),
+            last_system_prompt: system_prompt.to_string(),
         })
     }
 
@@ -219,12 +233,14 @@ impl WarmClaudeClient {
 
     /// Pre-spawns a warm standby `claude -p --input-format stream-json` process while idle so
     /// the next command starts with 0ms process startup latency!
-    pub async fn prewarm_session(&self, model: &str, effort: ReasoningEffort) -> Result<()> {
+    pub async fn prewarm_session(&self, model: &str, effort: ReasoningEffort, system_prompt: &str) -> Result<()> {
         let clean_model = model.trim();
         {
             let guard = self.standby.lock().await;
             if let Some(ref proc) = *guard {
-                if proc.model == clean_model && proc.effort == effort && proc.is_alive().await {
+                if proc.model == clean_model && proc.effort == effort
+                    && proc.last_system_prompt == system_prompt && proc.is_alive().await
+                {
                     return Ok(());
                 }
             }
@@ -234,6 +250,7 @@ impl WarmClaudeClient {
             self.account,
             clean_model,
             effort,
+            system_prompt,
             self.use_env,
         )
         .await?;
@@ -271,12 +288,11 @@ impl WarmClaudeClient {
             earlier
         };
 
-        let mut proc = self.take_or_spawn_active(clean_model, req.effort, req.new_session).await?;
+        let mut proc = self.take_or_spawn_active(clean_model, req.effort, req.new_session, &req.system_prompt).await?;
 
-        // Include full SYSTEM_PROMPT once on turn 1 (or if system_prompt switched mid-session),
-        // then omit on follow-up turns so Claude reuses its persistent KV-cached conversation!
-        let include_sys = !req.system_prompt.is_empty()
-            && (proc.turns_sent == 0 || proc.last_system_prompt != req.system_prompt);
+        // The process was started with its instructions, apart from the user's words, so that every
+        // later process reuses them from the cache. They are sent again only when they changed.
+        let include_sys = !req.system_prompt.is_empty() && proc.last_system_prompt != req.system_prompt;
         let mut prompt_text = String::new();
         if include_sys {
             prompt_text.push_str(&req.system_prompt);
@@ -398,6 +414,7 @@ impl WarmClaudeClient {
         model: &str,
         effort: ReasoningEffort,
         new_session: bool,
+        system_prompt: &str,
     ) -> Result<LiveClaudeProcess> {
         let existing = self.active.lock().await.take();
         if let Some(proc) = existing {
@@ -420,13 +437,13 @@ impl WarmClaudeClient {
             proc.shutdown().await;
         }
 
-        LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, self.use_env).await
+        LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, system_prompt, self.use_env).await
     }
 
-    /// Stops the answer in progress, and gives the model that a fresh process should be ready for.
-    pub async fn cancel_active_turn(&self) -> Option<(String, ReasoningEffort)> {
+    /// Stops the answer in progress, and gives the model and instructions that a fresh process should be ready for.
+    pub async fn cancel_active_turn(&self) -> Option<(String, ReasoningEffort, String)> {
         let proc = self.active.lock().await.take()?;
-        let ran = (proc.model.clone(), proc.effort);
+        let ran = (proc.model.clone(), proc.effort, proc.last_system_prompt.clone());
         tokio::spawn(async move {
             proc.shutdown().await;
         });
@@ -457,7 +474,11 @@ fn earlier_turns_block(turns: &[PastTurn]) -> String {
     block
 }
 
-pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> Vec<String> {
+pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort, instructions: Option<&Path>) -> Vec<String> {
+    let (flag, value) = match instructions {
+        Some(file) => ("--system-prompt-file", file.display().to_string()),
+        None => ("--system-prompt", compact_base_prompt()),
+    };
     let mut args = vec![
         "-p".to_string(),
         "--input-format".into(),
@@ -474,8 +495,8 @@ pub(crate) fn build_claude_stream_args(model: &str, effort: ReasoningEffort) -> 
         // The user's own hooks and settings would run on every step. Signing in does not need them.
         "--setting-sources".into(),
         "".into(),
-        "--system-prompt".into(),
-        compact_base_prompt(),
+        flag.into(),
+        value,
         "--effort".into(),
         effort.as_str().into(),
     ];
@@ -595,7 +616,7 @@ mod tests {
 
     #[test]
     fn builds_stream_json_args_and_multimodal_user_messages() {
-        let args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::XHigh);
+        let args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::XHigh, None);
         assert!(args.contains(&"--input-format".to_string()));
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         assert!(args.contains(&"--disable-slash-commands".to_string()));
@@ -629,6 +650,7 @@ mod tests {
         std::fs::write(
             &py_script,
             r#"import sys, json, os
+given = open(sys.argv[sys.argv.index("--system-prompt-file") + 1], encoding="utf-8").read()
 turn = 0
 for line in sys.stdin:
     line = line.strip()
@@ -639,7 +661,7 @@ for line in sys.stdin:
     blocks = msg["message"]["content"]
     has_img = any(b.get("type") == "image" for b in blocks)
     txt = next((b.get("text", "") for b in blocks if b.get("type") == "text"), "")
-    has_sys = "SYS_CONTRACT" in txt
+    has_sys = given == "SYS_CONTRACT" and "SYS_CONTRACT" not in txt
     print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":f"t{turn}"}}}), flush=True)
     out = json.dumps({"done": f"pid={os.getpid()} turn={turn} img={has_img} sys={has_sys}"})
     print(json.dumps({"type":"stream_event","event":{"delta":{"type":"text_delta","text":out}}}), flush=True)
@@ -650,7 +672,7 @@ for line in sys.stdin:
         let client = WarmClaudeClient::for_test_exe(python_shim(&py_script));
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        // Turn 1: sends SYS_CONTRACT + image
+        // Turn 1: the instructions come with the process, apart from the words. Sends an image.
         let r1 = client
             .send_turn(
                 &TurnRequest {
@@ -690,7 +712,7 @@ for line in sys.stdin:
             .unwrap();
         assert!(r2.raw_text.contains("turn=2"), "r2={}", r2.raw_text);
         assert!(r2.raw_text.contains("img=False"), "r2={}", r2.raw_text);
-        assert!(r2.raw_text.contains("sys=False"), "r2={}", r2.raw_text);
+        assert!(r2.raw_text.contains("sys=True"), "r2={}", r2.raw_text);
         assert_eq!(r2.thoughts, "t2");
         assert!(client.has_answered("claude-sonnet-5-6", ReasoningEffort::Low).await);
         assert!(!client.has_answered("claude-haiku-5-5", ReasoningEffort::Low).await);
@@ -748,7 +770,7 @@ for line in sys.stdin:
         client.cancel_active_turn().await;
 
         let r = client.send_turn(&request("write to Ann", false), None).await.unwrap().raw_text;
-        assert!(r.contains("SYS_CONTRACT"), "{r}");
+        assert!(!r.contains("SYS_CONTRACT"), "the new process already has them: {r}");
         assert!(r.contains("open mail") && r.contains("REPLY<"), "{r}");
         assert!(r.contains("write to Bob"), "{r}");
         assert!(r.ends_with("CURRENT:write to Ann>"), "{r}");

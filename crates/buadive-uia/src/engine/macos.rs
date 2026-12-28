@@ -685,6 +685,10 @@ impl Backend {
         Ok(self.bind("q", found, limit))
     }
 
+    pub fn controls_at(&mut self, hwnd: isize, (x, y): (i32, i32)) -> Result<Vec<UiNode>> {
+        self.query_region(hwnd, Rect { left: x - 12, top: y - 12, right: x + 12, bottom: y + 12 }, 5)
+    }
+
     pub fn page_text(&mut self, _hwnd: isize, _most: usize) -> Result<String> {
         Err(anyhow!("Reading a whole page at once is not available on macOS yet"))
     }

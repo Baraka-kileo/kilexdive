@@ -429,13 +429,15 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
     let providers_warm = providers.for_account(warm_cfg.account_id(&warm_cfg.provider));
+    // The same words as a request sends, or the ready process would be sent them all again.
+    let warm_prompt = buadive_agent::build_turn_system_prompt(&warm_cfg, &warm_cfg.model, warm_cfg.reasoning_effort);
     rt.spawn(async move {
         if let Err(e) = providers_warm
             .warm_up_session(
                 warm_cfg.provider.clone(),
                 &warm_cfg.model,
                 warm_cfg.reasoning_effort,
-                buadive_agent::system_prompt(),
+                &warm_prompt,
             )
             .await
         {
