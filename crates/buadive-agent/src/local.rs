@@ -990,9 +990,25 @@ pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<Loca
     })
 }
 
-/// "Notify" is close enough to "Notifications", and "message" to "Messaging". Only for single words.
+/// Whether two names differ by one letter at most, as "like songs" and "liked songs" do.
+fn one_letter_off(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    match a.len().cmp(&b.len()) {
+        std::cmp::Ordering::Equal => a.get(1..).unwrap_or_default() == b.get(1..).unwrap_or_default(),
+        std::cmp::Ordering::Less => a == &b[1..],
+        std::cmp::Ordering::Greater => &a[1..] == b,
+    }
+}
+
+/// "Notify" is close enough to "Notifications", and "message" to "Messaging". Longer names may be
+/// misheard by one letter.
 fn nearly_names(name: &str, target: &str) -> bool {
     let name = name.trim().to_lowercase();
+    if target.contains(' ') {
+        return target.chars().count() >= 8 && one_letter_off(&name, target);
+    }
     let word = name.split([' ', ',']).next().unwrap_or("");
     let same = word.chars().zip(target.chars()).take_while(|(a, b)| a == b).count();
     let size = target.chars().count();
@@ -1194,10 +1210,10 @@ mod tests {
         snap.nodes.push(make("e3", "Liked Songs", 70));
         snap.nodes.push(make("e4", "Settings and privacy", 100));
         for (goal, id) in [("Uh, go home.", "e1"), ("I'll go home.", "e1"), ("Go to my notifications", "e2"),
-            ("Open liked songs", "e3"), ("Click notify", "e2"), ("Can you open on my notifications?", "e2")] {
+            ("Open liked songs", "e3"), ("Click notify", "e2"), ("Go to my like songs", "e3"), ("Can you open on my notifications?", "e2")] {
             assert_eq!(click_visible_button(goal, &snap).unwrap().args["id"], id, "{goal}");
         }
-        for goal in ["Go to settings", "Open liked songs and play one", "What is home", "Click note"] {
+        for goal in ["Go to settings", "Open liked songs and play one", "What is home", "Click note", "Open like song"] {
             assert!(click_visible_button(goal, &snap).is_none(), "{goal}");
         }
     }
