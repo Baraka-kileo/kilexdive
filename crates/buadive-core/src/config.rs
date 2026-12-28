@@ -573,6 +573,9 @@ pub struct AppConfig {
     /// Bigger letters in answers on the screen
     #[serde(default)]
     pub large_answers: bool,
+    /// How big the pointer is: 0 small, 1 normal, 2 large
+    #[serde(default = "default_pointer_size")]
+    pub pointer_size: u8,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -619,6 +622,7 @@ impl Default for AppConfig {
             answers_on_screen: true,
             accent: default_accent(),
             large_answers: false,
+            pointer_size: default_pointer_size(),
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -630,6 +634,10 @@ impl Default for AppConfig {
             byok: ByokConfig::default(),
         }
     }
+}
+
+fn default_pointer_size() -> u8 {
+    1
 }
 
 fn default_accent() -> String {
@@ -879,6 +887,7 @@ mod tests {
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
+        assert!(fields.remove("pointer_size").is_some());
         assert!(fields["voice"].as_object_mut().unwrap().remove("speaking_rate").is_some());
         // The old notch had a style of its own, which is gone.
         fields.insert("notch_mode".into(), "detailed".into());
@@ -886,7 +895,7 @@ mod tests {
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
         assert!(cfg.answers_on_screen);
-        assert!(cfg.accent == "Pink" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
+        assert!(cfg.pointer_size == 1 && cfg.accent == "Pink" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);

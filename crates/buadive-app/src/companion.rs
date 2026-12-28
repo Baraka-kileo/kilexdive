@@ -2686,6 +2686,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(choice_row(
+                "Pointer size", "How big the pointer is.",
+                SegmentedControl::new(&["Small", "Normal", "Large"], Some(usize::from(s.cfg_snapshot.pointer_size.min(2))))
+                    .key("seg-pointer-size")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.pointer_size = idx as u8;
+                        s.commit_config(true);
+                    })
+                    .build(k),
+            ))
             .child(toggle_row(
                 "Hide the notch",
                 "Takes the black bar at the top away. Shortcuts and Esc still work.",

@@ -21,6 +21,7 @@ pub static ACCENTS: [Accent; 5] = [
 
 static CHOSEN: AtomicUsize = AtomicUsize::new(0);
 static LARGE: AtomicBool = AtomicBool::new(false);
+static POINTER: AtomicUsize = AtomicUsize::new(1);
 
 /// Which of `ACCENTS` has this name. Pink if none has.
 pub fn accent_index(name: &str) -> usize {
@@ -31,6 +32,15 @@ pub fn accent_index(name: &str) -> usize {
 pub fn set_look(accent: &str, large_text: bool) {
     CHOSEN.store(accent_index(accent), Ordering::Relaxed);
     LARGE.store(large_text, Ordering::Relaxed);
+}
+
+/// 0 small, 1 normal, 2 large. Used from the next frame on.
+pub fn set_pointer_size(size: u8) {
+    POINTER.store(usize::from(size.min(2)), Ordering::Relaxed);
+}
+
+pub(crate) fn pointer_scale() -> f32 {
+    [0.75, 1., 1.6][POINTER.load(Ordering::Relaxed)]
 }
 
 pub fn accent() -> &'static Accent {

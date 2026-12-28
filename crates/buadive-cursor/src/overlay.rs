@@ -626,7 +626,7 @@ fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32)
 
 /// Draws the pointer with its trail and ring. Returns the screen position of the picture.
 fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixmap)> {
-    let margin = 46. * unit;
+    let margin = 46. * unit * crate::style::pointer_scale().max(1.);
     let points = p.trail.iter().copied().chain([p.at]).chain(p.ring.map(|r| r.1));
     let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for (x, y) in points {
@@ -661,7 +661,7 @@ fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixm
     let age = (now.saturating_duration_since(p.shaped).as_secs_f32() / 0.2).min(1.);
     let pop = 1. + 2.2 * (age - 1.).powi(3) + 1.2 * (age - 1.).powi(2);
     let tilt = if matches!(p.shape, Shape::Arrow | Shape::Hand) { (p.speed.0 / unit * 7.).clamp(-16., 16.) } else { 0. };
-    let size = SIZE * p.press * pop.max(0.3) * unit;
+    let size = SIZE * crate::style::pointer_scale() * p.press * pop.max(0.3) * unit;
     let place = Transform::from_scale(size, size)
         .post_concat(Transform::from_rotate(tilt))
         .post_translate(p.at.0 - left, p.at.1 - top);
