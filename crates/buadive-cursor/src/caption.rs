@@ -1,25 +1,42 @@
-//! Answers written straight onto the screen, without a panel behind them.
-use crate::placement::{block, Bounds, CELL, NOTCH, ScreenMap};
-use crate::panel::{escape_down, main_scale, monitor_at, pump_messages, unit_at, Panel};
+//! Answers on the screen: one card at the side of the display the user is working on.
+use crate::panel::{active_monitor, animations_on, density_at, escape_down, pump_messages, unit_at, Panel};
+use crate::placement::{block, Bounds, CELL, ScreenMap};
 use crate::screenshot::capture_without;
-use crate::typography::{draw_outlined, inter, measure_text};
-use fontdue::Font;
+use crate::typography::{draw_text_at, inter, measure_text};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
 
 const TITLE: &str = "BUA Dive Answer";
-const SIZE: f32 = 18.;
-const LINE: f32 = 25.;
-/// Column widths to try. Narrow ones fit beside a page.
-const WIDTHS: [f32; 3] = [400., 320., 250.];
-const MAX_LINES: usize = 20;
-/// Lines set aside while the length of an answer is still unknown, if there is space for them.
-const ROOMS: [usize; 2] = [9, 4];
-const EDGE: f32 = 6.;
-const FADE: f32 = 0.25;
-/// Pause between words.
-const PACE: Duration = Duration::from_millis(40);
+const SIZE: f32 = 16.;
+const LINE: f32 = 24.;
+/// Widest line of text. Short answers get a narrower card.
+const WIDTH: f32 = 330.;
+const MAX_LINES: usize = 18;
+/// Space above a new paragraph or title, and above a list item.
+const GAPS: (f32, f32) = (9., 5.);
+/// How far the words of a list are moved in.
+const INDENT: f32 = 20.;
+/// Space between the words and the edge of the card.
+const PAD: (f32, f32) = (20., 15.);
+/// Room for the shadow around the card.
+const SHADOW: f32 = 18.;
+/// Distance from the edge of the screen.
+const MARGIN: f32 = 28.;
+/// Browser tabs and toolbars reach this far down.
+const TOP: f32 = 118.;
+/// Lines set aside while the length of an answer is still unknown.
+const ROOM: usize = 6;
+const PINK: (u8, u8, u8) = (229, 53, 143);
+const WHITE: (u8, u8, u8) = (248, 250, 250);
+const SOFT_PINK: (u8, u8, u8) = (243, 133, 188);
+const ENTER: f32 = 0.26;
+const LEAVE: f32 = 0.2;
+/// How far the card rises while it appears.
+const RISE: f32 = 14.;
+/// Time between words, and for one word to appear.
+const PACE: f32 = 0.032;
+const WORD: f32 = 0.3;
 
 /// Where the answer is now, so that notes keep clear of it.
 static AREA: parking_lot::Mutex<Option<Bounds>> = parking_lot::Mutex::new(None);
@@ -41,8 +58,8 @@ pub fn reading_time(text: &str) -> Duration {
     Duration::from_millis((5000 + 380 * text.split_whitespace().count() as u64).clamp(8000, 45_000))
 }
 
-/// Writes click-through text word by word on the emptiest part of the main display, moving if that
-/// fills up. Finishes an answer started with `stream_caption`. Esc hides it.
+/// Shows an answer in a card that nothing can click by accident. Finishes an answer started with
+/// `stream_caption`. The card stays where it appeared. Esc hides it.
 pub fn show_caption(text: &str, duration: Duration) {
     send(Message::Whole(text.to_owned(), duration));
 }
@@ -69,146 +86,345 @@ fn send(message: Message) {
     let _ = tx.send(message);
 }
 
-/// How often the place is checked while text is showing.
-const RECHECK: Duration = Duration::from_millis(500);
+#[derive(Debug, Clone, PartialEq)]
+struct Word {
+    text: String,
+    bold: bool,
+    x: f32,
+}
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct Spot {
-    x: i32,
-    y: i32,
-    width: f32,
-    light: bool,
-    /// Nowhere is blank enough, so the words need shading behind them.
-    busy: bool,
+impl Word {
+    fn width(&self) -> f32 {
+        measure_text(&self.text, SIZE, inter(self.bold))
+    }
+}
+
+/// What stands in front of a list item.
+#[derive(Debug, Clone, PartialEq)]
+enum Mark {
+    Dot,
+    Number(String),
+}
+
+/// One line of the card. Positions are in units, from the first line's corner.
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    words: Vec<Word>,
+    mark: Option<Mark>,
+    top: f32,
+}
+
+impl Line {
+    fn right(&self) -> f32 {
+        self.words.last().map_or(0., |w| w.x + w.width())
+    }
+}
+
+fn widest(lines: &[Line]) -> f32 {
+    lines.iter().map(Line::right).fold(0., f32::max)
+}
+
+/// The words of a card, drawn once and kept.
+struct Ink {
+    lines: Vec<Line>,
+    /// Finished words.
+    page: Pixmap,
+    settled: usize,
+    /// Words that started to appear, counted from the first one, at this many seconds after the card.
+    starts: Vec<f32>,
+    /// Pixels per unit of size.
+    scale: f32,
+}
+
+impl Ink {
+    fn new(scale: f32) -> Option<Self> {
+        let page = Pixmap::new((WIDTH * scale).ceil() as u32 + 2, (MAX_LINES as f32 * (LINE + GAPS.0) * scale).ceil() as u32)?;
+        Some(Self { lines: Vec::new(), page, settled: 0, starts: Vec::new(), scale })
+    }
+
+    fn total(&self) -> usize {
+        self.lines.iter().map(|l| l.words.len()).sum()
+    }
+
+    /// Returns whether the words already written could stay.
+    fn set(&mut self, lines: Vec<Line>) -> bool {
+        let same = continues(&self.lines, &lines);
+        self.lines = lines;
+        if !same {
+            // The wording changed. What was already on show appears in its new form at once.
+            self.starts.truncate(self.total());
+            self.page.fill(Color::TRANSPARENT);
+            self.settled = 0;
+        }
+        same
+    }
+
+    /// Starts the next words, faster when many are waiting.
+    fn advance(&mut self, now: f32) {
+        let total = self.total();
+        while self.starts.len() < total {
+            let waiting = (total - self.starts.len()) as f32;
+            let next = self.starts.last().map_or(now, |last| last + PACE / (1. + waiting / 14.));
+            if next > now {
+                break;
+            }
+            // Never catches up on time when no words were waiting.
+            self.starts.push(next.max(now - 0.05));
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.settled < self.total()
+    }
+
+    /// Draws what is visible at `now` onto `to`, with the first line at `x`, `y`, down to `bottom`.
+    fn draw(&mut self, to: &mut Pixmap, x: f32, y: f32, bottom: f32, now: f32) {
+        let mut arriving = Vec::new();
+        let mut marks = Vec::new();
+        let mut index = 0;
+        for line in &self.lines {
+            for (place, word) in line.words.iter().enumerate() {
+                let part = self.starts.get(index).map_or(0., |start| ((now - start) / WORD).clamp(0., 1.));
+                if place == 0 && part > 0. && let Some(mark) = &line.mark {
+                    marks.push((mark, line.top, ease(part)));
+                }
+                if index >= self.settled && part > 0. {
+                    let exact = word.x * self.scale;
+                    let base = ((line.top + 17.) * self.scale) as i32;
+                    if part >= 1. && index == self.settled {
+                        if let Some(font) = inter(word.bold) {
+                            draw_text_at(&mut self.page, font, &word.text, SIZE * self.scale, exact, base, WHITE, 1.);
+                        }
+                        self.settled += 1;
+                    } else {
+                        arriving.push((word, (exact as i32, base), exact.fract(), ease(part)));
+                    }
+                }
+                index += 1;
+            }
+        }
+        // While the card is still growing, lines below its edge wait.
+        let height = (bottom - y).clamp(1., self.page.height() as f32) as u32;
+        let whole = PixmapPaint::default();
+        if let Some(area) = tiny_skia::IntRect::from_xywh(0, 0, self.page.width(), height)
+            && let Some(part) = self.page.as_ref().clone_rect(area)
+        {
+            to.draw_pixmap(x as i32, y as i32, part.as_ref(), &whole, Transform::identity(), None);
+        }
+        let row = (LINE * self.scale).ceil();
+        for (mark, top, part) in marks {
+            if y + (top + LINE) * self.scale > bottom + LINE * 0.4 * self.scale {
+                continue;
+            }
+            match mark {
+                Mark::Dot => {
+                    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+                    paint.set_color(Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+                    let at = (x + 5. * self.scale, y + (top + 11.5) * self.scale);
+                    if let Some(dot) = tiny_skia::PathBuilder::from_circle(at.0, at.1, 3.2 * self.scale * part) {
+                        to.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+                    }
+                }
+                Mark::Number(number) => {
+                    if let Some(font) = inter(true) {
+                        let base = (y + (top + 17.) * self.scale) as i32;
+                        draw_text_at(to, font, number, SIZE * self.scale, x, base, SOFT_PINK, part);
+                    }
+                }
+            }
+        }
+        for (word, (wx, wy), rest, part) in arriving {
+            let Some(font) = inter(word.bold) else { continue };
+            if y + wy as f32 + row * 0.3 > bottom {
+                continue;
+            }
+            let wide = (word.width() * self.scale).ceil() as u32 + 6;
+            let Some(mut one) = Pixmap::new(wide, row as u32 + 4) else { continue };
+            let base = (row * 0.72) as i32;
+            draw_text_at(&mut one, font, &word.text, SIZE * self.scale, 2. + rest, base, WHITE, 1.);
+            let lift = (1. - part) * 5. * self.scale;
+            let paint = PixmapPaint { opacity: part, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+            to.draw_pixmap(x as i32 + wx - 2, y as i32 + wy - base, one.as_ref(), &paint, Transform::from_translate(0., lift), None);
+        }
+    }
+}
+
+/// The card itself: shadow, dark body, thin edge and a pink line at its side. Sizes are in units.
+fn draw_card(width: f32, height: f32, scale: f32) -> Option<Pixmap> {
+    let full = ((width + SHADOW * 2.) * scale, (height + SHADOW * 2.) * scale);
+    let mut pixmap = Pixmap::new(full.0.ceil() as u32, full.1.ceil() as u32)?;
+    let (x, y, w, h) = (SHADOW * scale, SHADOW * scale, width * scale, height * scale);
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    let mut fill = |x: f32, y: f32, w: f32, h: f32, r: f32, color: Color| {
+        if let Some(path) = crate::annotate::rounded_rect(x, y, w, h, r) {
+            paint.set_color(color);
+            pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    };
+    // Many faint layers, so that no edge shows.
+    for step in (1..=14).rev() {
+        let spread = step as f32 * scale;
+        fill(x - spread, y - spread + 4. * scale, w + spread * 2., h + spread * 2., 16. * scale + spread, Color::from_rgba8(0, 0, 0, 3));
+    }
+    fill(x, y, w, h, 16. * scale, Color::from_rgba8(16, 24, 26, 250));
+    fill(x + 8. * scale, y + 15. * scale, 3. * scale, (h - 30. * scale).max(6.), 1.5 * scale, Color::from_rgba8(PINK.0, PINK.1, PINK.2, 255));
+    if let Some(path) = crate::annotate::rounded_rect(x, y, w, h, 16. * scale) {
+        paint.set_color(Color::from_rgba8(255, 255, 255, 34));
+        pixmap.stroke_path(&path, &paint, &Stroke { width: scale, ..Stroke::default() }, Transform::identity(), None);
+    }
+    Some(pixmap)
+}
+
+/// Quick at first, then settling.
+fn ease(t: f32) -> f32 {
+    1. - (1. - t.clamp(0., 1.)).powi(3)
+}
+
+fn height_for(lines: &[Line]) -> f32 {
+    lines.last().map_or(0., |l| l.top) + LINE + PAD.1 * 2.
 }
 
 struct Shown {
-    text: String,
-    lines: Vec<String>,
+    ink: Ink,
     /// How long it stays once written out. `None` while more text may arrive.
     stay: Option<Duration>,
-    /// Words written so far.
-    words: usize,
-    wrote: Instant,
-    pixmap: Pixmap,
-    /// Lines the pixmap has room for.
-    room: usize,
-    spot: Spot,
-    /// A better place seen by the last check. Moving waits for a second one, so a passing change is ignored.
-    unsettled: bool,
-    checked: Instant,
+    /// Left and top of the card on the screen, and the lowest it may reach.
+    x: i32,
+    y: i32,
+    lowest: i32,
+    /// Screen positions per unit of size.
+    unit: f32,
+    width: f32,
+    height: f32,
     since: Instant,
+    frame: Instant,
     end: Option<Instant>,
 }
 
 impl Shown {
-    fn new(text: String, stay: Option<Duration>) -> Option<Self> {
-        let (spot, room) = place(&text, stay.is_none(), None)?;
+    fn new(text: &str, stay: Option<Duration>) -> Option<Self> {
+        let lines = wrap(text, WIDTH);
+        if lines.is_empty() {
+            return None;
+        }
+        let (left, top, right, bottom) = active_monitor();
+        let unit = unit_at((left + right) / 2, (top + bottom) / 2);
+        // A card that is still filling up keeps its full width, so that it does not jump.
+        let width = if stay.is_some() { widest(&lines).max(90.) } else { WIDTH } + PAD.0 * 2.;
+        let height = height_for(&lines);
+        let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2.) };
+        let size = ((width * unit) as i32, (expected * unit) as i32);
+        let (x, y) = place((left, top, right, bottom), size, unit);
         let now = Instant::now();
-        Some(Self {
-            lines: wrap(&text, inter(true), spot.width),
-            pixmap: blank(spot.width, room)?,
-            text, spot, stay, room, words: 0, wrote: now, unsettled: false, checked: now, since: now, end: None,
-        })
+        let mut ink = Ink::new(density_at(x, y))?;
+        ink.set(lines);
+        Some(Self { ink, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, unit, width, height, since: now, frame: now, end: None })
     }
 
-    fn update(&mut self, text: String, stay: Option<Duration>) {
-        let lines = wrap(&text, inter(true), self.spot.width);
-        let changed = !continues(&self.lines, &lines);
-        (self.text, self.lines, self.stay, self.end) = (text, lines, stay, None);
-        if self.lines.len() > self.room {
-            self.room = (self.lines.len() + 2).min(MAX_LINES);
-            // It may now reach content below, so look for a better place right away.
-            (self.checked, self.unsettled) = (Instant::now() - RECHECK, true);
-            self.redraw();
-        } else if changed {
-            self.redraw();
-        }
+    fn update(&mut self, text: &str, stay: Option<Duration>) {
+        self.ink.set(wrap(text, self.width - PAD.0 * 2.));
+        (self.stay, self.end) = (stay, None);
     }
 
-    /// Looks for a better place. Returns true if the text moved.
-    fn check(&mut self) -> bool {
-        self.checked = Instant::now();
-        // Once the answer is complete, only the lines it uses matter.
-        let room = if self.stay.is_some() { self.lines.len() } else { self.room };
-        let Some((spot, room)) = place(&self.text, self.stay.is_none(), Some((self.spot, room))) else { return false };
-        let better = spot != self.spot;
-        let moves = better && self.unsettled;
-        if moves {
-            (self.spot, self.room, self.since) = (spot, room, Instant::now());
-            self.lines = wrap(&self.text, inter(true), spot.width);
-            self.redraw();
-        }
-        self.unsettled = better && !moves;
-        moves
+    /// Whether another frame would look different.
+    fn moving(&self) -> bool {
+        self.since.elapsed().as_secs_f32() < ENTER || self.ink.busy()
+            || (self.height - height_for(&self.ink.lines)).abs() > 0.5
+            || self.end.is_some_and(|end| Instant::now() + Duration::from_secs_f32(LEAVE) > end)
     }
 
-    fn total(&self) -> usize {
-        self.lines.iter().map(|l| l.split(' ').count()).sum()
-    }
+    fn show(&mut self, panel: &Panel) {
+        let still = !animations_on();
+        let now = if still { 1e6 } else { self.since.elapsed().as_secs_f32() };
+        let passed = self.frame.elapsed().as_secs_f32().min(0.1);
+        self.frame = Instant::now();
+        let target = height_for(&self.ink.lines);
+        self.height += (target - self.height) * if still { 1. } else { 1. - (-14. * passed).exp() };
+        if (target - self.height).abs() <= 0.5 {
+            self.height = target;
+        }
+        self.ink.advance(now);
+        if still {
+            self.ink.starts = vec![0.; self.ink.total()];
+        }
+        let scale = self.ink.scale;
+        let Some(mut pixmap) = draw_card(self.width, self.height, scale) else { return };
+        let inner = (SHADOW + PAD.0, SHADOW + PAD.1);
+        self.ink.draw(&mut pixmap, inner.0 * scale, inner.1 * scale, (SHADOW + self.height - PAD.1 * 0.6) * scale, now);
+        if !self.ink.busy() && self.end.is_none() {
+            self.end = self.stay.map(|stay| Instant::now() + stay);
+        }
 
-    fn redraw(&mut self) {
-        if let Some(pixmap) = blank(self.spot.width, self.room) {
-            self.pixmap = pixmap;
-            draw(&mut self.pixmap, &self.lines, 0..self.words, self.spot);
-        }
-    }
-
-    /// Writes the next words, faster when many are waiting. Returns whether any were added.
-    fn write(&mut self) -> bool {
-        let waiting = self.total().saturating_sub(self.words);
-        if waiting == 0 {
-            if self.end.is_none() && let Some(stay) = self.stay {
-                self.end = Some(Instant::now() + stay);
-            }
-            return false;
-        }
-        if self.wrote.elapsed() < PACE {
-            return false;
-        }
-        let next = self.words + 1 + waiting / 12;
-        draw(&mut self.pixmap, &self.lines, self.words..next, self.spot);
-        (self.words, self.wrote) = (next.min(self.total()), Instant::now());
-        true
+        let come = ease(now / ENTER);
+        let left = self.end.map_or(f32::MAX, |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
+        let go = if still { 1. } else { (left / LEAVE).min(1.) };
+        // A long answer near the bottom moves up instead of leaving the screen.
+        let (w, h) = ((self.width * self.unit) as i32, (self.height * self.unit) as i32);
+        let y = self.y.min(self.lowest - h);
+        *AREA.lock() = Some((self.x, y, self.x + w, y + h));
+        let edge = (SHADOW * self.unit) as i32;
+        let shift = ((1. - come) * RISE * self.unit) as i32;
+        panel.present_scaled(self.x - edge, y - edge + shift, &pixmap, scale, (come * go).clamp(0.02, 1.));
     }
 }
 
-fn screen() -> (i32, i32, i32, i32) {
-    monitor_at(0, 0).unwrap_or((0, 0, 1280, 720))
+/// The side of the screen where the card covers the least. Never the middle.
+fn place(screen: Bounds, (w, h): (i32, i32), unit: f32) -> (i32, i32) {
+    let (left, top, right, bottom) = screen;
+    let (margin, head) = ((MARGIN * unit) as i32, (TOP * unit) as i32);
+    let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
+    let fallback = (right - margin - w, top + head);
+    if cols <= 0 || rows <= 0 {
+        return fallback;
+    }
+    let Ok(mut bgra) = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows) else {
+        return fallback;
+    };
+    let mut busy = crate::notes::areas();
+    if let Some((x, y)) = crate::input::cursor_pos() {
+        busy.push((x - 16, y - 16, x + 40, y + 40));
+    }
+    for (l, t, r, b) in busy {
+        block(&mut bgra, cols as usize, rows as usize, ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL));
+    }
+    ScreenMap::new(&bgra, cols as usize, rows as usize)
+        .and_then(|map| map.side((w / CELL) as usize, (h / CELL) as usize, (margin / CELL) as usize, (head / CELL) as usize))
+        .map_or(fallback, |area| (left + area.x as i32 * CELL, top + area.y as i32 * CELL))
 }
 
 /// True if `new` only adds words after `old`, so what is already written can stay.
-fn continues(old: &[String], new: &[String]) -> bool {
+fn continues(old: &[Line], new: &[Line]) -> bool {
     let Some((last, before)) = old.split_last() else { return true };
-    new.len() >= old.len() && new[..before.len()] == *before
-        && new[before.len()].strip_prefix(last.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    new.len() >= old.len() && new[..before.len()] == *before && {
+        let now = &new[before.len()];
+        now.top == last.top && now.mark == last.mark && now.words.starts_with(&last.words)
+    }
 }
 
 fn run(rx: mpsc::Receiver<Message>) {
     let Ok(panel) = Panel::new("BUADiveAnswerClass", TITLE) else { return };
-    let mut visible = false;
-    let hide = |visible: &mut bool| {
-        panel.set_visible(false);
-        *visible = false;
-        *AREA.lock() = None;
-    };
     let mut shown: Option<Shown> = None;
+    let mut visible = false;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
     let mut dismissed = false;
-    let mut opacity = 0.;
     loop {
         pump_messages();
-        let busy = shown.as_ref().is_some_and(|s| {
-            opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
-        });
-        let wait = if busy { 16 } else if shown.is_some() { 50 } else { 150 };
+        let wait = match &shown {
+            Some(s) if s.moving() => 14,
+            Some(_) => 50,
+            None => 150,
+        };
         let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => (text.rfind(char::is_whitespace).map(|end| text[..end].to_owned()), None),
             Ok(Message::Whole(text, stay)) => (Some(text), Some(stay)),
             Ok(Message::Clear) => {
-                if shown.take().is_some() { hide(&mut visible); }
                 dismissed = false;
+                // It fades instead of vanishing.
+                if let Some(s) = &mut shown {
+                    let soon = Instant::now() + Duration::from_secs_f32(LEAVE);
+                    s.end = Some(s.end.map_or(soon, |end| end.min(soon)));
+                }
                 (None, None)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (None, None),
@@ -219,244 +435,248 @@ fn run(rx: mpsc::Receiver<Message>) {
                 dismissed = stay.is_none();
             } else {
                 match &mut shown {
-                    Some(s) if s.stay.is_none() => s.update(text, stay),
-                    _ => {
-                        hide(&mut visible);
-                        shown = Shown::new(text, stay);
-                        opacity = 0.;
+                    Some(s) if s.stay.is_none() && s.end.is_none() => s.update(&text, stay),
+                    _ => shown = Shown::new(&text, stay),
+                }
+            }
+        }
+        let escaped = shown.is_some() && !crate::input::is_synthetic_escape_active() && escape_down();
+        if escaped {
+            dismissed = shown.as_ref().is_some_and(|s| s.stay.is_none());
+        }
+        if escaped || shown.as_ref().is_some_and(|s| s.end.is_some_and(|end| Instant::now() >= end)) {
+            shown = None;
+        }
+        let Some(s) = &mut shown else {
+            if visible {
+                panel.set_visible(false);
+                visible = false;
+                *AREA.lock() = None;
+            }
+            continue;
+        };
+        if s.moving() || !visible || s.end.is_none() {
+            s.show(&panel);
+        }
+        if !visible {
+            panel.raise();
+            panel.set_visible(true);
+            visible = true;
+        }
+    }
+}
+
+/// Splits off the sign that makes a line a list item.
+fn marked(line: &str) -> (Option<Mark>, &str) {
+    for sign in ["- ", "* ", "• ", "– "] {
+        if let Some(rest) = line.strip_prefix(sign) {
+            return (Some(Mark::Dot), rest);
+        }
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=2).contains(&digits)
+        && let Some(rest) = line[digits..].strip_prefix(". ").or_else(|| line[digits..].strip_prefix(") "))
+    {
+        return (Some(Mark::Number(line[..digits].to_owned())), rest);
+    }
+    (None, line)
+}
+
+/// A line that is only the start of a list item or a title, or a rule or the line under a table's head.
+fn only_signs(line: &str) -> bool {
+    let number = line.trim_end_matches(['.', ')']);
+    line.chars().all(|c| "-*•–#|:= ".contains(c))
+        || (number.len() < line.len() && number.len() <= 2 && number.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Lays out an answer. Titles, lists, bold words and simple tables get their own look, all other signs
+/// are dropped.
+fn wrap(text: &str, width: f32) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let space = measure_text(" ", SIZE, inter(false));
+    let mut top = 0.;
+    let mut listed = false;
+    let mut cut = false;
+    'text: for paragraph in text.lines() {
+        let paragraph = paragraph.trim();
+        if paragraph.is_empty() || only_signs(paragraph) {
+            continue;
+        }
+        let title = paragraph.starts_with('#');
+        let row = paragraph.starts_with('|');
+        let table;
+        let paragraph = if row {
+            // The first cell names the row, the others follow it.
+            let mut cells = paragraph.split('|').map(str::trim).filter(|c| !c.is_empty());
+            let first = cells.next().unwrap_or_default().replace("**", "");
+            table = format!("- **{first}** {}", cells.collect::<Vec<_>>().join(" · "));
+            table.as_str()
+        } else {
+            paragraph.trim_start_matches('#').trim_start()
+        };
+        let (mark, words) = marked(paragraph);
+        if !lines.is_empty() {
+            top += LINE + if mark.is_some() && listed { GAPS.1 } else { GAPS.0 };
+        }
+        listed = mark.is_some();
+        let indent = if listed { INDENT } else { 0. };
+        let mut line = Line { words: Vec::new(), mark, top };
+        let mut bold = title;
+        for raw in words.split_whitespace() {
+            // Bold may start or end inside a word, such as before a comma. The whole word is bold then.
+            let signs = raw.matches("**").count();
+            let strong = bold || signs > 0;
+            if signs % 2 == 1 {
+                bold = !bold;
+            }
+            let plain = raw.replace("**", "").replace('`', "");
+            if plain.is_empty() {
+                continue;
+            }
+            let text = crate::typography::fit(&plain, SIZE, inter(strong), width - indent);
+            let mut word = Word { text, bold: strong, x: indent };
+            if !line.words.is_empty() {
+                word.x = line.right() + space;
+                // The width of a finished card is its longest line, so rounding must not break that line.
+                if word.x + word.width() > width + 0.1 {
+                    word.x = indent;
+                    top += LINE;
+                    let next = Line { words: Vec::new(), mark: None, top };
+                    lines.push(std::mem::replace(&mut line, next));
+                    if lines.len() == MAX_LINES {
+                        cut = true;
+                        break 'text;
                     }
                 }
             }
+            line.words.push(word);
         }
-        let Some(s) = &mut shown else { continue };
-        let left = s.end.map_or(f32::MAX, |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
-        if left == 0. || (!crate::input::is_synthetic_escape_active() && escape_down()) {
-            dismissed = left != 0. && s.stay.is_none();
-            hide(&mut visible);
-            shown = None;
-            continue;
-        }
-        // The user may switch windows or scroll while reading.
-        if (opacity == 1. || s.unsettled) && s.checked.elapsed() >= RECHECK {
-            if s.check() {
-                hide(&mut visible);
-                opacity = 0.;
+        if !line.words.is_empty() {
+            if lines.len() == MAX_LINES {
+                cut = true;
+                break;
             }
-        }
-        let wrote = s.write();
-        let next = (s.since.elapsed().as_secs_f32() / FADE).min(left / FADE).clamp(0.02, 1.);
-        if next != opacity || wrote {
-            opacity = next;
-            panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.pixmap.width() as f32 / size(s.spot.width, 1).0, opacity);
-            let (w, h) = on_screen(s.spot.width, s.room);
-            *AREA.lock() = Some((s.spot.x, s.spot.y, s.spot.x + w as i32, s.spot.y + h as i32));
-            if !visible {
-                panel.raise();
-                panel.set_visible(true);
-                visible = true;
-            }
+            lines.push(line);
         }
     }
-}
-
-/// Where the text goes and how many lines there is room for: a blank area, or the least busy one.
-/// Text already at `current` stays there unless it covers something and another place is clearly better.
-fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
-    let (left, top, right, bottom) = screen();
-    let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
-        .ok()
-        .and_then(|mut bgra| {
-            for (l, t, r, b) in crate::notes::areas() {
-                let note = ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL);
-                block(&mut bgra, cols as usize, rows as usize, note);
-            }
-            ScreenMap::new(&bgra, cols as usize, rows as usize)
-        });
-    let Some(map) = map else {
-        // The screen can't be read.
-        return current.or_else(|| {
-            let room = wrap(text, inter(true), WIDTHS[0]).len();
-            let (w, h) = on_screen(WIDTHS[0], room);
-            let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
-            (room > 0).then_some((Spot { x, y, width: WIDTHS[0], light: false, busy: true }, room))
-        });
-    };
-    pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
-        .map(|(s, room)| (Spot { x: s.x + left, y: s.y + top, ..s }, room))
-}
-
-fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
-    let cells = |width, room| {
-        let (w, h) = on_screen(width, room);
-        ((w as i32 / CELL + 1) as usize, (h as i32 / CELL + 1) as usize)
-    };
-    let now = current.and_then(|(s, room)| {
-        let (w, h) = cells(s.width, room);
-        Some((s, room, map.at((s.x / CELL) as usize, (s.y / CELL) as usize, w, h)?))
-    });
-    let light = |area, (w, h)| {
-        // Near the limit the colour stays as it was, so it doesn't flicker.
-        let limit = match current { Some((s, _)) if s.light => 120, Some(_) => 160, None => 140 };
-        map.brightness(area, w, h) > limit
-    };
-    if let Some((s, room, area)) = now.filter(|n| n.2.is_blank()) {
-        return Some((Spot { light: light(area, cells(s.width, room)), busy: false, ..s }, room));
-    }
-    // Wide and roomy first; a later shape is used only if it covers clearly less.
-    let mut best: Option<(f32, usize, crate::placement::Area)> = None;
-    for spare in if arriving { &ROOMS[..] } else { &[0][..] } {
-        for width in WIDTHS {
-            let lines = wrap(text, inter(true), width).len();
-            if lines == 0 { return None; }
-            // An answer still arriving keeps some space for its next lines.
-            let room = if lines > *spare { lines + if arriving { 2 } else { 0 } } else { *spare };
-            let (w, h) = cells(width, room);
-            if let Some(area) = map.best(w, h) && best.as_ref().is_none_or(|b| area.beats(&b.2)) {
-                best = Some((width, room, area));
-            }
+    if cut && let Some(line) = lines.last_mut() {
+        let dots = measure_text("…", SIZE, inter(true));
+        while line.words.len() > 1 && line.right() + dots > width {
+            line.words.pop();
         }
-    }
-    match (best, now) {
-        (Some((width, room, area)), now) if now.as_ref().is_none_or(|n| area.beats(&n.2)) => {
-            let (x, y) = (area.x as i32 * CELL, area.y as i32 * CELL);
-            Some((Spot { x, y, width, light: light(area, cells(width, room)), busy: !area.is_blank() }, room))
-        }
-        (_, Some((s, room, area))) => Some((Spot { light: light(area, cells(s.width, room)), busy: true, ..s }, room)),
-        (_, None) => current,
-    }
-}
-
-#[test]
-fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
-    let (cols, rows) = (750, 490);
-    // Text covers the page except for 320 points on the right.
-    let mut bgra = vec![250u8; cols * rows * 4];
-    for y in 0..rows {
-        for x in (0..cols - 160).step_by(3) {
-            if y % 9 < 5 { bgra[(y * cols + x) * 4..][..3].fill(30); }
-        }
-    }
-    let map = ScreenMap::new(&bgra, cols, rows).unwrap();
-    let text = "Air molecules scatter short blue wavelengths of sunlight far more than red.";
-    for arriving in [false, true] {
-        let (spot, room) = pick(&map, text, arriving, None).unwrap();
-        assert!(!spot.busy && spot.light && spot.width == 250. && spot.x >= 1180, "{spot:?}");
-        assert!(room >= wrap(text, inter(true), spot.width).len());
-        assert_eq!(pick(&map, text, arriving, Some((spot, room))), Some((spot, room)), "it stays there");
-        // From on top of the page it moves into the margin.
-        let over = Spot { x: 300, y: 300, width: 400., light: true, busy: true };
-        assert!(!pick(&map, text, arriving, Some((over, 4))).unwrap().0.busy);
-    }
-    assert!(pick(&map, "  ", false, None).is_none());
-}
-
-#[test]
-fn only_words_over_other_content_are_shaded() {
-    let lines = ["One two".to_string()];
-    let clear = |busy| {
-        let mut pixmap = blank(400., 1).unwrap();
-        draw(&mut pixmap, &lines, 0..2, Spot { x: 0, y: 0, width: 400., light: false, busy });
-        pixmap.pixels().iter().filter(|p| p.alpha() == 0).count() as f32 / pixmap.pixels().len() as f32
-    };
-    let (plain, shaded) = (clear(false), clear(true));
-    assert!(plain > shaded + 0.05 && shaded > 0.5, "{plain} {shaded}");
-}
-
-fn size(width: f32, lines: usize) -> (f32, f32) {
-    (width + EDGE * 2., lines as f32 * LINE + EDGE * 2.)
-}
-
-/// The size in screen positions, which are pixels on Windows and points on macOS.
-fn on_screen(width: f32, lines: usize) -> (f32, f32) {
-    let ((w, h), unit) = (size(width, lines), unit_at(0, 0));
-    (w * unit, h * unit)
-}
-
-fn blank(width: f32, lines: usize) -> Option<Pixmap> {
-    let (scale, (w, h)) = (main_scale(), size(width, lines));
-    Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)
-}
-
-/// Fills left, top, right and height with a mostly opaque colour.
-fn shade(pixmap: &mut Pixmap, (r, g, b): (u8, u8, u8), [left, top, right, height]: [f32; 4]) {
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(r, g, b, 218);
-    paint.blend_mode = tiny_skia::BlendMode::Source;
-    if let Some(rect) = tiny_skia::Rect::from_ltrb(left.round(), top.round(), right.round(), (top + height).round()) {
-        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
-    }
-}
-
-/// Draws the words in `range`, counted over all lines. Lines start at the left so that written words stay put.
-fn draw(pixmap: &mut Pixmap, lines: &[String], range: std::ops::Range<usize>, spot: Spot) {
-    let Some(font) = inter(true) else { return };
-    let scale = pixmap.width() as f32 / size(spot.width, 1).0;
-    let (white, black) = ((255, 255, 255), (14, 14, 16));
-    let (face, edge) = if spot.light { (black, white) } else { (white, black) };
-    let mut index = 0;
-    for (i, line) in lines.iter().enumerate() {
-        let mut x = EDGE;
-        for word in line.split(' ') {
-            if range.contains(&index) {
-                if spot.busy {
-                    let end = x + measure_text(word, SIZE, Some(font)) + EDGE;
-                    shade(pixmap, edge, [if x == EDGE { 0. } else { x }, EDGE + i as f32 * LINE, end, LINE].map(|v| v * scale));
-                }
-                draw_outlined(pixmap, font, word, SIZE, scale, x, EDGE + i as f32 * LINE + 18., face, edge);
-            }
-            x += measure_text(word, SIZE, Some(font)) + measure_text(" ", SIZE, Some(font));
-            index += 1;
-        }
-    }
-}
-
-#[test]
-fn an_arriving_answer_adds_words_without_moving_written_ones() {
-    let text = "Red, green and blue make white light, which is why screens use tiny dots of each.\nPrinters use cyan, magenta and yellow.";
-    let ends: Vec<_> = text.char_indices().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i).collect();
-    for pair in ends.windows(2) {
-        let [old, new] = [pair[0], pair[1]].map(|end| wrap(&text[..end], inter(true), WIDTHS[0]));
-        assert!(continues(&old, &new), "{old:?} -> {new:?}");
-    }
-    let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    assert!(!continues(&lines(&["Opened Maps"]), &lines(&["Opened Mapsy"])));
-    assert!(!continues(&lines(&["One", "two"]), &lines(&["One"])));
-}
-
-fn wrap(text: &str, font: Option<&Font>, width: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.replace("**", "").replace('`', "").lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let word = crate::typography::fit(word, SIZE, font, width);
-            let longer = if line.is_empty() { word.clone() } else { format!("{line} {word}") };
-            if measure_text(&longer, SIZE, font) <= width {
-                line = longer;
-            } else {
-                lines.push(std::mem::replace(&mut line, word));
-            }
-        }
-        if !line.is_empty() { lines.push(line); }
-    }
-    if lines.len() > MAX_LINES {
-        lines.truncate(MAX_LINES);
-        if let Some(last) = lines.last_mut() {
-            *last = format!("{}…", crate::typography::fit(last, SIZE, font, width - SIZE).trim_end_matches('…'));
+        if let Some(word) = line.words.last_mut() {
+            word.text.push('…');
         }
     }
     lines
 }
 
-#[test]
-fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
-    let font = inter(true);
-    let lines = wrap("The **total** is 42.\n\nIt adds `6` sevens.", font, 400.);
-    assert_eq!(lines, ["The total is 42.", "It adds 6 sevens."]);
-    let long = wrap(&"several words that need wrapping ".repeat(80), font, 400.);
-    assert_eq!(long.len(), MAX_LINES);
-    assert!(long.last().unwrap().ends_with('…'));
-    assert!(long.iter().all(|l| measure_text(l, SIZE, font) <= 400.));
-    assert!(wrap("  ", font, 400.).is_empty());
-    assert!(reading_time("42") >= Duration::from_secs(8));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANSWER: &str = "This page is a music channel with 19 videos.\nThe newest one is a live recording, and most of the comments thank the singers.";
+
+    fn card(ink: &mut Ink, now: f32) -> Pixmap {
+        let mut pixmap = draw_card(WIDTH + PAD.0 * 2., height_for(&ink.lines), ink.scale).unwrap();
+        let (x, y, bottom) = ((SHADOW + PAD.0) * ink.scale, (SHADOW + PAD.1) * ink.scale, pixmap.height() as f32);
+        ink.draw(&mut pixmap, x, y, bottom, now);
+        pixmap
+    }
+
+    fn bright(pixmap: &Pixmap) -> usize {
+        pixmap.pixels().iter().filter(|p| p.red() > 200 && p.green() > 200).count()
+    }
+
+    #[test]
+    fn words_appear_one_after_another_on_a_solid_card() {
+        let mut ink = Ink::new(1.5).unwrap();
+        ink.set(wrap(ANSWER, WIDTH));
+        let mut last = 0;
+        for (frame, name) in [(0.22, "start"), (0.5, "middle"), (3., "end")] {
+            for step in 0..=10 {
+                ink.advance(frame * step as f32 / 10.);
+            }
+            let pixmap = card(&mut ink, frame);
+            assert!(bright(&pixmap) > last, "more words at {frame}");
+            last = bright(&pixmap);
+            if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+                pixmap.save_png(std::path::Path::new(&dir).join(format!("answer-{name}.png"))).unwrap();
+            }
+        }
+        assert!(!ink.busy());
+        let pixmap = card(&mut ink, 4.);
+        let middle = pixmap.pixel(pixmap.width() - (SHADOW * 1.5) as u32 - 12, pixmap.height() / 2).unwrap();
+        assert!(middle.alpha() > 240, "text sits on a solid card");
+        assert!(pixmap.pixels().iter().any(|p| p.red() > 220 && p.green() < 70), "pink line");
+    }
+
+    #[test]
+    fn a_reworded_answer_replaces_the_old_words() {
+        let mut ink = Ink::new(1.).unwrap();
+        ink.set(wrap("One two three", WIDTH));
+        for step in 0..100 { ink.advance(step as f32 / 10.); }
+        card(&mut ink, 20.);
+        assert!(ink.set(wrap("One two three four", WIDTH)) && ink.settled == 3);
+        assert!(!ink.set(wrap("Another one", WIDTH)) && ink.settled == 0 && ink.starts.len() == 2);
+        card(&mut ink, 21.);
+        assert!(!ink.busy());
+    }
+
+    fn plain(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")).collect()
+    }
+
+    const LIST: &str = "# Your day\nTwo things need you today:\n- **Report** for Amina, before 14:00\n- **Call** the bank about the new card, they close early\n1. Open the file\n2. Send it\n| Plan | Price |\n|---|---|\n| Basic | 9 | monthly |";
+
+    #[test]
+    fn an_arriving_answer_adds_words_without_moving_written_ones() {
+        for answer in [ANSWER, "Three ideas:\n- **Big cats** sleep\n- Dogs run\n1. First\n2. Second"] {
+            let ends: Vec<_> = answer.char_indices().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i).collect();
+            for pair in ends.windows(2) {
+                let [old, new] = [pair[0], pair[1]].map(|end| wrap(&answer[..end], WIDTH));
+                assert!(continues(&old, &new), "{old:?} -> {new:?}");
+            }
+        }
+        assert!(!continues(&wrap("Opened Maps", WIDTH), &wrap("Opened Mapsy", WIDTH)));
+        assert!(!continues(&wrap("One\ntwo", WIDTH), &wrap("One", WIDTH)));
+    }
+
+    #[test]
+    fn titles_lists_and_tables_have_their_own_look() {
+        let lines = wrap(LIST, WIDTH);
+        assert!(lines.iter().all(|l| l.right() <= WIDTH + 0.1 && !l.words.is_empty()));
+        assert!(lines[0].words.iter().all(|w| w.bold) && lines[1].words.iter().all(|w| !w.bold));
+        let marks: Vec<_> = lines.iter().filter_map(|l| l.mark.clone()).collect();
+        let number = |n: &str| Mark::Number(n.into());
+        assert_eq!(marks, [Mark::Dot, Mark::Dot, number("1"), number("2"), Mark::Dot, Mark::Dot]);
+        assert_eq!(plain(&lines).last().unwrap(), "Basic 9 · monthly");
+        let second = lines.iter().position(|l| l.words[0].text == "Call").unwrap();
+        assert!(lines[second + 1].mark.is_none() && lines[second + 1].words[0].x == INDENT, "a long item stays moved in");
+        assert!(lines.windows(2).all(|l| l[1].top >= l[0].top + LINE));
+
+        let mut ink = Ink::new(1.5).unwrap();
+        ink.set(lines);
+        for (seconds, name) in [(0.6, "list-middle"), (9., "list-end")] {
+            for step in 0..=100 { ink.advance(seconds * step as f32 / 100.); }
+            let pixmap = card(&mut ink, seconds);
+            if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+                pixmap.save_png(std::path::Path::new(&dir).join(format!("answer-{name}.png"))).unwrap();
+            }
+        }
+        assert!(!ink.busy());
+    }
+
+    #[test]
+    fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
+        let lines = wrap("The **total** is 42.\n\nIt adds `6` sevens.", WIDTH);
+        assert_eq!(plain(&lines), ["The total is 42.", "It adds 6 sevens."]);
+        // The card of a short answer is as wide as its longest line, and wraps the same.
+        assert_eq!(wrap("The **total** is 42.\nIt adds 6 sevens.", widest(&lines)), lines);
+        let long = wrap(&"several words that need wrapping ".repeat(80), WIDTH);
+        assert_eq!(long.len(), MAX_LINES);
+        assert!(long.last().unwrap().right() <= WIDTH + 0.1 && plain(&long).last().unwrap().ends_with('…'));
+        assert!(wrap("  ", WIDTH).is_empty());
+        assert!(reading_time("42") >= Duration::from_secs(8));
+    }
 }

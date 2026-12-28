@@ -250,6 +250,7 @@ fn run_with_config(
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
     crate::ffi::set_english_only(cfg.english_only);
+    crate::speak::prepare(cfg.speak_answers, hub);
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
     let speaker_verifier = SpeakerVerifier::new(
         cfg.speaker_filter_enabled,
@@ -667,6 +668,8 @@ fn run_continuous_listening(
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
     let mut last_partial = String::new();
+    // What the app itself was saying during this utterance.
+    let mut own_voice: Option<String> = None;
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
@@ -755,6 +758,7 @@ fn run_continuous_listening(
                     speech_epoch = hub.cancel_epoch();
                     steerer.reset();
                     last_partial.clear();
+                    own_voice = crate::speak::in_the_air();
                     speech_frames = 0;
                     quiet_frames = 0;
 
@@ -777,6 +781,9 @@ fn run_continuous_listening(
             }
 
             speech_frames += 1;
+            if let Some(said) = crate::speak::in_the_air() {
+                own_voice = Some(said);
+            }
             if voiced {
                 quiet_frames = 0;
             } else {
@@ -791,8 +798,19 @@ fn run_continuous_listening(
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
             if let Ok(text) = stt.feed_voiced(&frame, voiced) {
                 let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed != last_partial {
-                    last_partial = trimmed.to_string();
+                // The loudspeakers must never start, change or confirm anything. "Stop" always counts.
+                let heard = match &own_voice {
+                    Some(said) => {
+                        let rest = crate::speak::without_own_voice(said, trimmed);
+                        let user = is_cancel_command(rest)
+                            || crate::speak::whose(said, rest) == crate::speak::Heard::User;
+                        if user { rest } else { "" }
+                    }
+                    None => trimmed,
+                };
+                if !heard.is_empty() && heard != last_partial {
+                    crate::speak::stop_speaking();
+                    last_partial = heard.to_string();
                     ui.write().partial_transcript = last_partial.clone();
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
@@ -891,6 +909,23 @@ fn run_continuous_listening(
                 } else {
                     final_text.trim().to_string()
                 };
+                let chosen_raw = match &own_voice {
+                    Some(said) => {
+                        let rest = crate::speak::without_own_voice(said, &chosen_raw);
+                        if !is_cancel_command(rest)
+                            && crate::speak::whose(said, rest) == crate::speak::Heard::Itself
+                        {
+                            tracing::debug!("Ignored the app's own voice");
+                            String::new()
+                        } else {
+                            rest.to_string()
+                        }
+                    }
+                    None => chosen_raw,
+                };
+                if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
+                    crate::speak::stop_speaking();
+                }
 
                 if confirm_intercept.load(Ordering::Relaxed) {
                     if !chosen_raw.is_empty() {

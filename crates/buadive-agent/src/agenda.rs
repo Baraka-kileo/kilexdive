@@ -122,7 +122,7 @@ fn to_matchable(s: &str) -> String {
     buadive_core::to_english(&raw).unwrap_or(raw)
 }
 
-fn spoken_words(s: &str) -> Vec<String> {
+pub(crate) fn spoken_words(s: &str) -> Vec<String> {
     clean(s)
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
@@ -182,6 +182,26 @@ pub(crate) fn is_continue(s: &str) -> bool {
         .any(|lead| after_word(text, lead).is_some())
 }
 
+/// Only sounds and fillers: "mm-hmm", "uh, so". "Okay" or "yeah" alone may be an answer, so it is not.
+fn only_sounds(s: &str) -> bool {
+    let is_sound = |w: &str| {
+        matches!(
+            w,
+            "uh" | "um" | "umm" | "hm" | "hmm" | "hmmm" | "mm" | "mmm" | "mhm" | "huh" | "er" | "erm" | "ah" | "so"
+                | "well" | "うん" | "んー" | "えっと" | "あの" | "嗯" | "啊" | "음" | "어"
+        )
+    };
+    let words = spoken_words(s);
+    words.iter().all(|w| is_sound(w) || FILLER_LEADS.contains(&w.as_str()))
+        && (words.is_empty() || words.iter().any(|w| is_sound(w)))
+}
+
+/// While nothing runs, this speech asks for nothing and must not start a job: "mm-hmm", "hold on".
+pub fn is_only_noise(ev: &SteerEvent) -> bool {
+    matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal)
+        && (only_sounds(&ev.text) || is_bare_hold(&ev.text))
+}
+
 /// Speech that must not become part of the request: "um", "thank you", or a cough heard as "うん。".
 /// Text the user is dictating ("reply" ... "thank you") is kept, and so is everything typed.
 pub(crate) fn is_noise(active_text: &str, ev: &SteerEvent) -> bool {
@@ -192,20 +212,10 @@ pub(crate) fn is_noise(active_text: &str, ev: &SteerEvent) -> bool {
     if !ev.is_final && is_bare_hold(&ev.text) {
         return true;
     }
-    let words = spoken_words(&ev.text);
-    let is_sound = |w: &str| {
-        matches!(
-            w,
-            "uh" | "um" | "umm" | "hm" | "hmm" | "mm" | "mhm" | "er" | "erm" | "ah" | "so" | "well"
-                | "うん" | "んー" | "えっと" | "あの" | "嗯" | "啊" | "음" | "어"
-        )
-    };
-    // "Okay" or "yeah" alone may be an answer, so it is not noise.
-    if words.iter().all(|w| is_sound(w) || FILLER_LEADS.contains(&w.as_str()))
-        && (words.is_empty() || words.iter().any(|w| is_sound(w)))
-    {
+    if only_sounds(&ev.text) {
         return true;
     }
+    let words = spoken_words(&ev.text);
     let pleasantry = matches!(
         words.join(" ").as_str(),
         "thank you" | "thanks" | "thank you so much" | "thank you very much" | "bye" | "bye bye" | "hello" | "hi"
@@ -968,6 +978,17 @@ mod tests {
         }
         assert!(is_correction("Okay, actually make it Saturday") && is_correction("Make it green instead."));
         assert!(!is_correction("note the price") && !is_correction("and add a chimney"));
+    }
+
+    #[test]
+    fn sounds_never_start_a_job() {
+        for text in ["Mm-hmm.", "Mhm", "Uh-huh.", "Hmm", "um, so", "Hold on.", "Wait", "..."] {
+            assert!(is_only_noise(&voice(1, text)), "{text}");
+        }
+        for text in ["Okay.", "Yes", "no", "yeah", "Hello", "Hmm, open YouTube", "wait for the page", "hold on to that file"] {
+            assert!(!is_only_noise(&voice(1, text)), "{text}");
+        }
+        assert!(!is_only_noise(&SteerEvent::text_final("hmm", 1)));
     }
 
     #[test]

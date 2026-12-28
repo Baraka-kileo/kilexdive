@@ -3,10 +3,12 @@ use super::*;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ScreenToClient, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
+    ScreenToClient, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
@@ -16,12 +18,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    DispatchMessageW, GetCursorPos, GetMessageW, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDI_APPLICATION, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING,
-    MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
     WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
@@ -45,6 +47,80 @@ const WAKE: u32 = WM_APP + 18;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Left, top, right and bottom of a display.
+type Display = (i32, i32, i32, i32);
+/// Where the notch is, and another display the user works on, with the time that was first seen.
+static DISPLAY: parking_lot::Mutex<(Display, Option<(Display, Instant)>)> =
+    parking_lot::Mutex::new(((0, 0, 1280, 720), None));
+/// The user has to stay on another display this long before the notch goes there.
+const MOVE_AFTER: Duration = Duration::from_millis(500);
+
+/// The display at a point, or the closest one.
+fn display_at(x: i32, y: i32) -> Option<Display> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
+        let r = info.rcMonitor;
+        (r.left, r.top, r.right, r.bottom)
+    })
+}
+
+/// Pixels per unit on a display, small enough for the widest notch.
+fn display_scale(display: Display) -> f32 {
+    let middle = POINT { x: (display.0 + display.2) / 2, y: (display.1 + display.3) / 2 };
+    let (mut across, mut down) = (96u32, 96u32);
+    let read = unsafe {
+        let monitor = MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down)
+    };
+    let scale = if read.is_ok() { across as f32 / 96. } else { 1. };
+    scale.clamp(1., 2.5).min((display.2 - display.0 - 32).max(EXP_W) as f32 / EXP_W as f32)
+}
+
+/// Where the notch should be now, given the display the user works on.
+fn next_display(
+    (at, waiting): (Display, Option<(Display, Instant)>), seen: Display, now: Instant,
+) -> (Display, Option<(Display, Instant)>) {
+    match waiting {
+        _ if seen == at => (at, None),
+        Some((display, since)) if display == seen => {
+            if now.saturating_duration_since(since) >= MOVE_AFTER { (seen, None) } else { (at, waiting) }
+        }
+        _ => (at, Some((seen, now))),
+    }
+}
+
+/// Moves the notch to the display the user works on. It stays where it is while nothing happens.
+pub(super) fn follow_display(st: &mut NotchWindowState, active: bool) {
+    if !active {
+        return;
+    }
+    let mut display = DISPLAY.lock();
+    let before = display.0;
+    *display = next_display(*display, buadive_cursor::active_monitor(), Instant::now());
+    if display.0 != before {
+        st.scale = display_scale(display.0);
+    }
+}
+
+/// The middle of the notch.
+pub(super) fn home() -> (i32, i32) {
+    let (left, top, right, _) = DISPLAY.lock().0;
+    ((left + right) / 2, top + 20)
+}
+
+#[test]
+fn the_notch_follows_only_after_a_moment_on_another_display() {
+    let (main, left) = ((0, 0, 1920, 1080), (-1920, -200, 0, 880));
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let glance = next_display((main, None), left, start);
+    assert_eq!(glance.0, main);
+    assert_eq!(next_display(glance, main, after(300)), (main, None), "a glance does not move it");
+    assert_eq!(next_display(glance, left, after(400)).0, main);
+    assert_eq!(next_display(glance, left, after(600)), (left, None));
+}
 
 pub fn release_shortcut() {
     let raw = NOTCH_HWND.load(Ordering::Acquire);
@@ -75,8 +151,10 @@ pub fn wake() {
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
-    let init_x = (screen_w - IDLE_W) / 2;
+    // Point 0, 0 is always on the main display.
+    let display = display_at(0, 0).unwrap_or((0, 0, 1280, 720));
+    *DISPLAY.lock() = (display, None);
+    let init_x = (display.0 + display.2 - IDLE_W) / 2;
 
     let hwnd = unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -96,7 +174,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             w!("BUADive Dynamic Notch"),
             WS_POPUP,
             init_x,
-            0,
+            display.1,
             IDLE_W,
             IDLE_H,
             None,
@@ -131,7 +209,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
             }
         }
 
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, 0, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, display.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         sync_visibility(hwnd, shared.config.read().hide_notch);
         add_tray_icon(hwnd);
         hwnd
@@ -139,9 +217,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
 
     NOTCH_HWND.store(hwnd.0 as isize, Ordering::Release);
     if let Some(st) = state_slot().lock().as_mut() {
-        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        st.scale = scale.clamp(1.0, 2.5).min((screen_w - 32) as f32 / EXP_W as f32);
-        st.last_screen_w = screen_w;
+        st.scale = display_scale(display);
     }
     // Always-on low-frequency keepalive (1.5s, ~0% CPU) keeps the notch pinned HWND_TOPMOST
     // and recovers instantly after Win+D, Snipping Tool, UWP overlays, or fullscreen exits!
@@ -315,13 +391,9 @@ unsafe extern "system" fn notch_wnd_proc(
                         }
                         st.tracking_mouse = true;
                     }
-                    let prev_row = st.hovered_row;
-                    let prev_stop = st.hovered_stop;
-                    let prev_hide = st.hovered_hide;
+                    let before = (st.hovered_row, st.hovered);
                     update_hover(st, x, y);
-                    prev_row != st.hovered_row
-                        || prev_stop != st.hovered_stop
-                        || prev_hide != st.hovered_hide
+                    before != (st.hovered_row, st.hovered)
                 } else {
                     false
                 }
@@ -336,10 +408,8 @@ unsafe extern "system" fn notch_wnd_proc(
                 let mut guard = state_slot().lock();
                 if let Some(st) = guard.as_mut() {
                     st.tracking_mouse = false;
-                    let had = st.hovered_row.is_some() || st.hovered_stop || st.hovered_hide;
-                    st.hovered_row = None;
-                    st.hovered_stop = false;
-                    st.hovered_hide = false;
+                    let had = st.hovered_row.is_some() || st.hovered != NotchHit::None;
+                    st.clear_hover();
                     had
                 } else {
                     false
@@ -414,23 +484,27 @@ fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
         }
         let _ = ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
     }
+    if hide {
+        buadive_cursor::record_layer_gone(hwnd.0 as isize);
+    }
     true
 }
 
 fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
-    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
     let mut needs_redraw = force_redraw;
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
         hide = st.shared.config.read().hide_notch;
-        let dpi_scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } as f32 / 96.0;
-        let clamped = dpi_scale
-            .clamp(1.0, 2.5)
-            .min((screen_w - 32) as f32 / EXP_W as f32);
-        if st.last_screen_w != screen_w || (st.scale - clamped).abs() > 0.01 {
-            st.last_screen_w = screen_w;
-            st.scale = clamped;
-            needs_redraw = true;
+        let mut display = DISPLAY.lock();
+        let (left, top, right, bottom) = display.0;
+        // The display may have been resized, moved or unplugged.
+        if let Some(now) = display_at((left + right) / 2, (top + bottom) / 2) {
+            let scale = display_scale(now);
+            if now != display.0 || (st.scale - scale).abs() > 0.01 {
+                *display = (now, None);
+                st.scale = scale;
+                needs_redraw = true;
+            }
         }
     }
     needs_redraw |= sync_visibility(hwnd, hide);
@@ -487,8 +561,10 @@ pub(super) fn escape_down() -> bool {
 }
 
 pub(super) fn present(hwnd: Window, frame: &Pixmap, _scale: f32) {
-    let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
-    present_layered(hwnd, x, 0, frame);
+    let (left, top, right, _) = DISPLAY.lock().0;
+    let x = (left + right - frame.width() as i32) / 2;
+    present_layered(hwnd, x, top, frame);
+    buadive_cursor::record_layer(hwnd.0 as isize, x, top, frame);
 }
 
 fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {

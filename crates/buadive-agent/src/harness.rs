@@ -68,6 +68,12 @@ pub struct LiveStatus {
     pub network_badge: Option<String>,
     /// Actionable user-facing network guidance when internet health drops
     pub network_prompt: Option<String>,
+    /// Checklist items done, and how many there are. (0, 0) without a checklist.
+    pub steps: (usize, usize),
+    /// Buttons that answer the question the last job ended with. Empty if there is none.
+    pub question: Vec<String>,
+    /// The last job really did what was asked. False while it runs, and after a stop, question or problem.
+    pub succeeded: bool,
 }
 
 impl LiveStatus {
@@ -77,6 +83,8 @@ impl LiveStatus {
         self.output_updated_at = Some(Instant::now());
         self.draft_text.clear();
         self.output_quiet = false;
+        self.question.clear();
+        self.succeeded = false;
     }
 
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
@@ -92,6 +100,61 @@ impl LiveStatus {
             .map_or(now, |(start, _, _)| *start);
         self.action_flash = (self.activity == Activity::Acting).then(|| (start, now, label.clone()));
         self.tool_text = format!("{label}…");
+    }
+}
+
+/// What came of the plans for one request, to know when a plan without steps means "finished".
+#[derive(Debug, Default)]
+struct PlanLog {
+    goal: String,
+    last_tool: String,
+    /// Something was done, not only looked at.
+    acted: bool,
+    /// Plans without steps in a row.
+    empty: usize,
+}
+
+impl PlanLog {
+    /// New words make it another request.
+    fn about(&mut self, goal: &str) {
+        if self.goal != goal {
+            *self = Self { goal: goal.to_owned(), ..Self::default() };
+        }
+    }
+
+    fn worked(&mut self, goal: &str, tool: &str) {
+        self.about(goal);
+        self.last_tool = tool.to_owned();
+        self.acted |= is_mutating_desktop_tool(tool) && !matches!(tool, "screenshot" | "watch_dom" | "camera");
+        self.empty = 0;
+    }
+
+    fn failed(&mut self, goal: &str) {
+        *self = Self { goal: goal.to_owned(), ..Self::default() };
+    }
+
+    fn planned_nothing(&mut self, goal: &str) {
+        self.about(goal);
+        self.empty += 1;
+    }
+
+    /// The model has nothing left to do and only forgot to say so.
+    fn is_finished(&self, goal: &str, task: &TaskRecord) -> bool {
+        self.goal == goal
+            && self.acted
+            && self.empty > 0
+            && task.open_items().is_empty()
+            && (self.pointed_out() || self.empty > 1)
+    }
+
+    /// Notes that point something out are the whole answer.
+    fn pointed_out(&self) -> bool {
+        matches!(self.last_tool.as_str(), "note" | "annotate_screen" | "highlight")
+    }
+
+    /// The model saw the finished sentence and found nothing to do in it, often because it was misheard.
+    fn is_meaningless(&self, goal: &str, task: &TaskRecord) -> bool {
+        self.goal == goal && self.empty > 0 && task.completed_effects.is_empty()
     }
 }
 
@@ -307,15 +370,22 @@ impl AgentHarness {
             status.output_clock.clear();
             status.action_flash = None;
             status.output_updated_at = None;
+            status.steps = (0, 0);
+            status.question.clear();
+            status.succeeded = false;
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
         // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
         struct RunActiveGuard {
             live_status: Arc<RwLock<LiveStatus>>,
             dom_watch_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+            cursor: Option<buadive_cursor::CursorAnimator>,
         }
         impl Drop for RunActiveGuard {
             fn drop(&mut self) {
+                if let Some(ref c) = self.cursor {
+                    c.working(false);
+                }
                 let mut st = self.live_status.write();
                 st.running = false;
                 st.draft_text.clear();
@@ -329,7 +399,11 @@ impl AgentHarness {
         let _run_guard = RunActiveGuard {
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),
+            cursor: self.executor.cursor.clone().filter(|_| cfg.animate_cursor),
         };
+        if let Some(ref c) = _run_guard.cursor {
+            c.working(true);
+        }
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
         }
@@ -396,6 +470,7 @@ impl AgentHarness {
         // and recent canvas shape geometry across consecutive turns in the same session!
         let stopped = resume.is_some_and(|p| p.stopped);
         let continues = agenda::is_continue(&input.text);
+        let mut new_job = continuation.is_none() && !continues;
         let mut task_record = match resume.filter(|_| !stopped || continues).and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
                 if !stopped && prev_rec.try_fill_pending_draft(&input) {
@@ -409,12 +484,15 @@ impl AgentHarness {
                         ),
                     );
                     prev_rec.remember_words(&input);
+                    new_job = false;
                 } else {
                     // Earlier sentences still count when the last answer asked for more, when the user
                     // says "continue", and for the rest of the same sentence. Otherwise a new job begins.
                     let answers_a_question = resume.is_some_and(|p| !p.success) && !agenda::starts_new_job(&input);
                     if continuation.is_none() && !answers_a_question && !continues {
                         prev_rec.start_job(&input);
+                    } else {
+                        new_job = false;
                     }
                     prev_rec.ingest_utterance(&input);
                 }
@@ -429,6 +507,10 @@ impl AgentHarness {
             }
             _ => TaskRecord::from_utterance(&input),
         };
+        // Notes about the last job would only be in the way of another one.
+        if new_job {
+            buadive_cursor::clear_notes();
+        }
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
             .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
@@ -465,6 +547,7 @@ impl AgentHarness {
         let mut model_executed_actions = 0usize;
         let mut unexecuted_done_rejects = 0usize;
         let mut done_guard = DoneGuard::default();
+        let mut plan_log = PlanLog::default();
         let mut missing_visual_checks = 0usize;
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
@@ -693,7 +776,9 @@ impl AgentHarness {
                             total_history_turns += 1;
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
                             log("Interruption completed", &final_summary);
-                            self.live_status.write().publish_reply(&final_summary);
+                            let mut st = self.live_status.write();
+                            st.publish_reply(&final_summary);
+                            st.succeeded = really_done(&final_summary, &task_record);
                         } else {
                             log("Discarded current task", &input.text);
                         }
@@ -702,6 +787,12 @@ impl AgentHarness {
                             break;
                         };
                         restore = Some(old);
+                    }
+                    Change::Interrupt(next) if plan_log.is_meaningless(&input.text, &task_record) => {
+                        log("Dropped a request without anything to do", &input.text);
+                        input = next;
+                        task_record.start_job(&input);
+                        buadive_cursor::clear_notes();
                     }
                     Change::Interrupt(next) => {
                         log("Paused task", &input.text);
@@ -723,6 +814,7 @@ impl AgentHarness {
                         }
                         input = next;
                         task_record.start_job(&input);
+                        buadive_cursor::clear_notes();
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
@@ -732,9 +824,11 @@ impl AgentHarness {
                             task_record.remember_words(&input);
                         } else {
                             task_record.start_job(&input);
+                            buadive_cursor::clear_notes();
                         }
                     }
                 }
+                plan_log = PlanLog::default();
                 pending_images.clear();
                 verification_frame = false;
                 parse_failures = 0;
@@ -756,6 +850,7 @@ impl AgentHarness {
                     task_record.completed_effects = old.done;
                     task_record.unresolved_steps = old.left;
                     task_record.todo = old.todo;
+                    task_record.asked = None;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
                     last_action_report = old.last_result;
@@ -818,6 +913,7 @@ impl AgentHarness {
                 };
                 if self.hub.is_cancelled() { continue; }
             }
+            self.live_status.write().steps = task_record.steps();
             round += 1;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
@@ -1483,6 +1579,7 @@ impl AgentHarness {
                                 self.traces.update_metrics(&run_id, |m| m.first_effect_ms = Some(eff_ms));
                             }
                             task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
+                            plan_log.worked(&input.text, tool);
                             {
                                 let mut st = self.live_status.write();
                                 st.tool_text = format!("{} ({}ms)", action.summary, action.duration_ms);
@@ -1501,6 +1598,20 @@ impl AgentHarness {
                                 exec_gate.note_dom_refreshed();
                             }
                             last_snap = action.new_snapshot;
+                            // Say that something is open only after seeing it. New speech ends the look
+                            // and is handled below.
+                            let mut opened = None;
+                            if !has_trailing && !local_steered_in_flight && pinned_hwnd.is_none()
+                                && let Some(name) = crate::reply::name_to_open(tool, &args)
+                            {
+                                let mut later = self.hub.subscribe();
+                                opened = tokio::select! {
+                                    biased;
+                                    _ = self.hub.cancelled() => None,
+                                    _ = next_user_intent(&mut later) => None,
+                                    seen = self.seen_in_front(&name) => seen,
+                                };
+                            }
                             if self.hub.is_cancelled() || action.aborted_by_user {
                                 let _ = emergency_release_all_inputs();
                                 final_summary = "Cancelled by user.".into();
@@ -1530,7 +1641,8 @@ impl AgentHarness {
                             verification_state = VerificationState::Verified;
                             // Opening, switching and highlighting are visible.
                             final_quiet = true;
-                            final_summary = std::mem::take(&mut last_action_report);
+                            final_summary = crate::reply::local_ending(
+                                tool, &args, opened.as_deref(), std::mem::take(&mut last_action_report));
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
                                 continue;
@@ -1718,7 +1830,8 @@ impl AgentHarness {
                 self.live_status.write().activity = Activity::Verifying;
                 verify_passes += 1;
                 needs_visual_verify = false;
-                if let Some(ref c) = self.executor.cursor {
+                // Captures leave our own windows out on Windows, but not on a Mac.
+                if cfg!(target_os = "macos") && let Some(ref c) = self.executor.cursor {
                     c.hide();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2207,6 +2320,7 @@ impl AgentHarness {
                                 }
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
+                                plan_log.worked(&planned_for.text, &exec.tool);
                                 if let Some(s) = exec.new_snapshot {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
@@ -2447,6 +2561,7 @@ impl AgentHarness {
 
             let checklist = extract_checklist(&resp.raw_text);
             let ticked = task_record.apply_checklist(checklist.todo, &checklist.finished);
+            self.live_status.write().steps = task_record.steps();
 
             // A CLI may mistake the absence of an in-process canvas for a missing
             // renderer. Recover once, without repeating any already executed action.
@@ -2608,7 +2723,8 @@ impl AgentHarness {
                         self.live_status.write().activity = Activity::Verifying;
                         verify_passes += 1;
                         needs_visual_verify = false;
-                        if let Some(ref c) = self.executor.cursor {
+                        // Captures leave our own windows out on Windows, but not on a Mac.
+                        if cfg!(target_os = "macos") && let Some(ref c) = self.executor.cursor {
                             c.hide();
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2741,6 +2857,21 @@ impl AgentHarness {
                 AgentDecision::Steps { thought, steps } if steps.is_empty() => {
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
                         "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
+                    if planned_for.is_final {
+                        plan_log.planned_nothing(&planned_for.text);
+                    }
+                    if !continuous_mode && input.is_final && plan_log.is_finished(&input.text, &task_record) {
+                        final_success = true;
+                        final_quiet = true;
+                        final_summary = if plan_log.pointed_out() { "Here it is." } else { "Done." }.into();
+                        if !pending.is_empty() {
+                            transition = Some(Change::Finished);
+                            continue;
+                        }
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted, "Done", &final_summary)
+                            .with_duration(started.elapsed().as_millis() as u64));
+                        break;
+                    }
                     if !input.is_final
                         && let Ok(Some(ev)) = tokio::time::timeout(
                             std::time::Duration::from_millis(900), next_user_intent(steer_rx)).await
@@ -3150,7 +3281,8 @@ impl AgentHarness {
                                 self.live_status.write().activity = Activity::Verifying;
                                 verify_passes += 1;
                                 needs_visual_verify = false;
-                                if let Some(ref c) = self.executor.cursor {
+                                // Captures leave our own windows out on Windows, but not on a Mac.
+                                if cfg!(target_os = "macos") && let Some(ref c) = self.executor.cursor {
                                     c.hide();
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -3297,7 +3429,35 @@ impl AgentHarness {
                             repeat_count = 0;
                         }
 
-                        self.set_status_text(format!("Step {} · {}", step, planned.tool));
+                        // Recording and the camera run only when the user's own words ask for them.
+                        let mut consent = None;
+                        if crate::eyes::needs_consent(&planned.tool) {
+                            match crate::eyes::check(&planned.tool, &task_record) {
+                                Ok(given) => consent = Some(given),
+                                Err(question) => {
+                                    task_record.reopen(&ticked);
+                                    if let Some(question) = question {
+                                        task_record.asked = Some((planned.tool.clone(), task_record.source_utterances.len()));
+                                        final_success = false;
+                                        final_quiet = false;
+                                        final_summary = question.into();
+                                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                                            "Needs Input", question));
+                                        aborted = true;
+                                    } else {
+                                        batch_reports.push(format!(
+                                            "- {} ERROR: refused, because the user did not ask for it. Go on without it.", planned.tool));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        self.set_status_text(if consent.is_some() {
+                            crate::executor::action_label(&planned.tool).to_owned()
+                        } else {
+                            format!("Step {} · {}", step, planned.tool)
+                        });
                         {
                             let mut st = self.live_status.write();
                             st.begin_tool(&planned.tool, &planned.args);
@@ -3326,16 +3486,18 @@ impl AgentHarness {
                             }
                         }
                         let observe_after = step_needs_observe[idx];
-                        let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom");
+                        let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom")
+                            || crate::executor::waits_for_click(&planned.tool, &planned.args);
                         let exec_res = {
-                            let exec_fut = self.executor.execute_observed(
-                                &planned.tool,
-                                &planned.args,
-                                last_snap.as_ref(),
-                                &cfg,
-                                observe_after,
-                                Some(self.hub.clone()),
-                            );
+                            let exec_fut = async {
+                                let hub = self.hub.clone();
+                                match consent {
+                                    Some(given) => self.executor.execute_asked(
+                                        &planned.tool, &planned.args, last_snap.as_ref(), &cfg, hub, given).await,
+                                    None => self.executor.execute_observed(
+                                        &planned.tool, &planned.args, last_snap.as_ref(), &cfg, observe_after, Some(hub)).await,
+                                }
+                            };
                             tokio::pin!(exec_fut);
                             loop {
                                 tokio::select! {
@@ -3411,6 +3573,9 @@ impl AgentHarness {
                                     &exec.summary,
                                     VerificationState::Executed,
                                 );
+                                // A guided click is one step of a longer job, not the whole answer.
+                                let guided = crate::executor::waits_for_click(&exec.tool, &planned.args);
+                                plan_log.worked(&planned_for.text, if guided { "guided_click" } else { exec.tool.as_str() });
                                 // Track exact canvas shape geometry & labels across turns (100% general
                                 // across Excalidraw, Figma, Paint, Slides, Miro, etc.)!
                                 if last_snap.as_ref().is_some_and(is_canvas_app_snap) {
@@ -3637,6 +3802,7 @@ impl AgentHarness {
                             Err(err) => {
                                 escalation.record_stuck(&rescue_model);
                                 self.live_status.write().action_flash = None;
+                                plan_log.failed(&planned_for.text);
                                 task_record.reopen(&ticked);
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
@@ -3709,6 +3875,8 @@ impl AgentHarness {
             st.publish_reply(&final_summary);
             let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
             st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
+            if !stopped { st.question = crate::reply::question_labels(&final_summary); }
+            st.succeeded = final_success && !stopped && really_done(&final_summary, &task_record);
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {
@@ -3865,6 +4033,20 @@ impl AgentHarness {
         true
     }
 
+    /// The name of what was just opened, once its window is in front. Looks for at most 1.5 seconds.
+    async fn seen_in_front(&self, name: &str) -> Option<String> {
+        let end = Instant::now() + Duration::from_millis(1500);
+        loop {
+            let windows = self.executor.uia.list_windows().await.unwrap_or_default();
+            let front = windows.iter().find(|w| w.is_foreground && !buadive_uia::is_self_window(w));
+            let seen = front.and_then(|w| crate::reply::name_in_window(name, &w.title, &w.process_name));
+            if seen.is_some() || Instant::now() >= end {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
     fn apply_steer_event(
         &self,
         run_id: &str,
@@ -3889,11 +4071,16 @@ impl AgentHarness {
                 }
                 if agenda::is_discard(&ev.text) {
                     task.start_job(ev);
+                    buadive_cursor::clear_notes();
                 } else {
                     task.remember_words(ev);
                 }
                 self.traces.update_goal(run_id, &input.text);
-                self.live_status.write().goal = input.text.clone();
+                {
+                    let mut st = self.live_status.write();
+                    st.goal = input.text.clone();
+                    st.question.clear();
+                }
                 let label = if ev.is_final {
                     "Final Utterance Steer"
                 } else {
@@ -4001,6 +4188,11 @@ impl DoneGuard {
 /// The user has to answer, or something truly stands in the way.
 fn asks_or_blocked(summary: &str) -> bool {
     summary.contains('?') || is_clarification_or_incomplete(summary) || reports_blocker(summary)
+}
+
+/// Whether a reply that was accepted as done also stands for a real success.
+fn really_done(summary: &str, task: &TaskRecord) -> bool {
+    task.open_items().is_empty() && !asks_or_blocked(summary)
 }
 
 /// A job that ends with open parts says so.
@@ -4908,7 +5100,7 @@ fn missing_draw_tool(summary: &str) -> bool {
 }
 
 /// Whether a confirmation also says that something went wrong, so it must be shown.
-fn mentions_problem(summary: &str) -> bool {
+pub(crate) fn mentions_problem(summary: &str) -> bool {
     let low = summary.to_ascii_lowercase().replace('’', "'");
     low.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|word| {
         ["n't", "fail", "error", "permission"].iter().any(|part| word.contains(part))
@@ -5173,6 +5365,52 @@ mod tests {
         }
         let mut endless = DoneGuard::default();
         assert_eq!((1..200).filter(|n| endless.refuse(&task, "Found it.", *n).is_some()).count(), 24);
+    }
+
+    #[test]
+    fn a_plan_without_steps_ends_a_finished_job() {
+        let mut task = job_with_parts(&[], &[]);
+        let mut log = super::PlanLog::default();
+        // Nothing done yet: ask again, and do not keep it for later.
+        log.planned_nothing("where is it");
+        log.planned_nothing("where is it");
+        assert!(!log.is_finished("where is it", &task) && log.is_meaningless("where is it", &task));
+        // A note is the whole answer.
+        log.worked("where is it", "note");
+        task.record_effect(1, "note", "Wrote a note", super::VerificationState::Executed);
+        assert!(!log.is_finished("where is it", &task));
+        log.planned_nothing("where is it");
+        assert!(log.is_finished("where is it", &task) && !log.is_meaningless("where is it", &task));
+        assert!(!log.is_finished("where is it", &job_with_parts(&["find it", "open it"], &[1])));
+        // New words are not answered by the old note.
+        assert!(!log.is_finished("where is the other one", &task));
+        // Any other action needs the same empty answer twice, and a failed one is never finished.
+        log.worked("open it", "click");
+        log.planned_nothing("open it");
+        assert!(!log.is_finished("open it", &task));
+        log.planned_nothing("open it");
+        assert!(log.is_finished("open it", &task));
+        log.failed("open it");
+        log.planned_nothing("open it");
+        log.planned_nothing("open it");
+        assert!(!log.is_finished("open it", &task));
+        // Looking is not doing.
+        log.worked("open it", "screenshot");
+        log.planned_nothing("open it");
+        log.planned_nothing("open it");
+        assert!(!log.is_finished("open it", &task));
+    }
+
+    #[test]
+    fn success_means_that_everything_was_done() {
+        let task = job_with_parts(&["find a train", "book a room"], &[1]);
+        assert_eq!(task.steps(), (1, 2));
+        assert!(!super::really_done("Here it is.", &task));
+        let done = job_with_parts(&["find a train", "book a room"], &[1, 2]);
+        assert!(super::really_done("Here it is. Your room is booked.", &done));
+        for text in ["Which room do you want?", "I couldn't open the page."] {
+            assert!(!super::really_done(text, &done), "{text}");
+        }
     }
 
     #[test]

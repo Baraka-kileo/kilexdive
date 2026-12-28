@@ -10,13 +10,14 @@ use buadive_cursor::{
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_notes, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
-    Note, MAX_NOTES, MAX_NOTE_WORDS, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
+    wait_for_note_click, Note, Shape, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +72,8 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "draw_strokes" => "Drawing",
         "snippet" => "Capturing region",
         "screenshot" => "Capturing screen",
+        "record" => "Recording",
+        "camera" => "Looking through the camera",
         "note" => "Writing notes",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
@@ -230,31 +233,41 @@ impl ToolExecutor {
         };
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
+            let go_on = match (cursor, target) {
+                (Some(c), Some((x, y))) => c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple),
+                // Nowhere to point: the pointer stays where it is.
+                _ => !cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()),
+            };
+            anyhow::ensure!(go_on, "Cancelled by user");
+            Ok(())
+        };
+        // Lights up the item, if known, and waits for the pointer, so the click is seen where it happens.
+        let land = |item: Option<(i32, i32, i32, i32)>| -> Result<()> {
             if let Some(c) = cursor {
-                let (x, y) = target.unwrap_or_else(|| action_anchor(last_snap));
-                anyhow::ensure!(c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple), "Cancelled by user");
+                if let Some(item) = item { c.outline(item, false); }
+                anyhow::ensure!(c.arrive(), "Cancelled by user");
             }
             Ok(())
         };
+        // Shows which part of the screen was looked at. Drawn after the capture.
+        let frame = |(l, t, w, h): (i32, i32, i32, i32)| {
+            if let Some(c) = cursor {
+                c.shape(Shape::Cross);
+                c.outline((l, t, l + w, t + h), true);
+            }
+        };
         let focus = || last_snap.and_then(|s| s.nodes.iter()
             .find(|n| n.has_focus && !n.rect.is_empty()).map(UiNode::center));
-        // Cues for non-spatial tools also run on the zero-model-turn path.
-        // Skip cursor glide on `wait` / `watch_dom` so passive waits add 0ms latency and never
-        // stall between `cv_baseline` capture and visual-change polling!
-        if cursor.is_some() {
+        // Tools without a place on the screen do not move the pointer. Waits never do, so that
+        // nothing stalls between the `cv_baseline` capture and the polling.
+        if let Some(c) = cursor {
+            c.shape(pointer_shape(tool));
             match tool {
-                "open_app" | "open_url" | "switch_tab" | "open_path" | "list_windows" | "list_apps"
-                | "list_files" | "read_file" | "memory_search" | "memory_read" | "memory_save"
-                | "inspect" | "clear_annotations" | "app_control" => {
-                    cue(None, &action_caption(tool, args), false)?;
-                }
                 "clipboard_read" | "clipboard_write" | "clipboard_copy_files" => {
                     cue(focus(), &action_caption(tool, args), false)?;
                 }
-                // Capture before showing a new cue, including full-screen and region snippets.
-                "screenshot" | "snippet" => {
-                    if let Some(c) = cursor { c.hide(); }
-                }
+                // Captures leave our own windows out on Windows, but not on a Mac.
+                "screenshot" | "snippet" if cfg!(target_os = "macos") => c.hide(),
                 _ => {}
             }
         }
@@ -704,7 +717,10 @@ impl ToolExecutor {
                             } else {
                                 cfg.cursor_glide_ms.min(55)
                             };
-                            let ok = animator.glide_to(cx, cy, glide_ms, &summary, true);
+                            let item = matched_node
+                                .map(|n| edges(&n.rect))
+                                .or_else(|| number_hit.as_ref().map(|(_, c)| c.rect));
+                            let ok = animator.glide_to(cx, cy, glide_ms, &summary, true) && land(item).is_ok();
                             if !ok {
                                 aborted_by_user = true;
                             }
@@ -823,7 +839,8 @@ impl ToolExecutor {
                     let (cx, cy) = node.center();
                     if cfg.animate_cursor {
                         if let Some(ref animator) = self.cursor {
-                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false);
+                            let ok = animator.glide_to(cx, cy, cfg.cursor_glide_ms, "Typing", false)
+                                && animator.arrive();
                             if !ok {
                                 aborted_by_user = true;
                             }
@@ -886,7 +903,9 @@ impl ToolExecutor {
                 if cfg.animate_cursor {
                     if let Some(ref animator) = self.cursor {
                         let (cx, cy) = node.center();
-                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
+                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true)
+                            || land(Some(edges(&node.rect))).is_err()
+                        {
                             aborted_by_user = true;
                         }
                     }
@@ -915,6 +934,7 @@ impl ToolExecutor {
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
                 cue(Some(node.center()), &summary, true)?;
+                land(Some(edges(&node.rect)))?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -936,6 +956,7 @@ impl ToolExecutor {
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
                 cue(Some(node.center()), &summary, true)?;
+                land(Some(edges(&node.rect)))?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -970,6 +991,10 @@ impl ToolExecutor {
                 });
                 summary = format!("Pressing {}", keys);
                 cue(hover_xy.or_else(focus), &summary, false)?;
+                if let Some(c) = cursor && keys.replace(' ', "").eq_ignore_ascii_case(PASTE) {
+                    let place = hover_xy.or_else(focus).or_else(|| last_snap.map(|s| s.window.rect.center()));
+                    if let Some((x, y)) = place { c.carry_to(x, y); }
+                }
                 if window != 0 {
                     let _ = focus_window_by_hwnd(window);
                 }
@@ -1097,6 +1122,7 @@ impl ToolExecutor {
                     relative: req.relative,
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
+                land(None)?;
                 let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
                     cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
                 });
@@ -1244,6 +1270,7 @@ impl ToolExecutor {
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
+                land(None)?;
                 mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
                 output = format!(
                     "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
@@ -1467,6 +1494,7 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
+                let region = matches!(scope, ScreenshotScope::Region { .. });
                 let res = capture_snippet_sized(
                     resolution,
                     scope,
@@ -1506,8 +1534,9 @@ impl ToolExecutor {
                     shot.img_height.max(1),
                     extra.join(" ")
                 );
-                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
-                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
+                if region {
+                    frame((shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height));
+                }
                 if attach {
                     attached_image = Some(ChatImage {
                         mime_type: shot.mime_type,
@@ -1522,11 +1551,28 @@ impl ToolExecutor {
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let (notes, missing) = parse_notes(args, last_snap)?;
                 let count = show_notes(notes, append)?;
-                summary = format!("Wrote {count} note(s) on screen");
+                let mut result = format!("Wrote {count} note(s) on screen");
                 output = format!("Wrote {count} note(s) beside their items. They stay until Esc or the item moves.");
                 if !missing.is_empty() {
                     output += &format!(" Not on screen, so not noted: {}. Do not claim to have shown these.", missing.join(", "));
                 }
+                if waits_for_click(tool, args) {
+                    // Dropping this future, as new speech does, also ends the waiting thread.
+                    let guard = StopOnDrop::default();
+                    let (stop, hub) = (Arc::clone(&guard.0), cancel_hub.clone());
+                    let clicked = tokio::task::spawn_blocking(move || {
+                        wait_for_note_click(Duration::from_secs(60), || {
+                            stop.load(Ordering::Relaxed) || hub.as_ref().is_some_and(|h| h.is_cancelled())
+                        })
+                    })
+                    .await
+                    .unwrap_or(false);
+                    result = if clicked { "The user clicked it" } else { "The user did not click" }.into();
+                    output += &format!(" {result}.");
+                    need_dom_refresh = true;
+                    settle_ms = 120;
+                }
+                summary = result;
             }
 
             "annotate_screen" | "highlight" => {
@@ -1654,6 +1700,7 @@ impl ToolExecutor {
                 let _ = clear_screen_annotations();
                 summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
                 cue(Some((cx, cy)), &summary, true)?;
+                land(Some(cand.rect))?;
                 let is_chromium = last_snap
                     .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 match self.uia.invoke(&cand.element_id).await {
@@ -1797,6 +1844,7 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
+                let region = matches!(scope, ScreenshotScope::Region { .. });
                 let want_som = args
                     .get("som")
                     .and_then(|v| v.as_bool())
@@ -1877,8 +1925,9 @@ impl ToolExecutor {
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
                     som_note
                 );
-                cue(Some((shot.orig_left + shot.orig_width as i32 / 2,
-                    shot.orig_top + shot.orig_height as i32 / 2)), action_label(tool), false)?;
+                if region {
+                    frame((shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height));
+                }
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
@@ -2872,14 +2921,33 @@ pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)
     Ok(strokes)
 }
 
-// Non-spatial actions appear near the upper-left of the active window, away from the notch.
-fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
-    let bounds = snap.map(|s| &s.window).filter(|w| !w.is_minimized && !w.rect.is_empty())
-        .map(|w| (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
-        .or_else(|| foreground_window_rect().map(|(_, l, t, r, b)| (l, t, r, b)));
-    bounds.map_or((96, 144), |(l, t, r, b)| {
-        (l + ((r - l) / 4).min(96), t + ((b - t) / 3).min(154))
-    })
+/// What the pointer looks like during a tool. A cropped area turns it into a cross once it is known.
+fn pointer_shape(tool: &str) -> Shape {
+    match tool {
+        "drag" | "drag_drop" => Shape::Hand,
+        "draw_strokes" | "type_text" => Shape::Pen,
+        "wait" | "watch_dom" => Shape::Ring,
+        _ => Shape::Arrow,
+    }
+}
+
+/// Left, top, right and bottom, as the pointer and the notes take them.
+fn edges(rect: &buadive_uia::Rect) -> (i32, i32, i32, i32) {
+    (rect.left, rect.top, rect.right, rect.bottom)
+}
+
+/// A note that stays until the user has clicked its item: "let me do it, guide me".
+pub(crate) fn waits_for_click(tool: &str, args: &Value) -> bool {
+    tool == "note" && args.get("wait_click").and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[derive(Default)]
+pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Computes a clean, chrome-free content/canvas crop region for Paint, Blender 3D Viewport,
@@ -2952,7 +3020,7 @@ fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope
     None
 }
 
-fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
+pub(crate) fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
     if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
         if arr.len() >= 4 {
             let x = arr[0].as_i64()? as i32;
@@ -3115,6 +3183,11 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
     }
 }
 
+/// The words go on top of the item instead of beside it, as in a translation.
+fn is_over(item: &Value) -> bool {
+    item.get("over").and_then(|v| v.as_bool()) == Some(true)
+}
+
 /// The items of a note request, or the request itself when it is a single note.
 fn note_items(args: &Value) -> Vec<&Value> {
     match args.get("items").and_then(|v| v.as_array()) {
@@ -3157,8 +3230,14 @@ fn is_only_notes(args: &Value, snap: Option<&UiSnapshot>) -> bool {
 /// Finds each item and its words. Also returns the items that are not on the screen.
 fn parse_notes(args: &Value, snap: Option<&UiSnapshot>) -> Result<(Vec<Note>, Vec<String>)> {
     let items = note_items(args);
-    if items.len() > MAX_NOTES {
+    // "over" beside the list counts for all its items.
+    let all_over = is_over(args);
+    let covering = items.iter().filter(|item| all_over || is_over(item)).count();
+    if items.len() - covering > MAX_NOTES {
         return Err(anyhow!("At most {MAX_NOTES} notes at once. Keep the most useful ones, or answer with done."));
+    }
+    if covering > MAX_OVER {
+        return Err(anyhow!("At most {MAX_OVER} items with over at once. Start with the first {MAX_OVER}."));
     }
     let (mut notes, mut missing) = (Vec::new(), Vec::new());
     for item in items {
@@ -3166,13 +3245,16 @@ fn parse_notes(args: &Value, snap: Option<&UiSnapshot>) -> Result<(Vec<Note>, Ve
         let Some(say) = first_text(item, &["say", "label", "text"]) else {
             return Err(anyhow!("note needs 'say' for {at}: a few words to write beside it"));
         };
-        if say.split_whitespace().count() > MAX_NOTE_WORDS {
+        let over = all_over || is_over(item);
+        // A translation is as long as the text it covers.
+        if !over && say.split_whitespace().count() > MAX_NOTE_WORDS {
             return Err(anyhow!("The note for {at} is too long. Use at most 8 words, or answer with done."));
         }
         match note_target(item, snap) {
             Some(node) => notes.push(Note {
-                target: (node.rect.left, node.rect.top, node.rect.right, node.rect.bottom),
+                target: edges(&node.rect),
                 text: say.to_owned(),
+                over,
             }),
             None => missing.push(format!("'{at}'")),
         }
@@ -3887,9 +3969,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(notes.len(), 2);
-        assert_eq!(notes[0], Note { target: (400, 320, 640, 348), text: "Run this".into() });
+        assert_eq!(notes[0], Note { target: (400, 320, 640, 348), text: "Run this".into(), over: false });
         assert_eq!(notes[1].target, notes[0].target);
         assert_eq!(missing, ["'e99'"]);
+        let many = |n: usize, over: bool| {
+            let item = serde_json::json!({"at": "e18", "say": "word ".repeat(MAX_NOTE_WORDS + 1), "over": over});
+            serde_json::json!({"items": vec![item; n]})
+        };
+        let (covering, _) = parse_notes(&many(MAX_OVER, true), Some(&snap)).unwrap();
+        assert!(covering.len() == MAX_OVER && covering.iter().all(|n| n.over));
+        assert!(parse_notes(&many(MAX_OVER + 1, true), Some(&snap)).is_err());
+        assert!(parse_notes(&many(1, false), Some(&snap)).is_err());
+        let whole = serde_json::json!({"over": true, "items": [{"at": "e18", "say": "x"}]});
+        assert!(parse_notes(&whole, Some(&snap)).unwrap().0[0].over);
+        assert!(waits_for_click("note", &serde_json::json!({"at": "e18", "say": "Click", "wait_click": true})));
+        assert!(!waits_for_click("note", &whole));
         let long = "word ".repeat(MAX_NOTE_WORDS + 1);
         for bad in [
             serde_json::json!({"at": "e99", "say": "Gone"}),

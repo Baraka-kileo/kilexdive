@@ -1,8 +1,10 @@
 pub mod annotate;
 pub mod apps;
 mod caption;
+pub mod camera;
 pub mod clipboard;
 pub mod cv_watch;
+pub mod face;
 pub mod input;
 pub mod lens;
 pub mod notes;
@@ -12,6 +14,8 @@ mod panel;
 #[cfg(target_os = "macos")]
 pub mod panel;
 mod placement;
+mod record;
+pub mod recorder;
 pub mod screenshot;
 pub mod som;
 pub mod typography;
@@ -40,8 +44,10 @@ pub use input::{
 pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
-pub use notes::{clear_notes, show_notes, Note, MAX_NOTES, MAX_NOTE_WORDS};
-pub use overlay::{CursorAnimator, CursorState};
+pub use notes::{clear_notes, show_notes, wait_for_note_click, Note, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
+pub use overlay::{pointer_position, CursorAnimator, CursorState, Shape};
+pub use record::{record_layer, record_layer_gone};
+pub use panel::active_monitor;
 pub use screenshot::{
     capture_raw_bgra_frame, capture_screenshot, capture_screenshot_with_som, capture_snippet,
     capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,

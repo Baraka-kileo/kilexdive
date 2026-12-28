@@ -164,6 +164,9 @@ pub struct TaskRecord {
     pub unresolved_steps: Vec<String>,
     #[serde(default)]
     pub todo: Vec<TodoItem>,
+    /// The tool we asked permission for, and how many sentences had been said by then.
+    #[serde(default)]
+    pub asked: Option<(String, usize)>,
     pub verification_state: VerificationState,
     pub verification_evidence: Vec<String>,
 }
@@ -182,6 +185,7 @@ impl TaskRecord {
             canvas_shapes: Vec::new(),
             unresolved_steps: Vec::new(),
             todo: Vec::new(),
+            asked: None,
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
         };
@@ -244,6 +248,7 @@ impl TaskRecord {
         self.completed_effects.clear();
         self.unresolved_steps.clear();
         self.todo.clear();
+        self.asked = None;
         self.goal = ev.text.trim().to_string();
         self.remember_words(ev);
     }
@@ -290,6 +295,11 @@ impl TaskRecord {
                 item.done = false;
             }
         }
+    }
+
+    /// How many checklist items are done, and how many there are.
+    pub(crate) fn steps(&self) -> (usize, usize) {
+        (self.todo.iter().filter(|item| item.done).count(), self.todo.len())
     }
 
     /// The open checklist items with their numbers: "2. mail Ana".

@@ -2832,6 +2832,20 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
+                "Speak answers",
+                "Says short results aloud. Start talking or press Esc to stop it.",
+                s.cfg_snapshot.voice.speak_answers,
+                "sw-speak-answers",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.speak_answers = !s.cfg_snapshot.voice.speak_answers;
+                    if !s.cfg_snapshot.voice.speak_answers {
+                        buadive_voice::stop_speaking();
+                    }
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
                 s.cfg_snapshot.voice.contextual_correction,

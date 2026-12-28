@@ -8,5 +8,6 @@ mod platform;
 mod platform;
 
 pub(crate) use platform::*;
+pub use platform::active_monitor;
 #[cfg(target_os = "macos")]
 pub use platform::{appkit_rect, escape_down, image_from_pixmap, new_panel, on_main, show_image};
