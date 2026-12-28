@@ -30,7 +30,7 @@ TOOLS:
 6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
 7. list_windows {} — list open desktop windows.
 8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window.
-9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y).
+9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y). With (x,y) always add name, the exact label on it, so a neighbour is never hit.
 10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.

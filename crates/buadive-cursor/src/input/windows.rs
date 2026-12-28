@@ -854,7 +854,8 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
 /// editors (Notepad RichEditD2DPT), Electron, and Chromium never drop or repeat characters!
 pub fn type_unicode_text(text: &str) -> Result<()> {
     let char_count = text.chars().count();
-    let pace_ms = if char_count <= 80 { 2 } else { 1 };
+    // The Windows 11 Notepad repeats or loses letters that come faster than this.
+    let pace_ms = if char_count <= 80 { 8 } else { 5 };
     for ch in text.chars() {
         if ch == '\n' {
             send_inputs(&[vk_input(VK_RETURN, false), vk_input(VK_RETURN, true)])?;

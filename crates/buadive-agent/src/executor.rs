@@ -683,7 +683,19 @@ impl ToolExecutor {
                     _ => None,
                 };
 
-                let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                // A position read from a small picture is often a few pixels off and hits the button beside
+                // it. With a name, the real control near that position is used instead.
+                let mut seen_near = None;
+                if let (None, Some(name), Some(at)) = (id, name, explicit_xy) {
+                    let roles = ["btn", "link", "tab", "menu", "item", "chk"].map(String::from).to_vec();
+                    let query = self.uia.query_controls(window, roles, Some(name.to_string()), 12);
+                    if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_millis(600), query).await {
+                        seen_near = nearest_named(found, name, at);
+                    }
+                }
+                let mut matched_node: Option<&UiNode> = seen_near
+                    .as_ref()
+                    .or_else(|| last_snap.and_then(|s| s.find_node(id, name)));
                 let number_hit = if matched_node.is_none() {
                     args.get("number")
                         .and_then(|v| v.as_u64())
@@ -877,7 +889,7 @@ impl ToolExecutor {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
-                    if !value_set && !text.is_empty() {
+                    if !value_set && !text.is_empty() && !paste_long_text(text).await? {
                         type_unicode_text(text)?;
                     }
                     if press_enter {
@@ -2580,6 +2592,44 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
     }
 }
 
+/// Long text goes in at once through the clipboard, which gets its own text back afterwards. That is
+/// quicker than keys, no letter is lost, and a new line cannot send a message. False when it must be
+/// typed: the text is short, or the clipboard holds something that could not be put back.
+async fn paste_long_text(text: &str) -> Result<bool> {
+    const KEPT: usize = 32_000;
+    if text.chars().count() <= 60 && !text.contains('\n') {
+        return Ok(false);
+    }
+    let before = match clipboard_read(KEPT) {
+        Ok(ClipboardContent::Text(t)) if t.chars().count() < KEPT => Some(t),
+        Ok(ClipboardContent::Empty) => None,
+        _ => return Ok(false),
+    };
+    if clipboard_write_text(text).is_err() {
+        return Ok(false);
+    }
+    send_hotkey(PASTE)?;
+    // The app reads the clipboard a moment later.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    if let Some(before) = before {
+        let _ = clipboard_write_text(&before);
+    }
+    Ok(true)
+}
+
+/// The control with this name that is nearest to a position the AI read from a picture.
+fn nearest_named(nodes: Vec<UiNode>, name: &str, (x, y): (i32, i32)) -> Option<UiNode> {
+    let name = name.trim().to_lowercase();
+    let far = |n: &UiNode| {
+        let (cx, cy) = n.center();
+        (cx - x).abs().max((cy - y).abs())
+    };
+    nodes
+        .into_iter()
+        .filter(|n| n.name.trim().to_lowercase() == name && !n.rect.is_empty() && far(n) <= 220)
+        .min_by_key(|n| far(n))
+}
+
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
 
@@ -3790,6 +3840,18 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn a_named_position_finds_the_real_button_beside_it() {
+        let make = |id: &str, name: &str, left: i32| serde_json::from_value::<UiNode>(serde_json::json!({
+            "id": id, "role": "btn", "name": name, "actions": [],
+            "rect": {"left": left, "top": 80, "right": left + 40, "bottom": 120}
+        })).unwrap();
+        let all = || vec![make("q1", "Search", 900), make("q2", "Create", 950), make("q3", "Create", 100)];
+        assert_eq!(nearest_named(all(), "create", (920, 100)).unwrap().id, "q2");
+        assert!(nearest_named(all(), "Create", (500, 600)).is_none());
+        assert!(nearest_named(all(), "Notifications", (920, 100)).is_none());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::corrector::ContextSpeechCorrector;
+use crate::ending::{ending, Ending, CATCH_UP_FRAMES, PATIENT_FRAMES, QUICK_FRAMES};
 use crate::ffi::TranscribeEngine;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
@@ -796,7 +797,11 @@ fn run_continuous_listening(
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
-            if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+            let mut fed = stt.feed_voiced(&frame, voiced);
+            if quiet_frames == CATCH_UP_FRAMES {
+                fed = fed.and_then(|_| stt.catch_up());
+            }
+            if let Ok(text) = fed {
                 let trimmed = text.trim();
                 // The loudspeakers must never start, change or confirm anything. "Stop" always counts.
                 let heard = match &own_voice {
@@ -900,7 +905,12 @@ fn run_continuous_listening(
 
             // Wall-clock gaps between recognizer updates are not pauses. On a
             // loaded CPU, several voiced frames can share the same transcript.
-            let vad_done = ended || quiet_frames >= silence_limit;
+            let sounds = if quiet_frames >= CATCH_UP_FRAMES { ending(&last_partial) } else { Ending::Unclear };
+            let vad_done = match sounds {
+                Ending::Finished => ended || quiet_frames >= silence_limit.min(QUICK_FRAMES),
+                Ending::Unfinished => quiet_frames >= silence_limit + PATIENT_FRAMES,
+                Ending::Unclear => ended || quiet_frames >= silence_limit,
+            };
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
                 let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());

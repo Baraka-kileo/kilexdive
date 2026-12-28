@@ -748,15 +748,29 @@ impl TranscribeEngine {
         }
     }
 
+    /// Writes out the words that no partial has covered yet, once the speaker pauses.
+    pub fn catch_up(&mut self) -> Result<String> {
+        if self.stream_active && self.uses_windowed_run() && self.has_new_speech() {
+            let pcm = self.moonshine_window.window_pcm.clone();
+            self.moonshine_window.active_text = self.run_oneshot(&pcm)?;
+            self.moonshine_window.last_decoded_len = pcm.len();
+        }
+        self.current_text()
+    }
+
+    /// Whether speech, and not only silence, came after the last decode.
+    fn has_new_speech(&self) -> bool {
+        let w = &self.moonshine_window;
+        w.voiced_samples >= 3_200 && w.window_pcm.len() > w.last_decoded_len + w.quiet_samples
+    }
+
     pub fn finalize(&mut self) -> Result<String> {
         if !self.stream_active {
             return Ok(String::new());
         }
         if self.uses_windowed_run() {
-            let cur_len = self.moonshine_window.window_pcm.len();
-            if self.moonshine_window.voiced_samples >= 3_200
-                && cur_len > self.moonshine_window.last_decoded_len
-            {
+            // Only silence was added since the last decode, so its words are still right.
+            if self.has_new_speech() {
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
                 if let Ok(decoded) = self.run_oneshot(&pcm) {
                     self.moonshine_window.active_text = decoded;

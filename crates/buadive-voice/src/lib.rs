@@ -2,6 +2,7 @@ pub mod capture;
 pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;
+mod ending;
 pub mod ffi;
 pub mod resampler;
 pub mod ring;
