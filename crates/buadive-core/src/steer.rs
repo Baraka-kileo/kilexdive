@@ -315,6 +315,8 @@ pub struct SteeringHub {
     cancel_epoch: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
+    /// The utterance that ended last.
+    ended: Arc<AtomicU64>,
 }
 
 impl Default for SteeringHub {
@@ -336,7 +338,19 @@ impl SteeringHub {
             cancel_epoch: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            ended: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The user stopped speaking and the words stayed as they were sent. This is no event, because
+    /// a repeated sentence could run a finished command again.
+    pub fn mark_ended(&self, utterance: u64) {
+        self.ended.store(utterance, Ordering::SeqCst);
+    }
+
+    pub fn has_ended(&self, input: &SteerEvent) -> bool {
+        input.source == SteerSource::VoicePartial
+            && input.utterance.is_some_and(|u| u != 0 && u == self.ended.load(Ordering::SeqCst))
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SteerEvent> {
@@ -474,4 +488,15 @@ fn provisional_revision_replaces_tail_without_erasing_stable_prefix() {
     assert_eq!(ev.text, "Open YouTube. find Niko Omilana's most popular video");
     assert!(ControlPriority::EmergencyStop < ControlPriority::CorrectionOrHold);
     assert!(ControlPriority::DesktopExecution < ControlPriority::VisualCapture);
+}
+
+#[test]
+fn the_end_of_speech_is_known_without_repeating_the_command() {
+    let hub = SteeringHub::new();
+    let mut events = hub.subscribe();
+    let said = SteerEvent::voice_partial("Click the button", "Click the button", 3).in_session(4).in_utterance(7);
+    assert!(!hub.has_ended(&said));
+    hub.mark_ended(7);
+    assert!(hub.has_ended(&said) && events.try_recv().is_err());
+    assert!(!hub.has_ended(&said.clone().in_utterance(8)), "the next sentence is still open");
 }

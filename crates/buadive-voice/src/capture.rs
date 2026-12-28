@@ -985,10 +985,11 @@ fn run_continuous_listening(
                         // Before the check for a cancel, because "Stop" may be heard before "listening".
                         tracing::info!("App commands: {commands:?}");
                         hub.send_app_commands(&commands);
-                    } else if speech_epoch != hub.cancel_epoch()
-                        || same_transcript(&chosen, &sent_partial)
-                    {
+                    } else if speech_epoch != hub.cancel_epoch() {
                         // Stop must also suppress a late confirmation after cancellation.
+                    } else if same_transcript(&chosen, &sent_partial) {
+                        // The words are known already. Only their end is news.
+                        hub.mark_ended(utterance);
                     } else if let SteerDecision::Finalize {
                         full, word_count, ..
                     } = steerer.on_final(&chosen)

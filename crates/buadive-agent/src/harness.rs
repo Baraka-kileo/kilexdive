@@ -1019,6 +1019,7 @@ impl AgentHarness {
             }
 
             self.live_status.write().step = step;
+            input.is_final |= self.hub.has_ended(&input);
 
             let pending_launch = if round == 1 && pinned_hwnd.is_none() && last_action_report.is_empty() {
                 instant_launch(&input, &self.executor.apps)
@@ -2673,13 +2674,8 @@ impl AgentHarness {
                     // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
                     // their sentence before concluding so mid-sentence execution never cuts off!
                     if !input.is_final {
-                        if let Ok(Ok(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900),
-                            steer_rx.recv(),
-                        )
-                        .await
-                        {
-                            if ev.is_user_intent() && !self.set_aside(&input, &task_record, &ev) {
+                        if let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(900)).await {
+                            if !self.set_aside(&input, &task_record, &ev) {
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     transition = Some(change);
                                     continue 'planning;
@@ -2916,8 +2912,7 @@ impl AgentHarness {
                         break;
                     }
                     if !input.is_final
-                        && let Ok(Some(ev)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(900), next_user_intent(steer_rx)).await
+                        && let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(900)).await
                     {
                         transition = agenda::route(&input, &ev);
                         if transition.is_none() {
@@ -2933,8 +2928,7 @@ impl AgentHarness {
                 AgentDecision::Steps { thought, steps } => {
                     if needs_whole_sentence(&planned_for, &steps, last_snap.as_ref()) {
                         if !input.is_final && input.text == planned_for.text
-                            && let Ok(Some(ev)) = tokio::time::timeout(
-                                Duration::from_millis(1200), next_user_intent(steer_rx)).await
+                            && let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(1200)).await
                         {
                             transition = agenda::route(&input, &ev);
                             if transition.is_some() {
@@ -4188,6 +4182,36 @@ async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>)
             _ => {}
         }
     }
+}
+
+/// The next words of the user, or none once they stopped speaking or `most` has passed.
+async fn rest_of_sentence(
+    hub: &buadive_core::SteeringHub,
+    input: &SteerEvent,
+    rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    most: Duration,
+) -> Option<SteerEvent> {
+    let until = tokio::time::Instant::now() + most;
+    while !hub.has_ended(input) && tokio::time::Instant::now() < until {
+        if let Ok(ev) = tokio::time::timeout(Duration::from_millis(40), next_user_intent(rx)).await {
+            return ev;
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn waiting_for_the_rest_ends_with_the_sentence() {
+    let hub = buadive_core::SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let input = SteerEvent::voice_partial("click that", "click that", 2).in_session(1).in_utterance(1);
+    hub.mark_ended(1);
+    let start = std::time::Instant::now();
+    assert!(rest_of_sentence(&hub, &input, &mut rx, Duration::from_secs(5)).await.is_none());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let next = input.clone().in_utterance(2);
+    hub.send(next.clone());
+    assert_eq!(rest_of_sentence(&hub, &next, &mut rx, Duration::from_secs(5)).await.unwrap().text, "click that");
 }
 
 /// Stands between the earlier words and a correction, so the planner knows which part wins.
