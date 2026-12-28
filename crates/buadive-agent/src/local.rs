@@ -936,19 +936,34 @@ pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     })
 }
 
+/// "Notifications" also names "Notifications (3)" and "Notifications, 3 new", but not "Notifications settings".
+fn names_control(name: &str, target: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    name.strip_prefix(target).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(" (") || rest.starts_with(", ")
+            || rest.strip_prefix(' ').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 /// Zero-LLM local click when a finalized spoken/typed command directly names a unique
 /// visible enabled UIA button (e.g. `"show full message"`, `"click show full message"`).
 pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
     let cmd = command(goal);
-    let raw = cmd
-        .strip_prefix("click on ")
+    let cmd = ["i'll ", "i will ", "let's ", "then ", "to "].iter().find_map(|p| cmd.strip_prefix(p)).unwrap_or(&cmd);
+    // "Go home", "go to my notifications" and "open on liked songs" name what to press too.
+    let went = ["go to ", "go on ", "go ", "open on ", "open up ", "open ", "take me to "]
+        .iter()
+        .find_map(|p| cmd.strip_prefix(p))
+        .map(|t| ["the ", "my "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t));
+    let raw = went
+        .or_else(|| cmd.strip_prefix("click on "))
         .or_else(|| cmd.strip_prefix("click the "))
         .or_else(|| cmd.strip_prefix("click "))
         .or_else(|| cmd.strip_prefix("press the "))
         .or_else(|| cmd.strip_prefix("press "))
         .or_else(|| cmd.strip_prefix("tap the "))
         .or_else(|| cmd.strip_prefix("tap "))
-        .unwrap_or(&cmd)
+        .unwrap_or(cmd)
         .trim();
     let target = raw
         .strip_suffix(" button")
@@ -963,7 +978,7 @@ pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<Loca
             && n.is_enabled
             && !n.is_protected
             && !n.rect.is_empty()
-            && n.name.trim().eq_ignore_ascii_case(target)
+            && names_control(&n.name, target)
     });
     let node = matches.next()?;
     // Must be unique and non-consequential so Send/Delete/Submit still go through full safety gates
@@ -1125,6 +1140,26 @@ mod tests {
         for goal in ["Where is payment written", "Where is pay", "Open Report.pdf",
             "Where is missing.pdf", "Show me where report.pdf is and open it"] {
             assert!(point_out(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn going_to_a_visible_place_needs_no_ai() {
+        let make = |id: &str, name: &str, top: i32| serde_json::from_value::<buadive_uia::UiNode>(json!({
+            "id": id, "role":"btn", "name":name, "actions":[], "is_enabled": true,
+            "rect":{"left":12, "top":top, "right":252, "bottom":top+24}
+        })).unwrap();
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(make("e1", "Home", 10));
+        snap.nodes.push(make("e2", "Notifications (3)", 40));
+        snap.nodes.push(make("e3", "Liked Songs", 70));
+        snap.nodes.push(make("e4", "Settings and privacy", 100));
+        for (goal, id) in [("Uh, go home.", "e1"), ("I'll go home.", "e1"), ("Go to my notifications", "e2"),
+            ("Open liked songs", "e3"), ("Can you open on my notifications?", "e2")] {
+            assert_eq!(click_visible_button(goal, &snap).unwrap().args["id"], id, "{goal}");
+        }
+        for goal in ["Go to settings", "Open liked songs and play one", "What is home"] {
+            assert!(click_visible_button(goal, &snap).is_none(), "{goal}");
         }
     }
 

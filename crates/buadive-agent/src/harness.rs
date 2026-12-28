@@ -2058,8 +2058,10 @@ impl AgentHarness {
                 st.action_flash = None;
                 st.thinking_text = if st.activity == Activity::Verifying {
                     "Checking that it worked".into()
+                } else if st.activity == Activity::Thinking {
+                    // Without a known verb the notch says "Thinking".
+                    crate::reply::doing(&input.text)
                 } else {
-                    // The notch then says "Thinking" or "Getting ready".
                     String::new()
                 };
                 st.status_text = if let Some(lbl) = cli_boot_turn_label {

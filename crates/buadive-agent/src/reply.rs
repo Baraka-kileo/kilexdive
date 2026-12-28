@@ -200,10 +200,58 @@ pub(crate) fn local_ending(tool: &str, args: &Value, opened: Option<&str>, outpu
     }
 }
 
+/// What the request is about, shown while the AI thinks: "Open my messages" gives "Opening your messages".
+/// Empty when the request does not begin with a known verb. It never says that something is done.
+pub(crate) fn doing(goal: &str) -> String {
+    const VERBS: [(&str, &str); 22] = [("open", "Opening"), ("go to", "Going to"), ("show me", "Looking for"),
+        ("find", "Finding"), ("search for", "Searching for"), ("search", "Searching"), ("play", "Finding"),
+        ("drag", "Moving"), ("move", "Moving"), ("write", "Writing"), ("type", "Writing"),
+        ("translate", "Translating"), ("summarise", "Reading"), ("summarize", "Reading"), ("compare", "Comparing"),
+        ("read", "Reading"), ("explain", "Reading"), ("what is", "Checking"), ("what's", "Checking"),
+        ("tell me", "Checking"), ("look at", "Looking at"), ("check", "Checking")];
+    let last = goal.trim().trim_end_matches(['.', '!', '?']);
+    let last = last.rsplit(['.', '?', '!']).next().unwrap_or(last).trim();
+    let mut rest = last.to_string();
+    for filler in ["uh, ", "um, ", "hey, ", "okay, ", "ok, ", "so ", "and ", "can you ", "could you ", "please "] {
+        if rest.to_lowercase().starts_with(filler) {
+            rest = rest[filler.len()..].to_string();
+        }
+    }
+    let low = rest.to_lowercase();
+    // Lowercasing can change the length of some letters, and then the cut below would be wrong.
+    if low.len() != rest.len() {
+        return String::new();
+    }
+    let Some((verb, says)) = VERBS.iter().find(|(v, _)| low.strip_prefix(v).is_some_and(|r| r.starts_with(' '))) else {
+        return String::new();
+    };
+    let mut words = vec![says.to_string()];
+    for word in rest[verb.len()..].split_whitespace().take(5) {
+        let plain = word.trim_end_matches(',');
+        if matches!(plain.to_lowercase().as_str(), "and" | "then") {
+            break;
+        }
+        words.push(match plain.to_lowercase().as_str() { "my" => "your".into(), "me" => "you".into(), _ => plain.into() });
+        if word.ends_with(',') {
+            break;
+        }
+    }
+    words.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_wait_names_the_request() {
+        for (goal, says) in [("Open YouTube", "Opening YouTube"), ("Can you open my messages and read them?",
+            "Opening your messages"), ("Uh, what is the latest message?", "Checking the latest message"),
+            ("Thanks. Drag football to Sunday.", "Moving football to Sunday"), ("Not bad.", ""), ("", "")] {
+            assert_eq!(doing(goal), says, "{goal}");
+        }
+    }
 
     #[test]
     fn receipts_are_told_from_answers() {
