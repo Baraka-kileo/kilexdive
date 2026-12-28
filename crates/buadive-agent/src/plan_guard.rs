@@ -304,7 +304,7 @@ pub fn can_quick_click_next(
 pub fn step_can_change_window(step: &PlannedStep) -> bool {
     match step.tool.as_str() {
         "open_app" | "open_url" | "open_path" | "focus_window" | "window_control"
-        | "switch_tab" => true,
+        | "switch_tab" | "close_tabs" => true,
         "hotkey" | "press" | "key" => {
             let keys = step
                 .args

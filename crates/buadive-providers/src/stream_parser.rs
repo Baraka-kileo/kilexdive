@@ -553,6 +553,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
         tool,
         "open_url"
             | "switch_tab"
+            | "close_tabs"
             | "open_app"
             | "list_apps"
             | "open_path"

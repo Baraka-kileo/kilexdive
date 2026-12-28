@@ -185,15 +185,15 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         }
 
         if visible {
-            if let Some(exp) = expires_at {
-                if Instant::now() >= exp {
-                    active_items.clear();
-                    drawing = None;
-                    expires_at = None;
-                    panel.set_visible(false);
-                    visible = false;
-                    dirty = false;
-                }
+            // What stays until Esc goes at Esc.
+            let escaped = expires_at.is_none() && !crate::input::is_synthetic_escape_active() && crate::panel::escape_down();
+            if escaped || expires_at.is_some_and(|exp| Instant::now() >= exp) {
+                active_items.clear();
+                drawing = None;
+                expires_at = None;
+                panel.set_visible(false);
+                visible = false;
+                dirty = false;
             }
         }
 

@@ -2110,7 +2110,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. When they finished one request and went on to the next (\"stop this song and go to...\"), do the finished one now and add to its args \"for\":\"stop this song\", their exact words. Do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. As soon as one request is complete (\"stop this song and go to...\"), plan it now, also when more is coming. Every click, type and close_tabs step needs \"for\":\"stop this song\": the exact words it carries out. Plan nothing for the unfinished part. Do NOT call done until speech finishes.\n");
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
@@ -2378,7 +2378,7 @@ impl AgentHarness {
                             && crate::ahead::may_start_early(
                                 &s_act.step, last_snap.as_ref(), !streamed_batch_reports.is_empty())
                             && !needs_whole_sentence(
-                                &planned_for, std::slice::from_ref(&s_act.step), last_snap.as_ref());
+                                &planned_for, &input.text, std::slice::from_ref(&s_act.step), last_snap.as_ref());
                         if !stream_open
                             || s_act.is_consequential
                             || !(early_click || matches!(
@@ -3034,7 +3034,7 @@ impl AgentHarness {
                 }
 
                 AgentDecision::Steps { thought, steps } => {
-                    if needs_whole_sentence(&planned_for, &steps, last_snap.as_ref()) {
+                    if needs_whole_sentence(&planned_for, &input.text, &steps, last_snap.as_ref()) {
                         if !input.is_final && input.text == planned_for.text
                             && let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(1200)).await
                         {
@@ -3046,8 +3046,11 @@ impl AgentHarness {
                             task_record.note_goal(&input);
                         }
                         if !same_words(&input.text, &planned_for.text) {
+                            let held = steps.iter()
+                                .map(|s| format!("{}{}", s.tool, if s.args.get("for").is_some() { " (for)" } else { "" }))
+                                .collect::<Vec<_>>().join(", ");
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
-                                "Waited for the whole sentence", ""));
+                                "Waited for the whole sentence", held));
                             recovery_note = "Your last plan was made before the user finished speaking and did not run. Plan again for the full goal.".into();
                             continue;
                         }
@@ -4541,7 +4544,8 @@ fn with_open_items(summary: String, task: &TaskRecord) -> String {
 /// A click or typing planned from half a sentence is often wrong: "read the la…" was heard as "read the
 /// link" and clicked one. Everything else starts while the user speaks: opening, drawing, and a click on
 /// something whose name was already said.
-fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
+/// `latest` is all that was said by now: the user has often gone on while the AI was thinking.
+fn needs_whole_sentence(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
     if planned_for.is_final
         || crate::local::asks_to_press(&planned_for.text)
         || steps.iter().any(|s| s.tool == "draw_strokes")
@@ -4557,8 +4561,15 @@ fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep], snap: O
         !first.is_empty() && first.iter().all(|w| said.split(|c: char| !c.is_alphanumeric()).any(|s| s == w))
     };
     // Only what comes first runs at once. The later steps are checked against new words as they come.
-    steps.iter().find(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop"))
-        .is_some_and(|s| !matches!(s.tool.as_str(), "click" | "toggle") || !(named(s) || is_for_a_finished_part(s, &said)))
+    steps.iter().find(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop" | "close_tabs"))
+        .is_some_and(|s| match s.tool.as_str() {
+            "click" | "toggle" => !(named(s) || is_for_a_finished_part(s, latest)),
+            "close_tabs" => !is_for_a_finished_part(s, latest),
+            // Enter can send a message that the user is still adding to.
+            "type_text" => s.args.get("press_enter").and_then(|v| v.as_bool()) == Some(true)
+                || !is_for_a_finished_part(s, latest),
+            _ => true,
+        })
 }
 
 /// The step carries out words the user has already gone on from, so nothing they say next completes them.
@@ -4581,12 +4592,21 @@ fn a_finished_request_is_done_while_the_user_goes_on() {
         vec![PlannedStep { tool: "click".into(), args: serde_json::json!({"name": name, "for": part}) }]
     };
     let pause = click("Pause", "stop this song");
-    assert!(!needs_whole_sentence(&half("Okay, can you stop this song and go to"), &pause, None));
-    assert!(needs_whole_sentence(&half("Okay, can you stop this song"), &pause, None), "more may follow");
-    assert!(needs_whole_sentence(&half("read the link and then"), &click("Ten tips", "open the tips"), None), "never said");
-    assert!(needs_whole_sentence(&half("okay finish this mail and go to"), &click("Send", "finish this mail"), None));
+    assert!(!needs_whole_sentence(&half("Okay, can you stop this song and go to"), "Okay, can you stop this song and go to", &pause, None));
+    assert!(needs_whole_sentence(&half("Okay, can you stop this song"), "Okay, can you stop this song", &pause, None), "more may follow");
+    // The user went on while the AI was thinking.
+    assert!(!needs_whole_sentence(&half("Okay, can you stop this song"), "Okay, can you stop this song and open", &pause, None));
+    let step = |tool: &str, args: serde_json::Value| vec![PlannedStep { tool: tool.into(), args }];
+    let tabs = step("close_tabs", serde_json::json!({"match": "youtube", "for": "close the youtube tabs"}));
+    assert!(needs_whole_sentence(&half("close the youtube tabs"), "close the youtube tabs", &tabs, None), "except may follow");
+    assert!(!needs_whole_sentence(&half("close the youtube tabs"), "close the youtube tabs and open Gmail", &tabs, None));
+    let typed = |enter: bool| step("type_text", serde_json::json!({"text": "Milk", "press_enter": enter, "for": "write milk"}));
+    assert!(!needs_whole_sentence(&half("write milk"), "write milk then go to", &typed(false), None));
+    assert!(needs_whole_sentence(&half("write milk"), "write milk then go to", &typed(true), None), "Enter may send");
+    assert!(needs_whole_sentence(&half("read the link and then"), "read the link and then", &click("Ten tips", "open the tips"), None), "never said");
+    assert!(needs_whole_sentence(&half("okay finish this mail and go to"), "okay finish this mail and go to", &click("Send", "finish this mail"), None));
     let simama = click("Pause", "simamisha wimbo huu");
-    assert!(!needs_whole_sentence(&half("simamisha wimbo huu halafu nenda"), &simama, None));
+    assert!(!needs_whole_sentence(&half("simamisha wimbo huu halafu nenda"), "simamisha wimbo huu halafu nenda", &simama, None));
 }
 
 #[test]
@@ -4594,12 +4614,12 @@ fn a_click_starts_early_only_on_something_already_named() {
     let step = |tool: &str, args: serde_json::Value| vec![PlannedStep { tool: tool.into(), args }];
     let half = |text| SteerEvent::voice_partial(text, text, 3);
     let click = |name: &str| step("click", serde_json::json!({"name": name}));
-    assert!(!needs_whole_sentence(&half("open my liked songs and"), &click("Liked Songs"), None));
-    assert!(!needs_whole_sentence(&half("click that one"), &click("Anything"), None));
-    assert!(needs_whole_sentence(&half("now I need you to read the link"), &click("Ten tips for winter"), None));
-    assert!(needs_whole_sentence(&half("write that the"), &step("type_text", serde_json::json!({"text": "a"})), None));
-    assert!(!needs_whole_sentence(&half("read the latest"), &step("open_url", serde_json::json!({})), None));
-    assert!(!needs_whole_sentence(&SteerEvent::voice_final("read the link", 3), &click("Ten tips"), None));
+    assert!(!needs_whole_sentence(&half("open my liked songs and"), "open my liked songs and", &click("Liked Songs"), None));
+    assert!(!needs_whole_sentence(&half("click that one"), "click that one", &click("Anything"), None));
+    assert!(needs_whole_sentence(&half("now I need you to read the link"), "now I need you to read the link", &click("Ten tips for winter"), None));
+    assert!(needs_whole_sentence(&half("write that the"), "write that the", &step("type_text", serde_json::json!({"text": "a"})), None));
+    assert!(!needs_whole_sentence(&half("read the latest"), "read the latest", &step("open_url", serde_json::json!({})), None));
+    assert!(!needs_whole_sentence(&SteerEvent::voice_final("read the link", 3), "read the link", &click("Ten tips"), None));
 }
 
 /// A plan that only reads the controls again. The next request brings them along anyway, so while the

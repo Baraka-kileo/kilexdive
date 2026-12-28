@@ -48,6 +48,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "open_app" => "Opening app",
         "open_url" => "Opening link",
         "switch_tab" => "Switching tab",
+        "close_tabs" => "Closing tabs",
         "open_path" => "Opening file or folder",
         "list_apps" => "Finding apps",
         "list_files" => "Listing files",
@@ -353,6 +354,18 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                     settle_ms = 85;
                 }
+            }
+
+            "close_tabs" => {
+                cue(None, "Closing tabs", false)?;
+                let closed = self.close_tabs(args, || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())).await?;
+                summary = format!("Closed {} tab(s)", closed.titles.len());
+                output = format!("Closed {} tab(s): {}.", closed.titles.len(), closed.titles.join(" | "));
+                output += if closed.left == 0 { " None that match are left." } else {
+                    " Some that match are still open: a page may be asking whether to leave. Look before going on."
+                };
+                need_dom_refresh = true;
+                settle_ms = 65;
             }
 
             "switch_tab" => {
@@ -1653,10 +1666,10 @@ impl ToolExecutor {
             }
 
             "annotate_screen" | "highlight" => {
-                let duration_ms = args
-                    .get("duration_ms")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(9000);
+                let stay = args.get("stay").and_then(|v| v.as_bool()) == Some(true);
+                let duration_ms = if stay { 0 } else {
+                    args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(9000)
+                };
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
                 let anchor = items.first().and_then(|item| match item {
@@ -1670,7 +1683,7 @@ impl ToolExecutor {
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
                 output = if duration_ms == 0 {
-                    format!("Drew {} persistent click-through annotation(s) on screen.", count)
+                    format!("Drew {} click-through annotation(s) on screen. They stay until Esc or the next drawing.", count)
                 } else {
                     format!(
                         "Drew {} click-through annotation(s) on screen (auto-fades in {}s).",
@@ -2477,6 +2490,52 @@ impl ToolExecutor {
         Some((win, tab))
     }
 
+    /// Closes every tab that fits, one after the other and without the AI in between. Only the browser
+    /// window in front, or the topmost one. Each tab is checked to be in front before it is closed.
+    async fn close_tabs(&self, args: &Value, stopped: impl Fn() -> bool) -> Result<ClosedTabs> {
+        let mut wins = self.uia.list_windows().await?;
+        wins.retain(|w| buadive_uia::is_browser_process(&w.process_name));
+        wins.sort_by_key(|w| (!w.is_foreground, w.is_minimized));
+        let hwnd = wins.first().ok_or_else(|| anyhow!("No browser window is open"))?.hwnd;
+        let mut tabs = self.uia.list_browser_tabs(hwnd).await?;
+        let current = tabs.iter().find(|t| t.is_selected).map(|t| t.title.clone());
+        let choice = TabChoice::from_args(args, current.as_deref())?;
+        if !tabs.iter().any(|t| choice.closes(&t.title)) {
+            return Err(anyhow!("No open tab fits. Open tabs: {}",
+                tabs.iter().map(|t| short_label(&t.title, 40)).collect::<Vec<_>>().join(" | ")));
+        }
+        manage_window_hwnd(hwnd, WindowAction::Focus)?;
+        let mut titles = Vec::new();
+        while titles.len() < 60 && !stopped() {
+            let Some(next) = tabs.iter().find(|t| choice.closes(&t.title)) else { break };
+            if !tabs.iter().any(|t| t.is_selected && choice.closes(&t.title)) {
+                self.uia.activate_browser_tab(hwnd, vec![next.title.clone()]).await?;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tabs = self.uia.list_browser_tabs(hwnd).await?;
+            }
+            let Some(front) = tabs.iter().find(|t| t.is_selected && choice.closes(&t.title)) else { break };
+            // The user may have gone to another window meanwhile, and their choice wins.
+            if !self.uia.list_windows().await?.iter().any(|w| w.is_foreground && w.hwnd == hwnd) {
+                break;
+            }
+            let (title, before) = (short_label(&front.title, 40), tabs.len());
+            send_hotkey("ctrl+w")?;
+            let deadline = Instant::now() + Duration::from_millis(900);
+            loop {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                // Closing the last tab closes the window, and then there is nothing left to list.
+                tabs = self.uia.list_browser_tabs(hwnd).await.unwrap_or_default();
+                if tabs.len() < before || Instant::now() > deadline { break; }
+            }
+            if tabs.len() >= before { break; }
+            titles.push(title);
+        }
+        if titles.is_empty() {
+            return Err(anyhow!("No tab was closed. Look at the browser and try another way."));
+        }
+        Ok(ClosedTabs { titles, left: tabs.iter().filter(|t| choice.closes(&t.title)).count() })
+    }
+
     fn build_tab_search_candidates(
         &self,
         query: &str,
@@ -2598,6 +2657,70 @@ fn is_self_target_query(q: &str) -> bool {
 
 /// Returns a site-matching query when `open_url` targets a root app/site homepage that should
 /// switch to an already-open tab instead of spawning a duplicate tab (unless `new_tab: true`).
+struct ClosedTabs {
+    titles: Vec<String>,
+    left: usize,
+}
+
+/// Which tabs to close: those with one of these words in the title, or all of them, except the kept ones.
+struct TabChoice {
+    fits: Vec<String>,
+    keep: Vec<String>,
+    current: Option<String>,
+}
+
+impl TabChoice {
+    fn from_args(args: &Value, current: Option<&str>) -> Result<Self> {
+        let words = |key: &str| -> Vec<String> {
+            let all: Vec<&str> = match args.get(key) {
+                Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
+                Some(Value::String(one)) => vec![one.as_str()],
+                _ => Vec::new(),
+            };
+            all.into_iter().map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()
+        };
+        let (fits, mut keep) = (words("match"), words("keep"));
+        let named = keep.len();
+        keep.retain(|k| k != "current");
+        let current = (keep.len() < named).then(|| current.unwrap_or("").trim().to_lowercase());
+        if current.as_deref() == Some("") {
+            return Err(anyhow!("The current tab could not be read. Name the tab to keep by its title."));
+        }
+        if fits.is_empty() && keep.is_empty() && current.is_none() {
+            return Err(anyhow!("close_tabs needs 'match', words in the titles, or 'keep'"));
+        }
+        Ok(Self { fits, keep, current })
+    }
+
+    fn closes(&self, title: &str) -> bool {
+        let title = title.trim().to_lowercase();
+        // The browser adds and removes words such as "- Audio playing" at the end.
+        let is_current = self.current.as_ref().is_some_and(|c| {
+            *c == title || c.starts_with(&format!("{title} - ")) || title.starts_with(&format!("{c} - "))
+        });
+        !is_current
+            && !self.keep.iter().any(|k| title.contains(k))
+            && (self.fits.is_empty() || self.fits.iter().any(|f| title.contains(f)))
+    }
+}
+
+#[test]
+fn only_the_tabs_that_were_meant_are_closed() {
+    let choice = |args: Value, current| TabChoice::from_args(&args, current).unwrap();
+    let playing = Some("Song - YouTube - Audio playing");
+    let others = choice(serde_json::json!({"match": "youtube", "keep": "current"}), playing);
+    assert!(others.closes("Clock lesson - YouTube"));
+    assert!(others.closes("YouTube"));
+    assert!(!others.closes("Song - YouTube"), "paused by now, still the same tab");
+    assert!(!others.closes("Inbox - Gmail"));
+    let home = choice(serde_json::json!({"match": "youtube", "keep": "current"}), Some("YouTube"));
+    assert!(home.closes("Song - YouTube"));
+    let rest = choice(serde_json::json!({"keep": ["gmail"]}), playing);
+    assert!(rest.closes("Song - YouTube") && !rest.closes("Inbox - Gmail"));
+    assert!(TabChoice::from_args(&serde_json::json!({}), playing).is_err(), "never everything by accident");
+    assert!(TabChoice::from_args(&serde_json::json!({"match": "a", "keep": "current"}), None).is_err());
+}
+
 fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
     if args.get("new_tab").and_then(|v| v.as_bool()) == Some(true) || url.trim().starts_with("ms-") {
         return None;
@@ -3392,6 +3515,12 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
             color,
             label,
         }]),
+        // Given like a box: its corner and size.
+        "circle" | "oval" | "ellipse" if obj.get("width").is_some() && obj.get("cx").is_none() => {
+            let int = |key: &str| obj.get(key).and_then(|v| v.as_i64()).map(|v| v as i32);
+            let (rx, ry) = (int("width")? / 2, int("height").or(int("width"))? / 2);
+            Some(vec![AnnotationItem::Circle { cx: int("x")? + rx, cy: int("y")? + ry, rx, ry: Some(ry), color, label }])
+        }
         "circle" | "oval" | "ellipse" => Some(vec![AnnotationItem::Circle {
             cx: obj.get("cx").or_else(|| obj.get("x"))?.as_i64()? as i32,
             cy: obj.get("cy").or_else(|| obj.get("y"))?.as_i64()? as i32,
@@ -4261,6 +4390,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ann.len(), 2); // Box + pointer Arrow!
+
+        let circle = parse_annotation_args(
+            &serde_json::json!({"items": [{"type": "circle", "x": 300, "y": 400, "width": 260, "height": 200}]}), None,
+        )
+        .unwrap();
+        assert!(matches!(circle[0], AnnotationItem::Circle { cx: 430, cy: 500, rx: 130, ry: Some(100), .. }));
 
         // Notes: found by id or name, and honest about what is not there.
         let (notes, missing) = parse_notes(
