@@ -8,12 +8,12 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 
 ## Get a safe start
 - [x] [01. Prove the untouched code builds and passes](tasks/01-prove-the-untouched-code-builds-and-passes.md) (S)
-- [ ] [02. Build an installer to try, without publishing](tasks/02-build-an-installer-to-try-without-publishing.md) (S, after 01)
+- [x] [02. Build an installer to try, without publishing](tasks/02-build-an-installer-to-try-without-publishing.md) (S, after 01)
 - [ ] [03. Measure where we start](tasks/03-measure-where-we-start.md) (M, after 02)
 
 ## Never lose the task
-- [ ] [04. Do not wipe the request on "actually"](tasks/04-do-not-wipe-the-request-on-actually.md) (S, after 01)
-- [ ] [05. Send your exact words with every step](tasks/05-send-your-exact-words-with-every-step.md) (S, after 04)
+- [x] [04. Do not wipe the request on "actually"](tasks/04-do-not-wipe-the-request-on-actually.md) (S, after 01)
+- [x] [05. Send your exact words with every step](tasks/05-send-your-exact-words-with-every-step.md) (S, after 04)
 - [ ] [06. Send what is done and what is left](tasks/06-send-what-is-done-and-what-is-left.md) (S, after 05)
 - [ ] [46. Finish the whole job without "continue"](tasks/46-finish-the-whole-job.md) (M, after 06)
 - [ ] [07. Pauses do not start a new job](tasks/07-pauses-do-not-start-a-new-job.md) (M, after 04)
