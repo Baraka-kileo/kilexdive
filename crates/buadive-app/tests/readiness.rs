@@ -23,7 +23,7 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
             .env("NO_PROXY", "127.0.0.1")
             .args([
                 "run",
-                "Open Calculator",
+                "Open Calculator and tell me a story",
                 "--provider",
                 "openai",
                 "--no-cursor",
