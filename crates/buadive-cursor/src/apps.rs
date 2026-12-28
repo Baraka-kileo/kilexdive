@@ -134,6 +134,12 @@ impl AppCatalog {
         Ok(format!("Launched '{}'", q))
     }
 
+    /// The link was checked and has its scheme.
+    pub fn open_link(link: &str) -> Result<String> {
+        shell_execute(link, None)?;
+        Ok(format!("Opened a {} link", link.split(':').next().unwrap_or("")))
+    }
+
     pub fn open_url(url: &str) -> Result<String> {
         let trimmed = url.trim();
         let normalized = if trimmed.contains("://") || trimmed.starts_with("mailto:") || trimmed.starts_with("ms-") {

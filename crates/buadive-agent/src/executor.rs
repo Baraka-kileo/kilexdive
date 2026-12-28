@@ -77,6 +77,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "record" => "Recording",
         "camera" => "Looking through the camera",
         "note" => "Writing notes",
+        "draw" => "Drawing on the screen",
         "annotate_screen" | "highlight" => "Highlighting",
         "clear_annotations" => "Clearing highlights",
         "show_numbers" => "Showing numbers",
@@ -173,7 +174,8 @@ impl ToolExecutor {
         observe_after: bool, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
         let started = Instant::now();
-        let placed = self.numbers.with_screen_position(args)?;
+        // A drawing gives a whole box, which it reads itself.
+        let placed = if tool == "draw" { None } else { self.numbers.with_screen_position(args)? };
         let args = placed.as_ref().unwrap_or(args);
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
@@ -299,12 +301,15 @@ impl ToolExecutor {
                 if url.is_empty() {
                     return Err(anyhow!("open_url requires non-empty 'url'"));
                 }
+                let link = crate::links::check(url)?;
+                let url = link.url.as_str();
                 let incognito = args
                     .get("incognito")
                     .or_else(|| args.get("private"))
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let reused_tab = if !incognito && place.is_none() {
+                    .unwrap_or(false)
+                    && link.is_web;
+                let reused_tab = if link.is_web && !incognito && place.is_none() {
                     if let Some(site_key) = reusable_tab_query_for_url(url, args) {
                         self.try_activate_existing_tab(&site_key, Some(url)).await
                     } else {
@@ -330,6 +335,8 @@ impl ToolExecutor {
                     };
                     output = if incognito {
                         AppCatalog::open_url_incognito(url)?
+                    } else if !link.is_web {
+                        AppCatalog::open_link(url)?
                     } else if place.is_some() {
                         AppCatalog::open_url_new_window(url)?
                     } else {
@@ -428,6 +435,7 @@ impl ToolExecutor {
                         need_dom_refresh = true;
                         settle_ms = 45;
                     } else if let Some(url) = fallback_url {
+                        let link = crate::links::check(url)?;
                         // 3. No open tab/window found -> open fallback URL cleanly and wait for
                         // the browser to take foreground so subsequent Ctrl+V/hotkeys never hit the old app!
                         let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
@@ -435,7 +443,7 @@ impl ToolExecutor {
                         output = format!(
                             "No open '{}' tab found; {}",
                             raw_target,
-                            AppCatalog::open_url(url)?
+                            if link.is_web { AppCatalog::open_url(&link.url)? } else { AppCatalog::open_link(&link.url)? }
                         );
                         if observe_after {
                             let deadline = Instant::now() + Duration::from_millis(1600);
@@ -1603,7 +1611,7 @@ impl ToolExecutor {
                     extra.push(format!("Saved PNG to {p}."));
                 }
                 output = format!(
-                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
+                    "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for draw_strokes: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,
@@ -1693,11 +1701,31 @@ impl ToolExecutor {
                 };
             }
 
+            "draw" => {
+                if last_snap.is_some_and(|s| cfg.is_app_excluded(&s.window.process_name, &s.window.title)) {
+                    return Err(anyhow!("Blocked: this app is in privacy excluded_apps"));
+                }
+                let sketches = crate::draw_tool::parse(args, last_snap, &self.numbers)?;
+                let follows = sketches.iter().any(|s| s.follow);
+                let names = sketches.iter().map(|s| format!("'{}'", s.name)).collect::<Vec<_>>().join(", ");
+                let count = buadive_cursor::sketch::show_sketches(sketches)?;
+                summary = format!("Drew {count} thing(s) on the screen");
+                output = format!("Drawing {names}.{} Draw the same name again to change it.",
+                    if follows { " It sticks to what is there, hides when that is gone and comes back with it." } else { "" });
+            }
+
             "clear_annotations" => {
-                clear_screen_annotations()?;
-                self.numbers.clear();
+                let name = args.get("name").and_then(|v| v.as_str()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+                crate::draw_tool::forget(name.as_deref());
+                match &name {
+                    Some(name) => buadive_cursor::sketch::erase_sketch(Some(name)),
+                    None => {
+                        clear_screen_annotations()?;
+                        self.numbers.clear();
+                    }
+                }
                 summary = "Cleared screen annotations".into();
-                output = "Cleared all on-screen highlights and drawings.".into();
+                output = name.map_or("Cleared all on-screen highlights and drawings.".into(), |name| format!("Removed '{name}'."));
             }
 
             "show_numbers" => {
@@ -2007,7 +2035,7 @@ impl ToolExecutor {
                     (shot.size_bytes + 512) / 1024
                 );
                 output = format!(
-                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
+                    "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for draw_strokes: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
                     shot.resolution,
                     shot.img_width,
                     shot.img_height,

@@ -137,6 +137,8 @@ pub struct NumberOverlayStore {
     picture: Mutex<Option<([i32; 4], [u32; 2])>>,
     /// The one before it. Planners sometimes answer with a position from that one.
     earlier: Mutex<Option<([i32; 4], [u32; 2])>>,
+    /// The last picture itself, to find a moving thing again where the planner saw it.
+    last_shot: Mutex<Option<(String, [i32; 4])>>,
 }
 
 impl NumberOverlayStore {
@@ -153,10 +155,34 @@ impl NumberOverlayStore {
             [shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height],
             [shot.img_width.max(1), shot.img_height.max(1)],
         );
+        *self.last_shot.lock() = Some((shot.base64_data.clone(), now.0));
         let last = self.picture.lock().replace(now);
         if last != Some(now) {
             *self.earlier.lock() = last;
         }
+    }
+
+    /// Turns a box in the last picture, `[left, top, right, bottom]`, into one on the screen.
+    pub fn box_on_screen(&self, px: &serde_json::Value) -> anyhow::Result<(i32, i32, i32, i32)> {
+        let side = |i: usize| px.get(i).and_then(|v| v.as_f64());
+        let (Some(l), Some(t), Some(r), Some(b)) = (side(0), side(1), side(2), side(3)) else {
+            anyhow::bail!("px needs [left,top,right,bottom] in the last picture.");
+        };
+        let Some(([left, top, width, height], [w, h])) = *self.picture.lock() else {
+            anyhow::bail!("There is no picture yet for px. Take a screenshot first.");
+        };
+        let (w, h) = (w as f64, h as f64);
+        anyhow::ensure!(r > l && b > t && l >= -1. && t >= -1. && r <= w + 1. && b <= h + 1.,
+            "px [{l},{t},{r},{b}] is not a box [left,top,right,bottom] in the last picture, which is {w}x{h}.");
+        let on_screen = |i: f64, from: i32, size: i32, of: f64| from + (i.clamp(0., of) * size as f64 / of).round() as i32;
+        Ok((on_screen(l, left, width, w), on_screen(t, top, height, h),
+            on_screen(r, left, width, w), on_screen(b, top, height, h)))
+    }
+
+    /// The last picture in grey.
+    pub fn last_picture(&self) -> Option<buadive_cursor::anchor::Gray> {
+        let (data, [left, top, width, height]) = self.last_shot.lock().clone()?;
+        buadive_cursor::screenshot::decode_gray(&data, (left, top, left + width, top + height))
     }
 
     /// Turns `px`, a position in the last picture, into the `x` and `y` on the screen. Planners make
@@ -239,6 +265,16 @@ mod tests {
         assert_eq!(placed, serde_json::json!({"name": "Create", "x": -1920 + 961, "y": 100 + 271}));
         assert!(store.with_screen_position(&serde_json::json!({"px": [700, 90]})).is_err());
         assert!(store.with_screen_position(&serde_json::json!({"x": 5, "y": 6})).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_box_in_a_picture_becomes_one_on_the_screen() {
+        let store = NumberOverlayStore::new();
+        assert!(store.box_on_screen(&serde_json::json!([1, 2, 3, 4])).is_err(), "nothing was seen yet");
+        *store.picture.lock() = Some(([100, 50, 1280, 720], [640, 360]));
+        assert_eq!(store.box_on_screen(&serde_json::json!([10, 20, 60, 80])).unwrap(), (120, 90, 220, 210));
+        assert!(store.box_on_screen(&serde_json::json!([60, 20, 10, 80])).is_err(), "inside out");
+        assert!(store.box_on_screen(&serde_json::json!([10, 20, 700, 80])).is_err(), "outside");
     }
 
     #[test]

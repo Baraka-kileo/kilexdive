@@ -418,21 +418,30 @@ struct Walk<'a> {
     max_nodes: usize,
     visited: usize,
     deadline: Instant,
+    /// Something was not read any more.
+    cut_short: bool,
 }
 
 impl Walk<'_> {
     fn exhausted(&self) -> bool {
-        self.nodes.len() >= self.max_nodes
+        self.filter.as_ref().map_or(self.nodes.len() >= self.max_nodes, |f| f.is_full())
             || self.visited >= MAX_VISITED
             || Instant::now() >= self.deadline
     }
 
-    fn admit(&mut self, node: &UiNode) -> bool {
-        self.filter.as_mut().is_none_or(|f| f.admit(node, &self.nodes))
+    fn keep(&mut self, node: UiNode, el: Element) {
+        match &mut self.filter {
+            Some(filter) => filter.keep(node, el, &mut self.nodes, &mut *self.elements),
+            None => {
+                self.elements.insert(node.id.clone(), (el, node.rect));
+                self.nodes.push(node);
+            }
+        }
     }
 
     fn visit(&mut self, el: Element, clip: Rect, in_web: bool, depth: usize) {
         if depth > 60 || self.exhausted() {
+            self.cut_short = true;
             return;
         }
         self.visited += 1;
@@ -460,9 +469,8 @@ impl Walk<'_> {
                     _ => false,
                 };
             leaf |= node.role == "edit";
-            if is_worth_showing(&node) && self.admit(&node) {
-                self.elements.insert(node.id.clone(), (el.clone(), rect));
-                self.nodes.push(node);
+            if is_worth_showing(&node) {
+                self.keep(node, el.clone());
             }
             if matches!(raw.role.as_str(), "AXScrollArea" | "AXWebArea") && !clip.is_empty() {
                 clip = intersect(clip, rect);
@@ -498,11 +506,12 @@ impl Walk<'_> {
             return;
         }
         let Some(raw) = Raw::read(&item, self.attributes) else { return };
-        let Some(rect) = raw.rect.filter(|r| !r.is_empty()) else { return };
+        if raw.rect.is_none_or(|r| r.is_empty()) {
+            return;
+        }
         let (node, _) = describe(&item, &raw, self.nodes.len() + 1);
-        if !node.name.is_empty() && self.admit(&node) {
-            self.elements.insert(node.id.clone(), (item, rect));
-            self.nodes.push(node);
+        if !node.name.is_empty() {
+            self.keep(node, item);
         }
     }
 }
@@ -545,7 +554,7 @@ impl Backend {
     }
 
     /// `None` captures the foreground window. `observe_only` leaves the ID bindings untouched.
-    pub fn snapshot(&mut self, hwnd: Option<isize>, max_nodes: usize, observe_only: bool) -> Result<UiSnapshot> {
+    pub fn snapshot(&mut self, hwnd: Option<isize>, max_nodes: usize, observe_only: bool, wanted: &[String]) -> Result<UiSnapshot> {
         let start = Instant::now();
         if !ax::trusted() {
             bail!(ax::ACCESS_HELP);
@@ -581,10 +590,11 @@ impl Backend {
             attributes: &self.attributes,
             elements,
             nodes: Vec::new(),
-            filter: Some(NodeFilter::new(max_nodes)),
+            filter: Some(NodeFilter::new(max_nodes, wanted)),
             max_nodes,
             visited: 0,
             deadline: Instant::now() + WALK_BUDGET,
+            cut_short: false,
         };
         walk.visit_menu_bar(&app, true);
         if let Some(el) = &element {
@@ -593,7 +603,7 @@ impl Backend {
             }
         }
         walk.visit_menu_bar(&app, false);
-        let nodes = walk.nodes;
+        let Walk { nodes, filter, cut_short, .. } = walk;
 
         let tabs = match &element {
             Some(el) if is_browser_process(&win.owner) => {
@@ -601,7 +611,13 @@ impl Backend {
             }
             _ => Vec::new(),
         };
-        Ok(done(win.info(true), tabs, nodes))
+        let mut snapshot = done(win.info(true), tabs, nodes);
+        if let Some(filter) = filter {
+            snapshot.extra_nodes = filter.extras;
+            snapshot.left_out = filter.left_out;
+        }
+        snapshot.cut_short = cut_short;
+        Ok(snapshot)
     }
 
     pub fn query_focused(&mut self) -> Result<Option<UiNode>> {
@@ -643,6 +659,7 @@ impl Backend {
             max_nodes: MAX_VISITED,
             visited: 0,
             deadline: Instant::now() + WALK_BUDGET,
+            cut_short: false,
         };
         for root in roots {
             walk.visit(root, clip, false, 0);
@@ -957,7 +974,7 @@ mod tests {
     #[test]
     fn missing_permission_is_an_error_not_an_empty_screen() {
         if !ax::trusted() {
-            let err = Backend::new().unwrap().snapshot(None, 50, false).unwrap_err();
+            let err = Backend::new().unwrap().snapshot(None, 50, false, &[]).unwrap_err();
             assert!(err.to_string().contains("Accessibility"));
         }
     }

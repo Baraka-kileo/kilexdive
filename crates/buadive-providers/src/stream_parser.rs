@@ -586,6 +586,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "note"
             | "annotate_screen"
             | "highlight"
+            | "draw"
             | "clear_annotations"
             | "app_control"
             | "wait"
@@ -674,6 +675,9 @@ pub fn is_navigation_tool(tool: &str) -> bool {
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     match tool {
         "recycle_files" => true,
+        "repeat" => args.get("do").and_then(|v| v.as_array()).is_some_and(|steps| steps.iter().any(|step| {
+            is_consequential_step(step.get("tool").and_then(|v| v.as_str()).unwrap_or(""), &step["args"])
+        })),
         "click" => {
             let name = args
                 .get("name")

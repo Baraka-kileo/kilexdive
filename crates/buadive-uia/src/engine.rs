@@ -1,7 +1,8 @@
 use crate::types::{BrowserTab, Rect, TargetVerification, UiNode, UiSnapshot, WindowInfo};
 use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -131,12 +132,16 @@ enum UiaCommand {
 #[derive(Clone)]
 pub struct UiaEngine {
     tx: mpsc::Sender<UiaCommand>,
+    /// Words to look for in the next snapshots.
+    wanted: Arc<Mutex<Vec<String>>>,
 }
 
 impl UiaEngine {
     pub fn start() -> Result<Self> {
         let (tx, rx) = mpsc::channel::<UiaCommand>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+        let wanted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wanted_now = Arc::clone(&wanted);
 
         std::thread::Builder::new()
             .name("buadive-uia-worker".into())
@@ -175,10 +180,13 @@ impl UiaEngine {
                             let _ = reply.send(backend.expand_subtree(&element_id, limit));
                         }
                         UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
-                            let _ = reply.send(backend.snapshot(None, max_nodes, observe_only));
+                            // The watcher compares snapshots, so new words must not look like a change.
+                            let words = if observe_only { Vec::new() } else { wanted_now.lock().clone() };
+                            let _ = reply.send(backend.snapshot(None, max_nodes, observe_only, &words));
                         }
                         UiaCommand::SnapshotWindow { hwnd, max_nodes, reply } => {
-                            let _ = reply.send(backend.snapshot(Some(hwnd), max_nodes, false));
+                            let words = wanted_now.lock().clone();
+                            let _ = reply.send(backend.snapshot(Some(hwnd), max_nodes, false, &words));
                         }
                         UiaCommand::ListWindows { reply } => {
                             let _ = reply.send(Ok(enumerate_visible_windows()));
@@ -235,7 +243,13 @@ impl UiaEngine {
             .recv()
             .map_err(|_| anyhow!("UIA worker failed during startup"))??;
 
-        Ok(Self { tx })
+        Ok(Self { tx, wanted })
+    }
+
+    /// Words the user said. Controls and text with one of them in their name get a few extra places in
+    /// the snapshots that follow. Replaces the words from before, and an empty text clears them.
+    pub fn set_wanted_words(&self, words: &str) {
+        *self.wanted.lock() = wanted_from(words);
     }
 
     async fn await_reply<T>(
@@ -515,31 +529,126 @@ impl UiaEngine {
     }
 }
 
+/// How many nodes with a wanted word may be kept beyond the usual limits.
+const MAX_EXTRA: usize = 15;
+const MAX_WANTED_WORDS: usize = 24;
+
+/// Too common to say what the user is looking for.
+const COMMON_WORDS: &[&str] = &[
+    "about", "after", "again", "all", "also", "and", "any", "are", "ask", "back", "because", "been",
+    "before", "being", "but", "can", "check", "click", "could", "did", "does", "doesn", "doing", "don",
+    "down", "every", "find", "first", "for", "from", "get", "give", "going", "good", "had", "has",
+    "have", "hello", "help", "her", "here", "hey", "him", "his", "how", "into", "its", "just", "know",
+    "last", "let", "like", "look", "make", "maybe", "more", "most", "much", "need", "new", "next",
+    "not", "now", "off", "okay", "one", "only", "open", "other", "our", "out", "over", "please",
+    "press", "put", "really", "right", "said", "same", "say", "see", "she", "should", "show", "some",
+    "something", "take", "tell", "than", "thank", "thanks", "that", "the", "their", "them", "then",
+    "there", "these", "they", "thing", "this", "those", "through", "too", "try", "use", "very",
+    "want", "was", "way", "well", "were", "what", "when", "where", "which", "who", "why", "will",
+    "with", "would", "yeah", "yes", "you", "your",
+];
+
+/// The words worth looking for in what the user said, in lower case and the newest first.
+fn wanted_from(words: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in words.to_lowercase().split(|c: char| !c.is_alphanumeric()).rev() {
+        if word.chars().count() > 2 && !COMMON_WORDS.contains(&word) && !out.iter().any(|w| w == word) {
+            out.push(word.to_string());
+            if out.len() == MAX_WANTED_WORDS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// What a kept node may later be replaced by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Item,
+    Text,
+    /// Stays, whatever comes later.
+    Fixed,
+}
+
+enum Admit {
+    No,
+    Yes,
+    /// Yes, but the node at this position has to go.
+    Instead(usize),
+}
+
 /// Shares the node budget fairly, so long sidebars never crowd out the controls that matter.
 struct NodeFilter {
+    max_nodes: usize,
     max_list_items: usize,
     general_cap: usize,
     control_cap: usize,
-    item_count: usize,
+    /// One for each kept node, in the same order.
+    kinds: Vec<Kind>,
     repeated_btn_names: HashMap<String, usize>,
     repeated_text_names: HashMap<(String, (i32, i32)), usize>,
+    /// Each wanted word and how many extra nodes it has used.
+    wanted: Vec<(String, usize)>,
+    /// Kept beyond the usual limits.
+    extras: usize,
+    /// Worth showing, but there was no room.
+    left_out: usize,
+    last_id: usize,
 }
 
 impl NodeFilter {
-    fn new(max_nodes: usize) -> Self {
+    fn new(max_nodes: usize, wanted: &[String]) -> Self {
         let reserve_for_compose = (max_nodes / 6).clamp(10, 16);
         let reserve_for_controls = (max_nodes / 5).min(20);
         Self {
+            max_nodes,
             max_list_items: (max_nodes / 4).max(16),
             general_cap: max_nodes.saturating_sub(reserve_for_controls + reserve_for_compose),
             control_cap: max_nodes.saturating_sub(reserve_for_compose),
-            item_count: 0,
+            kinds: Vec::new(),
             repeated_btn_names: HashMap::new(),
             repeated_text_names: HashMap::new(),
+            wanted: wanted.iter().map(|w| (w.clone(), 0)).collect(),
+            extras: 0,
+            left_out: 0,
+            last_id: 0,
         }
     }
 
-    fn admit(&mut self, node: &UiNode, nodes: &[UiNode]) -> bool {
+    /// True when no ordinary node fits any more.
+    fn is_full(&self) -> bool {
+        self.kinds.len() - self.extras >= self.max_nodes
+    }
+
+    #[cfg(windows)]
+    fn still_looking(&self) -> bool {
+        !self.wanted.is_empty() && self.extras < MAX_EXTRA
+    }
+
+    /// Adds the node when it is worth its place, and gives it its ID.
+    fn keep<E>(
+        &mut self,
+        mut node: UiNode,
+        element: E,
+        nodes: &mut Vec<UiNode>,
+        elements: &mut HashMap<String, (E, Rect)>,
+    ) {
+        match self.admit(&node, nodes) {
+            Admit::No => return,
+            Admit::Yes => {}
+            Admit::Instead(at) => {
+                let gone = nodes.remove(at);
+                elements.remove(&gone.id);
+            }
+        }
+        self.last_id += 1;
+        node.id = format!("e{}", self.last_id);
+        elements.insert(node.id.clone(), (element, node.rect));
+        nodes.push(node);
+    }
+
+    fn admit(&mut self, node: &UiNode, nodes: &[UiNode]) -> Admit {
         let is_doc_or_dl = is_document_or_download_node(node);
         let is_compose_or_primary = node.has_focus
             || is_doc_or_dl
@@ -547,15 +656,6 @@ impl NodeFilter {
             || (node.role == "btn" && is_primary_action_name(&node.name));
         let is_high_priority = is_compose_or_primary
             || matches!(node.role.as_str(), "btn" | "link" | "chk" | "rad" | "slider");
-
-        // Reserve the final slots for focused/compose/download/primary controls so browser
-        // chrome NEVER crowds out downloadable document links, Download buttons, or composers!
-        if nodes.len() >= self.control_cap && !is_compose_or_primary {
-            return false;
-        }
-        if nodes.len() >= self.general_cap && !is_high_priority {
-            return false;
-        }
 
         // Drop completely unnamed non-focused chrome buttons (e.g. YouTube `btn ""`) unless
         // they carry an automation_id or value!
@@ -565,7 +665,7 @@ impl NodeFilter {
             && node.automation_id.is_empty()
             && node.value.is_none()
         {
-            return false;
+            return Admit::No;
         }
 
         // Deduplicate co-located duplicate web links/buttons/tabs at the exact same pixel
@@ -582,29 +682,13 @@ impl NodeFilter {
                     && (prev.rect.center().1 - cy).abs() <= 8
             });
             if is_colocated_dup {
-                return false;
+                return Admit::No;
             }
         }
 
-        // Cap repetitive identical chrome noise buttons ("Snooze thread" x 7, "Action menu" x 8),
-        // while NEVER truncating legitimate multi-row Download / Save / Export / Open buttons!
-        if node.role == "btn" && !node.has_focus && !node.name.is_empty() {
-            let max_repeat = if is_primary_action_name(&node.name) || is_doc_or_dl {
-                12
-            } else {
-                2
-            };
-            let count = self.repeated_btn_names.entry(node.name.clone()).or_insert(0);
-            *count += 1;
-            if *count > max_repeat {
-                return false;
-            }
-        }
-
-        // Cap repetitive list/grid `item` rows so sidebars leave room for the active conversation/page
         if node.role == "item" && !node.has_focus {
-            if node.name.is_empty() || self.item_count >= self.max_list_items {
-                return false;
+            if node.name.is_empty() {
+                return Admit::No;
             }
             // Deduplicate WhatsApp/Web stacked duplicate items sharing the same name within 28px
             let (cx, cy) = node.rect.center();
@@ -616,9 +700,8 @@ impl NodeFilter {
                     && (cy - py).abs() < 32
             });
             if is_dup_item {
-                return false;
+                return Admit::No;
             }
-            self.item_count += 1;
         }
 
         // Cap repetitive identical static `text` nodes (e.g. Chess.com's 45 stacked SVG
@@ -627,15 +710,97 @@ impl NodeFilter {
             let count = self.repeated_text_names.entry((node.name.clone(), node.rect.center())).or_insert(0);
             *count += 1;
             if *count > 2 {
-                return false;
+                return Admit::No;
             }
             if let Some(prev) = nodes.last() {
                 if prev.is_interactive() && prev.name == node.name {
-                    return false;
+                    return Admit::No;
                 }
             }
         }
-        true
+
+        // Cap repetitive identical chrome noise buttons ("Snooze thread" x 7, "Action menu" x 8),
+        // while NEVER truncating legitimate multi-row Download / Save / Export / Open buttons!
+        let mut is_repeated = false;
+        if node.role == "btn" && !node.has_focus && !node.name.is_empty() {
+            let max_repeat = if is_primary_action_name(&node.name) || is_doc_or_dl {
+                12
+            } else {
+                2
+            };
+            let count = self.repeated_btn_names.entry(node.name.clone()).or_insert(0);
+            *count += 1;
+            is_repeated = *count > max_repeat;
+        }
+
+        let kind = match node.role.as_str() {
+            "item" if !node.has_focus => Kind::Item,
+            "text" if !node.has_focus => Kind::Text,
+            _ => Kind::Fixed,
+        };
+        // Cap repetitive list/grid `item` rows so sidebars leave room for the active conversation/page
+        let list_is_full = kind == Kind::Item
+            && self.kinds.iter().filter(|k| **k == Kind::Item).count() >= self.max_list_items;
+        // Reserve the final slots for focused/compose/download/primary controls so browser
+        // chrome NEVER crowds out downloadable document links, Download buttons, or composers!
+        let used = self.kinds.len() - self.extras;
+        let no_room = self.is_full()
+            || (used >= self.control_cap && !is_compose_or_primary)
+            || (used >= self.general_cap && !is_high_priority);
+
+        if !is_repeated && !list_is_full && !no_room {
+            self.kinds.push(kind);
+            return Admit::Yes;
+        }
+        if self.take_extra(&node.name) {
+            self.kinds.push(Kind::Fixed);
+            return Admit::Yes;
+        }
+        // The newest is often last, so rows and text give up one from the middle for it.
+        let middle = if is_repeated { None } else { self.middle_of(kind) };
+        let Some(at) = middle else {
+            self.left_out += 1;
+            return Admit::No;
+        };
+        if self.take_extra(&nodes[at].name) {
+            self.kinds[at] = Kind::Fixed;
+            self.kinds.push(kind);
+            return Admit::Yes;
+        }
+        self.left_out += 1;
+        self.kinds.remove(at);
+        self.kinds.push(kind);
+        Admit::Instead(at)
+    }
+
+    /// The node to drop so that the first ones and the last few of this kind stay.
+    fn middle_of(&self, kind: Kind) -> Option<usize> {
+        let most = match kind {
+            Kind::Item => self.max_list_items / 3,
+            Kind::Text => self.general_cap / 5,
+            Kind::Fixed => return None,
+        };
+        let same: Vec<usize> = (0..self.kinds.len()).filter(|i| self.kinds[*i] == kind).collect();
+        let last_few = most.min(same.len() / 2);
+        if last_few == 0 { None } else { Some(same[same.len() - last_few]) }
+    }
+
+    /// Whether a wanted word is in the name and may still have an extra place. The places are shared
+    /// among the words, so that a frequent one leaves some for the others.
+    fn take_extra(&mut self, name: &str) -> bool {
+        if self.wanted.is_empty() || self.extras >= MAX_EXTRA || name.is_empty() {
+            return false;
+        }
+        let share = MAX_EXTRA.div_ceil(self.wanted.len()).max(3);
+        let low = name.to_lowercase();
+        for (word, used) in &mut self.wanted {
+            if *used < share && low.contains(word.as_str()) {
+                *used += 1;
+                self.extras += 1;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -852,5 +1017,90 @@ mod tests {
         )));
         assert!(is_document_or_download_node(&make_node("btn", "Download", None)));
         assert!(!is_document_or_download_node(&make_node("btn", "Snooze thread", None)));
+    }
+
+    fn node(role: &str, name: &str, row: i32) -> UiNode {
+        UiNode {
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: 0, top: row * 40, right: 200, bottom: row * 40 + 30 },
+            is_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn filtered(input: Vec<UiNode>, words: &str) -> (Vec<UiNode>, NodeFilter) {
+        let mut filter = NodeFilter::new(90, &wanted_from(words));
+        let (mut nodes, mut elements) = (Vec::new(), HashMap::new());
+        for n in input {
+            let name = n.name.clone();
+            filter.keep(n, name, &mut nodes, &mut elements);
+        }
+        // Every ID leads to its own element, and nothing else is left behind.
+        assert_eq!(nodes.len(), elements.len());
+        assert!(nodes.iter().all(|n| elements[&n.id].0 == n.name));
+        (nodes, filter)
+    }
+
+    fn rows(role: &str, count: i32) -> Vec<UiNode> {
+        (0..count).map(|i| node(role, &format!("Row {i}."), i)).collect()
+    }
+
+    fn has(nodes: &[UiNode], name: &str) -> bool {
+        nodes.iter().any(|n| n.name == name)
+    }
+
+    #[test]
+    fn a_long_list_keeps_its_first_and_last_rows() {
+        let (nodes, filter) = filtered(rows("item", 60), "");
+        assert_eq!(nodes.len(), 22);
+        assert_eq!(filter.left_out, 38);
+        assert!(has(&nodes, "Row 0.") && has(&nodes, "Row 14."));
+        assert!(!has(&nodes, "Row 30."));
+        assert!(has(&nodes, "Row 53.") && nodes.last().unwrap().name == "Row 59.");
+
+        let (nodes, filter) = filtered(rows("item", 22), "");
+        assert_eq!((nodes.len(), filter.left_out), (22, 0));
+        assert_eq!(nodes[21].id, "e22");
+    }
+
+    #[test]
+    fn long_text_keeps_its_end_and_leaves_room_for_controls() {
+        let mut input = rows("text", 200);
+        input.extend((0..30).map(|i| node("btn", &format!("Option {i}."), 200 + i)));
+        let (nodes, filter) = filtered(input, "");
+        assert_eq!(nodes.iter().filter(|n| n.role == "text").count(), 57);
+        assert_eq!(nodes.len(), 75);
+        assert!(has(&nodes, "Row 0.") && has(&nodes, "Row 199."));
+        assert_eq!(filter.left_out, 143 + 12);
+    }
+
+    #[test]
+    fn wanted_words_get_a_few_extra_places() {
+        let mut input = rows("item", 60);
+        // One has a place at first and would lose it later, the other comes when the list is full.
+        input[16].name = "SARA Lee".into();
+        input[30].name = "Call with Ahmed".into();
+        let (nodes, filter) = filtered(input, "open the chats of Sara and ahmed");
+        assert!(has(&nodes, "SARA Lee") && has(&nodes, "Call with Ahmed") && has(&nodes, "Row 59."));
+        assert_eq!((nodes.len(), filter.extras, filter.left_out), (24, 2, 36));
+
+        // However many match, the extra stays small.
+        let (nodes, filter) = filtered(rows("item", 200), "row");
+        assert_eq!((nodes.len(), filter.extras), (22 + MAX_EXTRA, MAX_EXTRA));
+    }
+
+    #[test]
+    fn a_frequent_word_leaves_places_for_the_others() {
+        let mut input = rows("item", 200);
+        input[150].name = "Ahmed".into();
+        let (nodes, _) = filtered(input, "row ahmed");
+        assert!(has(&nodes, "Ahmed"));
+    }
+
+    #[test]
+    fn only_telling_words_are_wanted() {
+        assert_eq!(wanted_from("Please open the Budget, budget of ÉMILE's in 2027!"), ["2027", "émile", "budget"]);
+        assert!(wanted_from("").is_empty());
     }
 }

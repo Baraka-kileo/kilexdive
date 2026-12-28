@@ -155,6 +155,14 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
     (target, left, top, width, height)
 }
 
+/// Turns a picture that was made for the AI back into a grey one.
+pub fn decode_gray(base64_data: &str, area: (i32, i32, i32, i32)) -> Option<crate::anchor::Gray> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(base64_data).ok()?;
+    let grey = image::load_from_memory(&bytes).ok()?.into_luma8();
+    let (width, height) = (grey.width() as usize, grey.height() as usize);
+    Some(crate::anchor::Gray { data: grey.into_raw(), width, height, area })
+}
+
 #[derive(Debug, Clone)]
 pub struct RawBgraFrame {
     pub bgra: Vec<u8>,

@@ -250,6 +250,15 @@ pub struct UiSnapshot {
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
     pub is_sparse: bool,
+    /// Nodes kept beyond the asked number, because the user spoke of them.
+    #[serde(default)]
+    pub extra_nodes: usize,
+    /// Nodes that were seen but had no room.
+    #[serde(default)]
+    pub left_out: usize,
+    /// The reading stopped before the end of the window.
+    #[serde(default)]
+    pub cut_short: bool,
     /// True when the foreground window matched `[privacy] excluded_apps` and was withheld.
     #[serde(default)]
     pub is_excluded_window: bool,
@@ -337,15 +346,8 @@ impl UiSnapshot {
             None => 4,
         });
 
-        let mut shown = 0usize;
-        for node in ordered {
-            if shown >= max_nodes {
-                let remaining = self.nodes.len().saturating_sub(shown);
-                if remaining > 0 {
-                    out.push_str(&format!("... (+{} more)\n", remaining));
-                }
-                break;
-            }
+        let most = max_nodes.saturating_add(self.extra_nodes);
+        for node in ordered.into_iter().take(most) {
             let (cx, cy) = node.center();
             let mut line = if let Some(layer) = node.layer {
                 format!("[{}] {} {} ", layer.tag(), node.id, node.role)
@@ -401,7 +403,14 @@ impl UiSnapshot {
             }
             line.push('\n');
             out.push_str(&line);
-            shown += 1;
+        }
+
+        let remaining = self.nodes.len().saturating_sub(most) + self.left_out;
+        match (remaining, self.cut_short) {
+            (0, false) => {}
+            (0, true) => out.push_str("... (+more)\n"),
+            (n, false) => out.push_str(&format!("... (+{n} more)\n")),
+            (n, true) => out.push_str(&format!("... (+{n} or more)\n")),
         }
 
         if self.is_sparse {
@@ -604,6 +613,22 @@ mod tests {
         assert!(snap.find_node(None, Some("1")).is_none());
         assert!(snap.find_node(None, Some("claude")).is_some());
         assert!(snap.find_node(Some("e32"), Some("desktop - claude - 213x62")).is_some());
+    }
+
+    #[test]
+    fn what_was_left_out_is_said_once() {
+        let nodes = (1..=5).map(|i| UiNode { id: format!("e{i}"), role: "text".into(), name: format!("Line {i}"), ..Default::default() });
+        let mut snap = UiSnapshot { nodes: nodes.collect(), ..Default::default() };
+        assert!(!snap.to_compact_prompt(5).contains("more"));
+        assert!(snap.to_compact_prompt(3).contains("... (+2 more)\n"));
+        snap.left_out = 34;
+        snap.extra_nodes = 1;
+        let prompt = snap.to_compact_prompt(3);
+        assert!(prompt.contains("Line 4") && !prompt.contains("Line 5"));
+        assert!(prompt.contains("... (+35 more)\n"));
+        assert_eq!(prompt.matches("more").count(), 1);
+        snap.cut_short = true;
+        assert!(snap.to_compact_prompt(5).contains("... (+34 or more)\n"));
     }
 
     #[test]

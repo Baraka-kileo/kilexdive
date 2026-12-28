@@ -22,42 +22,43 @@ Reply with ONLY ONE raw JSON object (no extra prose outside JSON):
 
 TOOLS:
 1. open_url {"url":"https://...","new_tab":false,"incognito":false,"place":"left|right|full"} — open URL in browser (auto-switches to an existing tab for root app URLs unless new_tab:true; incognito:true for clean sessions or daily games already completed). "place" opens a new window in that half: side by side is one open_url per side and nothing else, also when only one side is known yet.
-   FAST PATHS: YouTube search -> https://www.youtube.com/results?search_query=QUERY ; YouTube channel -> https://www.youtube.com/@Handle/videos ; Google -> https://www.google.com/search?q=QUERY ; Docs -> https://docs.new ; GitHub -> https://github.com/owner/repo.
-2. switch_tab {"target":"whatsapp|youtube|excalidraw|...","fallback_url":"optional https://...","fallback_app":"optional"} — ALWAYS use this for "go back to <site/app>", "switch to <tab>", or returning to an already-open browser tab or desktop window! Searches live browser `TABS: [...]`, remembered `[RECENT TABS & APPS]`, and `OPEN: [...]` windows, without browser Back or a duplicate tab.
+   FAST PATHS: YouTube search -> https://www.youtube.com/results?search_query=QUERY ; YouTube channel -> https://www.youtube.com/@Handle/videos ; Google -> https://www.google.com/search?q=QUERY ; new email, chat, event or search -> a link with everything filled in (mailto:, or the site's own compose link), then check it ; Settings -> ms-settings:themes|sound|bluetooth|... ; Docs -> https://docs.new ; GitHub -> https://github.com/owner/repo.
+2. switch_tab {"target":"whatsapp|youtube|excalidraw|...","fallback_url":"optional https://...","fallback_app":"optional"} — for "go back to <site/app>", "switch to <tab>" and anything already open. Searches live browser `TABS: [...]`, remembered `[RECENT TABS & APPS]`, and `OPEN: [...]` windows.
 2b. close_tabs {"match":"words in the titles, or a list","keep":"current or title words"} — closes all tabs that fit in ONE step. Never close several one by one.
-3. open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional","place":"left"} — launch any installed Windows app. Settings: open_url ms-settings:themes|sound|bluetooth|...
+3. open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional","place":"left"} — launch any installed Windows app. 
 4. list_apps {"query":"optional"} — search installed Windows Win32 & Store apps on this PC.
 5. open_path {"path":"Desktop|Downloads|Documents|C:\\..."} — open any folder or file.
-6. list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files/folders instantly.
-6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
+6. list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files.
+6. read_file {"path":"..."} — read a text file.
 6. recycle_files {"paths":["C:\\..."]} — delete files: the app asks the user, then moves them to the Recycle Bin. Never delete through Explorer. Paths come from list_files.
 7. list_windows {} — list open desktop windows.
-8. window_control {"action":"focus|left|right|minimize|maximize|restore|close","title":"substring"} — manage a window.
+8. window_control {"action":"focus|left|right|minimize|maximize|restore|close","title":"substring"}.
 9. click {"id":"e5","name":"optional","px":[0,0],"double":false,"right":false} — click by id (preferred), name, or px, its place in the last picture. With px always add name, the exact label on it, so a neighbour is never hit.
 10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
 11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
 13. expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.
-14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut (auto-hovers viewport in Blender/canvas apps; optional x,y overrides hover point).
+14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut.
 15. scroll {"direction":"down|up|left|right","amount":6,"id":"optional","name":"optional","x":0,"y":0} — scroll the window or the open menu; id or x,y picks one scroller.
-16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0,"dx":0,"dy":0,"button":"left|middle|right","modifiers":"optional shift|ctrl|alt","hold_ms":36,"duration_ms":240,"easing":"linear|ease_in_out","relative":false} — smooth bounded hold-and-drag (releases automatically on Stop/focus-loss)! In Blender/3D apps, omit from_x/from_y to auto-start in the 3D viewport center: ORBIT/ROTATE angle with {"button":"middle","dx":260,"dy":80} (positive dy tilts camera UP/overhead, negative dy tilts DOWN/under), PAN with {"button":"middle","modifiers":"shift","dx":180,"dy":0}, ZOOM with {"button":"middle","modifiers":"ctrl","dx":0,"dy":-120} or scroll!
-16b. hold_key {"key":"shift|w|space","duration_ms":350} — bounded keyboard hold (20..5000ms).
+16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0,"dx":0,"dy":0,"button":"left|middle|right","modifiers":"optional shift|ctrl|alt","hold_ms":36,"duration_ms":240,"easing":"linear|ease_in_out","relative":false} — hold and drag. In Blender/3D apps, omit from_x/from_y to auto-start in the 3D viewport center: ORBIT/ROTATE angle with {"button":"middle","dx":260,"dy":80} (positive dy tilts camera UP/overhead, negative dy tilts DOWN/under), PAN with {"button":"middle","modifiers":"shift","dx":180,"dy":0}, ZOOM with {"button":"middle","modifiers":"ctrl","dx":0,"dy":-120} or scroll!
+16b. hold_key {"key":"shift|w|space","duration_ms":350} — hold a key.
 16c. relative_move {"dx":120,"dy":-40,"duration_ms":180,"easing":"ease_in_out"} — move the pointer by this much.
-17. drag_drop {"from_id":"e18","from_name":"optional 'report.docx'","to_window":"optional 'Google Drive'","to_id":"optional","to_x":0,"to_y":0} — full Windows OLE drag-and-drop for files & UI items across the same window OR two overlapping windows (e.g. grab a file in File Explorer and drop it directly into Google Drive / browser / Discord — automatically raises `to_window` mid-drag without dropping the file!).
-18. clipboard_copy_files {"paths":["Downloads\\report.docx"],"paste":true,"as_image":false} — puts real disk file(s) on the Windows clipboard (`CF_HDROP`), or with `as_image:true` on a `.png`/`.jpg` copies raw image pixels so `Ctrl+V` pastes images straight onto Excalidraw/Figma/Paint/Docs in <100ms!
-19. draw_strokes {"strokes":[[[x1,y1],[x2,y2],[x3,y3]]],"shapes":[{"type":"circle|arc|rect|polygon|star","cx":0,"cy":0,"rx":60,"ry":60,"start_deg":180,"end_deg":360,"r_outer":50,"r_inner":22,"tips":5,"points":[[x,y]]}],"smooth":true} — draw smooth curves & shapes on a canvas in ONE call!
+17. drag_drop {"from_id":"e18","from_name":"optional 'report.docx'","to_window":"optional 'Google Drive'","to_id":"optional","to_x":0,"to_y":0} — full Windows OLE drag-and-drop of files and items, also between windows.
+18. clipboard_copy_files {"paths":["Downloads\\report.docx"],"paste":true,"as_image":false} — puts real disk file(s) on the Windows clipboard (`CF_HDROP`); `as_image:true` copies a .png/.jpg as a picture.
+19. draw_strokes {"strokes":[[[x1,y1],[x2,y2],[x3,y3]]],"shapes":[{"type":"circle|arc|rect|polygon|star","cx":0,"cy":0,"rx":60,"ry":60,"start_deg":180,"end_deg":360,"r_outer":50,"r_inner":22,"tips":5,"points":[[x,y]]}],"smooth":true} — draw in a canvas app in ONE call.
 20. clipboard_read {"max_chars":4000} — read current Windows clipboard text (or detect an image).
-21. clipboard_write {"text":"...","paste":false,"x":0,"y":0} — copy text to Windows clipboard; set `paste:true` to instantly paste (`Ctrl+V`) bulk text (for essays or Blender `bpy` scripts. Optional `x,y` hovers target editor before pasting).
-22. snippet {"window":"optional 'Paint'|'Blender'|'Excalidraw'","crop":"optional 'canvas'|'content'","max_width":1920,"attach":true,"x":0,"y":0,"width":400,"height":300,"id":"optional","name":"optional","resolution":"360p","copy_to_clipboard":true,"save_path":"optional or 'auto'"} — capture a cropped region, clean canvas/viewport (`crop:"canvas"`), or named window (`window:"Paint"`), copy crisp PNG to Windows clipboard (ready for Ctrl+V; use `max_width:700` for clean side-by-side whiteboard pasting!), and optionally save PNG!
+21. clipboard_write {"text":"...","paste":false,"x":0,"y":0} — copy text to Windows clipboard; set `paste:true` to paste bulk text at once; `x,y` hovers the editor first.
+22. snippet {"window":"optional 'Paint'|'Blender'|'Excalidraw'","crop":"optional 'canvas'|'content'","max_width":1920,"attach":true,"x":0,"y":0,"width":400,"height":300,"id":"optional","name":"optional","resolution":"360p","copy_to_clipboard":true,"save_path":"optional or 'auto'"} — capture a cropped region, clean canvas/viewport (`crop:"canvas"`), or named window (`window:"Paint"`), copy crisp PNG to Windows clipboard (`max_width:700` for pasting side by side), and optionally save PNG.
 22b. record {"region":[x,y,w,h],"seconds":10} — film part of the screen. 22c. camera {} — see the user. Both only if the user asks.
 22d. A question ("what is my latest message", "summarise this", "tell me") is answered in words with done, as soon as the UI list shows the answer. No notes or screenshot for a plain fact. Do draw unasked where seeing the place helps: explaining, teaching, finding, comparing.
-23. note {"items":[{"at":"e18","say":"Start here"}]} — write up to 5 notes (at most 8 words each) beside items, by id or exact name. The app finds the space and draws the arrows. To translate, add "over":true: up to 14 items, your words cover the item. "Teach me": send the whole lesson in one plan, 3 to 5 note steps in order of use, each with "at" = the exact name, "say" = what it does, and "wait_click":true, which waits for their click. Never let them click send, post or pay: only point. Asked where, which or how ("how do I click X"): note the item itself, then done. "Explain this page": all notes at once, no screenshot. Do not click or open it unless asked. If X has no id, look with a screenshot, then use 23b.
-23b. annotate_screen {"items":[{"type":"box|circle|arrow|line","x":0,"y":0,"width":0,"height":0,"label":"X"}],"stay":false} — "stay":true keeps it until Esc. Draw at exact screen positions, only for things without an id.
-24. clear_annotations {} — hide all drawings.
+23. note {"items":[{"at":"e18","say":"Start here"}]} — write up to 5 notes (at most 8 words each) beside items, by id or exact name. The app finds the space and draws the arrows. To translate, add "over":true: up to 14 items, your words cover the item. "Teach me": send the whole lesson in one plan, 3 to 5 note steps in order of use, each with "at" = the exact name, "say" = what it does, and "wait_click":true, which waits for their click. Never let them click send, post or pay: only point. Asked where, which or how ("how do I click X"): note the item itself, then done. "Explain this page": all notes at once, no screenshot. Do not click or open it unless asked. If X has no id, look with a screenshot, then draw.
+23b. draw {"name":"m1","px":[left,top,right,bottom],"follow":true,"stay":true,"marks":[{"line":[[0,50],[50,30],[100,50]],"color":"black","width":6,"fill":false},{"shape":"circle|box|arrow|cross|check|underline"},{"write":"any words","place":"above|below|left|right|inside"}]} — draw and write on anything on the screen. px is the box around the thing in the last picture (480p or more), or "at":"e5". Line points are percent of that box, so a moustache is a curve in the box of a face. "follow" sticks to a moving thing (video, camera, scrolling) by itself. Same name again without px changes it (score, subtitle). Several: "items":[...].
+24. clear_annotations {"name":"optional"} — remove drawings.
+24a. repeat {"for":["a","b"],"do":[{"tool":"...","args":{"name":"{x}"}}]} — the same steps for each entry of a list, in one answer. Entries may be objects: {x.key}. Use names, not ids.
 24b. app_control {"action":"stop_listening|hide_notch|show_notch|open_window"} — control BUA Dive itself, only when the user asks for it: stop listening to them, hide or show the notch (speech often hears "note"), open its window or settings. The only way to control BUA Dive. Not for muting calls, music or other apps.
 25. wait {"wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — pass `wait_for` (element/text appears), `wait_gone` (spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (that element changes), or `watch_text` (a new chat reply appears). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
 26. inspect {"text":true} — returns the whole page as text at once, also what is out of sight. Use it to read, summarise or find something in a page. Never scroll and take screenshots to read. inspect {} only refreshes the UI list.
-27. screenshot {"resolution":"240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`240p` layout, `360p` text, `720p` tiny text).
+27. screenshot {"resolution":"240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — visual fallback. Pick the SMALLEST resolution sufficient (`240p` layout, `360p` text, `720p` tiny text).
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files.
 29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context.
 30. memory_read {"file":"scratchpad.md|memory.md|session-log.md"} — read markdown memory directly.
@@ -198,7 +199,6 @@ const SYSTEM_ON_MAC: &[(&str, &str)] = &[
     ("optional shift|ctrl|alt", "optional shift|cmd|ctrl|option"),
     ("alt+left", "cmd+["),
     ("full Windows OLE drag-and-drop", "full drag-and-drop"),
-    ("File Explorer", "Finder"),
     (r"Downloads\\", "Downloads/"),
     ("on the Windows clipboard (`CF_HDROP`)", "on the clipboard"),
     ("current Windows clipboard", "current clipboard"),
@@ -207,9 +207,7 @@ const SYSTEM_ON_MAC: &[(&str, &str)] = &[
     ("separate turn on `ctrl+a`", "separate turn on `cmd+a`"),
     ("Ctrl+Shift+[", "Cmd+Option+["),
     (r#" Only click outside `WIN` when targeting the Windows Taskbar after `screenshot(scope="screen")`."#, ""),
-    ("Ctrl+V", "Cmd+V"),
     ("ctrl+v", "cmd+v"),
-    ("ultra-fast GDI visual fallback (~15ms!)", "visual fallback"),
     (" / `buadive.exe`", ""),
     ("In Calculator, Notepad,", "In Calculator, TextEdit,"),
 ];

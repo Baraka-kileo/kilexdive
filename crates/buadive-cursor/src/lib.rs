@@ -1,3 +1,4 @@
+pub mod anchor;
 pub mod annotate;
 pub mod apps;
 mod caption;
@@ -17,6 +18,7 @@ mod placement;
 mod record;
 pub mod recorder;
 pub mod screenshot;
+pub mod sketch;
 pub mod som;
 pub mod style;
 pub mod typography;

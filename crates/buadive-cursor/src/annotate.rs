@@ -127,6 +127,7 @@ pub fn show_screen_annotations(
 /// Immediately hides and clears all active on-screen annotations and notes.
 pub fn clear_screen_annotations() -> Result<()> {
     crate::notes::clear_notes();
+    crate::sketch::erase_sketch(None);
     if let Some(tx) = OVERLAY.get() {
         let _ = tx.send(AnnotateCmd::Clear);
     }
@@ -475,6 +476,9 @@ pub fn parse_color(name: Option<&str>) -> (u8, u8, u8) {
         "blue" | "cyan" | "sky" => (56, 189, 248),
         "purple" | "violet" => (168, 85, 247),
         "white" => (248, 250, 252),
+        "black" => (17, 17, 17),
+        "brown" => (120, 72, 40),
+        "gray" | "grey" => (148, 163, 184),
         _ => PINK,
     }
 }

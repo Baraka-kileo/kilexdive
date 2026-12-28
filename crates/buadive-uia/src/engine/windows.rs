@@ -122,7 +122,7 @@ impl Backend {
     }
 
     /// `None` captures the foreground window. `observe_only` leaves the ID bindings untouched.
-    pub fn snapshot(&mut self, hwnd: Option<isize>, max_nodes: usize, observe_only: bool) -> Result<UiSnapshot> {
+    pub fn snapshot(&mut self, hwnd: Option<isize>, max_nodes: usize, observe_only: bool, wanted: &[String]) -> Result<UiSnapshot> {
         let hwnd = hwnd.map_or_else(|| unsafe { GetForegroundWindow() }, as_hwnd);
         let mut scratch = HashMap::new();
         capture_window_snapshot(
@@ -130,6 +130,7 @@ impl Backend {
             &self.cache_req,
             hwnd,
             max_nodes,
+            wanted,
             if observe_only { &mut scratch } else { &mut self.element_cache },
             &mut self.woken_hwnds,
         )
@@ -291,6 +292,7 @@ fn capture_window_snapshot(
     cache_req: &IUIAutomationCacheRequest,
     hwnd: HWND,
     max_nodes: usize,
+    wanted: &[String],
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
     woken_hwnds: &mut HashSet<isize>,
 ) -> Result<UiSnapshot> {
@@ -357,29 +359,31 @@ fn capture_window_snapshot(
 
     let mut idx = 1usize;
     let mut hit_scan_cap = false;
+    let (mut extra_nodes, mut left_out, mut cut_short) = (0usize, 0usize, false);
 
     if let Ok(arr) = all_elements {
         let raw_len = unsafe { arr.Length().unwrap_or(0) };
         hit_scan_cap = raw_len >= 2400;
         let len = raw_len.min(2400);
-        let mut filter = NodeFilter::new(max_nodes);
+        cut_short = raw_len > len;
+        let mut filter = NodeFilter::new(max_nodes, wanted);
 
         for i in 0..len {
-            if nodes.len() >= max_nodes {
+            // Everything is fetched already, so looking on for wanted words costs next to nothing.
+            if filter.is_full() && !filter.still_looking() {
+                cut_short = true;
                 break;
             }
             let Ok(elem) = (unsafe { arr.GetElement(i) }) else {
                 continue;
             };
-            if let Some((node, rect)) = extract_node(&elem, idx, &win_info.rect) {
-                if !filter.admit(&node, &nodes) {
-                    continue;
-                }
-                element_cache.insert(node.id.clone(), (elem, rect));
-                nodes.push(node);
-                idx += 1;
+            if let Some((node, _)) = extract_node(&elem, idx, &win_info.rect) {
+                filter.keep(node, elem, &mut nodes, element_cache);
             }
         }
+        idx = filter.last_id + 1;
+        extra_nodes = filter.extras;
+        left_out = filter.left_out;
     }
 
     // DIVE2 §Desktop: Guarantee focused control AND composer/editor inputs are NEVER starved out
@@ -477,6 +481,9 @@ fn capture_window_snapshot(
         nodes,
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
+        extra_nodes,
+        left_out,
+        cut_short,
         ..Default::default()
     })
 }

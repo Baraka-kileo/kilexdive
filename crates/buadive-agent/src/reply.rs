@@ -191,7 +191,7 @@ pub(crate) fn local_ending(tool: &str, args: &Value, opened: Option<&str>, outpu
             Some(name) => format!("{name} is open."),
             None => format!("{}.", crate::executor::action_caption(tool, args)),
         },
-        "note" | "annotate_screen" | "highlight" => "Here it is.".into(),
+        "note" | "draw" | "annotate_screen" | "highlight" => "Here it is.".into(),
         "show_numbers" if output.starts_with("Displayed") => "The numbers are on the screen.".into(),
         "hotkey" | "scroll" | "click" | "click_number" | "window_control" | "hide_numbers" | "clear_annotations" => {
             "Done.".into()

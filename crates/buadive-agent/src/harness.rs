@@ -149,7 +149,7 @@ impl PlanLog {
 
     /// Notes that point something out are the whole answer.
     fn pointed_out(&self) -> bool {
-        matches!(self.last_tool.as_str(), "note" | "annotate_screen" | "highlight")
+        matches!(self.last_tool.as_str(), "note" | "draw" | "annotate_screen" | "highlight")
     }
 
     /// The model saw the finished sentence and found nothing to do in it, often because it was misheard.
@@ -752,6 +752,8 @@ impl AgentHarness {
                 self.traces.push_event(&run_id, TraceEvent::new(offset,TraceEventKind::Error,"Model required",&final_summary));
                 break;
             }
+            // What the user names stays in the list of a full page.
+            self.executor.uia.set_wanted_words(&input.text);
             if self.hub.is_cancelled() {
                 let cancel_t0 = Instant::now();
                 let _ = emergency_release_all_inputs();
@@ -1984,7 +1986,7 @@ impl AgentHarness {
                                 paper = shot.blank_paper();
                             }
                             auto_shot_note = format!(
-                                "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. To click something seen only here: \"px\":[ix,iy]. Only for drawing: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
+                                "[AUTO-VISION {} FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. To click something seen only here: \"px\":[ix,iy]. Only for draw_strokes: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\n",
                                 res.label(),
                                 shot.img_width,
                                 shot.img_height,
@@ -2077,7 +2079,7 @@ impl AgentHarness {
                 turn_prompt.push_str(&format!("{}\n", crate::prompt::KRILLION));
             }
             if crate::local::location_query(&input.text).is_some() {
-                turn_prompt.push_str("[LOCATE] Point out the requested file, control or text on the screen. If it is in the UI list, use note with its id now, without a screenshot. Only if it is not listed, take one screenshot and box it with annotate_screen. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
+                turn_prompt.push_str("[LOCATE] Point out the requested file, control or text on the screen. If it is in the UI list, use note with its id now, without a screenshot. Only if it is not listed, take one screenshot and circle it with draw. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
             }
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
@@ -3069,6 +3071,18 @@ impl AgentHarness {
                             // The rest is planned again with the words that came since.
                             steps.truncate(ready);
                             recovery_note = "The user went on speaking, so only the steps in LAST RESULT ran. Plan what is left of the full goal.".into();
+                        }
+                    }
+                    // One step for a whole list becomes the steps for each entry.
+                    if steps.iter().any(|s| s.tool == "repeat") {
+                        match crate::repeat::expand(std::mem::take(&mut steps)) {
+                            Ok(all) => steps = all,
+                            Err(e) => {
+                                task_record.reopen(&ticked);
+                                last_action_report = streamed_batch_reports.join("\n");
+                                recovery_note = format!("Your repeat step did not run: {e}");
+                                continue;
+                            }
                         }
                     }
                     // The rest was planned for a screen that never came.
@@ -4462,7 +4476,7 @@ fn moved_on(before: &UiSnapshot, now: &UiSnapshot) -> bool {
 fn needs_a_look(steps: &[PlannedStep], parts: usize) -> bool {
     let acts = |s: &&PlannedStep| {
         is_mutating_desktop_tool(&s.tool)
-            && !matches!(s.tool.as_str(), "screenshot" | "snippet" | "watch_dom" | "note" | "annotate_screen" | "highlight"
+            && !matches!(s.tool.as_str(), "screenshot" | "snippet" | "watch_dom" | "note" | "draw" | "annotate_screen" | "highlight"
                 | "clear_annotations" | "memory_save" | "recycle_files")
     };
     let acting = steps.iter().filter(acts).count();
@@ -4609,7 +4623,7 @@ fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], sn
             !sends(step) && !keys.split('+').any(|k| matches!(k.trim(), "enter" | "return"))
         }
         // "...except this one" may follow.
-        "close_tabs" => knew_the_rest(step),
+        "close_tabs" | "repeat" => knew_the_rest(step),
         "drag_drop" => since >= 5,
         "recycle_files" => false,
         _ => true,

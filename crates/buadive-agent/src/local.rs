@@ -326,6 +326,11 @@ pub fn launch_with_catalog_state(
         if low.starts_with(prefix) {
             let raw_target = trimmed[prefix.len()..].trim();
             if raw_target.contains("://") && !raw_target.contains(char::is_whitespace) {
+                if let Some(path) = raw_target.strip_prefix("file://") {
+                    // "/C:/Temp" on Windows, "/Users/me" on a Mac.
+                    let path = path.strip_prefix('/').filter(|p| p.get(1..2) == Some(":")).unwrap_or(path);
+                    return Some(("open_path", json!({"path": path.replace("%20", " ")})));
+                }
                 return Some(("open_url", json!({"url": raw_target})));
             }
         }
@@ -1304,8 +1309,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(file_url.tool, "open_url");
-        assert_eq!(file_url.args["url"], "file:///C:/Temp/Form.html");
+        assert_eq!(file_url.tool, "open_path");
+        assert_eq!(file_url.args["path"], "C:/Temp/Form.html");
         assert!(file_url.has_trailing_clause);
 
         assert!(early_launch(&partial("Open YouTube Music"), None).is_none());
