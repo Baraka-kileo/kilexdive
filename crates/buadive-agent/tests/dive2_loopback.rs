@@ -225,7 +225,7 @@ async fn unreachable_endpoint_blocks_local_launch_with_clear_network_diagnosis()
         "zero desktop actions may dispatch when readiness fails"
     );
     assert!(
-        out.summary.contains("Network") || out.summary.contains("connect") || out.summary.contains("unreachable"),
+        out.summary.contains("could not reach"),
         "expected network diagnosis, got: {}",
         out.summary
     );

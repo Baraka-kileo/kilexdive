@@ -11,7 +11,7 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
     config.provider = ProviderKind::OpenAiByok;
     config.model = "offline-test".into();
     config.byok.openai_base_url = "http://127.0.0.1:1/v1".into();
-    for (key, expected) in [("", "Settings"), ("fixture", "Network")] {
+    for (key, expected) in [("", "Settings"), ("fixture", "could not reach")] {
         config.byok.openai_api_key = key.into();
         fs::write(
             dir.join("config.json"),

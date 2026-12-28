@@ -259,8 +259,17 @@ fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
     let width = measure_text(&text, TEXT, font).ceil() as i32 + 26;
     let mut pos = Callout { x, y: if standalone { top } else { top - PILL_H - 8 }, width, text,
         color: parse_color(color.as_deref()), badge: false };
+    // Words at an arrow stand behind its start, so that the arrow never runs through them.
+    if let AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } = item {
+        let (dx, dy) = (to_x - from_x, to_y - from_y);
+        (pos.x, pos.y) = if dx.abs() >= dy.abs() {
+            (if dx >= 0 { from_x - width - 8 } else { from_x + 8 }, from_y - PILL_H / 2)
+        } else {
+            (from_x - width / 2, if dy >= 0 { from_y - PILL_H - 8 } else { from_y + 8 })
+        };
+    }
     if let Some((left, screen_top, right, screen_bottom)) = monitor_at(x, top) {
-        pos.x = x.clamp(left + 6, (right - width - 6).max(left + 6));
+        pos.x = pos.x.clamp(left + 6, (right - width - 6).max(left + 6));
         if !standalone && pos.y < screen_top + 6 { pos.y = bottom + 8; }
         pos.y = pos.y.clamp(screen_top + 6, (screen_bottom - PILL_H - 6).max(screen_top + 6));
     }
@@ -556,7 +565,7 @@ mod tests {
         let mut items = vec![
             AnnotationItem::Box { x: 60, y: 90, width: 220, height: 40, color: None, label: label("The report is here"), fill_alpha: None },
             AnnotationItem::Circle { cx: 420, cy: 110, rx: 70, ry: Some(34), color: None, label: label("Cheapest one") },
-            AnnotationItem::Arrow { from_x: 80, from_y: 260, to_x: 250, to_y: 210, color: None, label: label("Start here") },
+            AnnotationItem::Arrow { from_x: 180, from_y: 260, to_x: 290, to_y: 210, color: None, label: label("Start here") },
             AnnotationItem::Line { points: vec![(320, 270), (380, 220), (440, 250), (520, 190)], color: None, width: None },
         ];
         items.extend((1..=3).map(|n| AnnotationItem::Box {
@@ -565,6 +574,8 @@ mod tests {
         let (_, _, picture) = render_annotations(&items, inter(true), 1., 0).unwrap();
         let blue = picture.pixels().iter().filter(|p| p.alpha() == 255 && p.blue() > 150 && p.red() < 100).count();
         assert_eq!(blue, 0);
+        let start = callout(&items[2], inter(true)).unwrap();
+        assert!(start.x + start.width <= 180, "the words are behind the arrow");
         let badge = callout(&items[4], inter(true)).unwrap();
         assert!(badge.badge && badge.text == "1" && badge.width < 30);
         if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
