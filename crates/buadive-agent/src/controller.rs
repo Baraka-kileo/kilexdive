@@ -182,7 +182,7 @@ pub fn decide(
         };
     };
 
-    // 4a. Direct message/text typing ("type <payload>" / "write <payload>")
+    // 4a. Direct message/text typing ("type <payload>")
     if input.is_final {
         if let Some(payload) = extract_direct_type_payload(trimmed) {
             let ranked = rank_candidates(s, CandidateIntent::TypeMessage, &payload);
@@ -616,7 +616,8 @@ fn is_consequential_utterance(cmd: &str) -> bool {
 fn extract_direct_type_payload(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(['.', '!']);
     let low = trimmed.to_ascii_lowercase();
-    for prefix in ["type ", "write "] {
+    // "Write a new email to Sam" asks for an email, not for those words. Only "type" means the words themselves.
+    for prefix in ["type "] {
         if low.starts_with(prefix) {
             let tail = trimmed[prefix.len()..].trim();
             // Reject multi-clause typing commands ("type hello and send") so the planner/task record handles both

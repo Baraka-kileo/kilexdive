@@ -2110,7 +2110,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. Do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. When they finished one request and went on to the next (\"stop this song and go to...\"), do the finished one now and add to its args \"for\":\"stop this song\", their exact words. Do NOT call done until speech finishes.\n");
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
@@ -4558,7 +4558,35 @@ fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep], snap: O
     };
     // Only what comes first runs at once. The later steps are checked against new words as they come.
     steps.iter().find(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop"))
-        .is_some_and(|s| !matches!(s.tool.as_str(), "click" | "toggle") || !named(s))
+        .is_some_and(|s| !matches!(s.tool.as_str(), "click" | "toggle") || !(named(s) || is_for_a_finished_part(s, &said)))
+}
+
+/// The step carries out words the user has already gone on from, so nothing they say next completes them.
+/// The AI quotes those words and they are looked up here, in any language.
+fn is_for_a_finished_part(step: &PlannedStep, said: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let part = words(step.args.get("for").and_then(|v| v.as_str()).unwrap_or(""));
+    let said = words(said);
+    part.len() >= 2
+        && !buadive_providers::is_consequential_step(&step.tool, &step.args)
+        && said.windows(part.len()).rposition(|w| w == part).is_some_and(|at| said.len() >= at + part.len() + 2)
+}
+
+#[test]
+fn a_finished_request_is_done_while_the_user_goes_on() {
+    let half = |text| SteerEvent::voice_partial(text, text, 3);
+    let click = |name: &str, part: &str| {
+        vec![PlannedStep { tool: "click".into(), args: serde_json::json!({"name": name, "for": part}) }]
+    };
+    let pause = click("Pause", "stop this song");
+    assert!(!needs_whole_sentence(&half("Okay, can you stop this song and go to"), &pause, None));
+    assert!(needs_whole_sentence(&half("Okay, can you stop this song"), &pause, None), "more may follow");
+    assert!(needs_whole_sentence(&half("read the link and then"), &click("Ten tips", "open the tips"), None), "never said");
+    assert!(needs_whole_sentence(&half("okay finish this mail and go to"), &click("Send", "finish this mail"), None));
+    let simama = click("Pause", "simamisha wimbo huu");
+    assert!(!needs_whole_sentence(&half("simamisha wimbo huu halafu nenda"), &simama, None));
 }
 
 #[test]
