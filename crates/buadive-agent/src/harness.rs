@@ -2110,7 +2110,7 @@ impl AgentHarness {
                 ));
             }
             if !input.is_final {
-                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: Infer ONLY clear, unambiguous prerequisite actions (open named app/URL, click named button, or draw on an active canvas). CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. As soon as one request is complete (\"stop this song and go to...\"), plan it now, also when more is coming. Every click, type and close_tabs step needs \"for\":\"stop this song\": the exact words it carries out. Plan nothing for the unfinished part. Do NOT call done until speech finishes.\n");
+                turn_prompt.push_str("[LIVE PARTIAL SPEECH — USER IS STILL SPEAKING MID-SENTENCE]: They often ask for several things in one breath. Do not wait for the rest: plan every part that is clear by now (open, click, play, stop, start a new draft), in order. CRITICAL: NEVER type the user's spoken filler, narration, or meta-speech (e.g. 'You know what...', 'this is what I'm talking about', 'bro') into any search bar or text box! NEVER launch random apps or Google-search incomplete fragments! On a canvas (Paint/Excalidraw/Blender), batch tool select + color + draw together. Only the last few words may be unfinished: plan nothing for those. A new email, chat or page can be opened before you know what goes in it. Do NOT call done until speech finishes.\n");
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
@@ -3033,9 +3033,10 @@ impl AgentHarness {
                     continue;
                 }
 
-                AgentDecision::Steps { thought, steps } => {
-                    if needs_whole_sentence(&planned_for, &input.text, &steps, last_snap.as_ref()) {
-                        if !input.is_final && input.text == planned_for.text
+                AgentDecision::Steps { thought, mut steps } => {
+                    let mut ready = steps_ready(&planned_for, &input.text, &steps, last_snap.as_ref());
+                    if ready < steps.len() {
+                        if !does_something(&steps[..ready]) && !input.is_final && input.text == planned_for.text
                             && let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(1200)).await
                         {
                             transition = agenda::route(&input, &ev);
@@ -3044,15 +3045,21 @@ impl AgentHarness {
                             }
                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                             task_record.note_goal(&input);
+                            ready = steps_ready(&planned_for, &input.text, &steps, last_snap.as_ref());
                         }
-                        if !same_words(&input.text, &planned_for.text) {
-                            let held = steps.iter()
-                                .map(|s| format!("{}{}", s.tool, if s.args.get("for").is_some() { " (for)" } else { "" }))
-                                .collect::<Vec<_>>().join(", ");
+                        if ready < steps.len() && !same_words(&input.text, &planned_for.text) {
+                            let tools = |steps: &[PlannedStep]| steps.iter().map(|s| s.tool.as_str()).collect::<Vec<_>>().join(", ");
+                            let goes_on = does_something(&steps[..ready]);
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
-                                "Waited for the whole sentence", held));
-                            recovery_note = "Your last plan was made before the user finished speaking and did not run. Plan again for the full goal.".into();
-                            continue;
+                                if goes_on { "Did the part that was ready" } else { "Waited for the whole sentence" },
+                                format!("ready: {} | held: {}", tools(&steps[..ready]), tools(&steps[ready..]))));
+                            if !goes_on {
+                                recovery_note = "Your last plan was made before the user finished speaking and did not run. Plan again for the full goal.".into();
+                                continue;
+                            }
+                            // The rest is planned again with the words that came since.
+                            steps.truncate(ready);
+                            recovery_note = "The user went on speaking, so only the steps in LAST RESULT ran. Plan what is left of the full goal.".into();
                         }
                     }
                     // The rest was planned for a screen that never came.
@@ -4541,35 +4548,104 @@ fn with_open_items(summary: String, task: &TaskRecord) -> String {
     format!("{} Not done: {}.", summary.trim(), open.join(", "))
 }
 
-/// A click or typing planned from half a sentence is often wrong: "read the la…" was heard as "read the
-/// link" and clicked one. Everything else starts while the user speaks: opening, drawing, and a click on
-/// something whose name was already said.
-/// `latest` is all that was said by now: the user has often gone on while the AI was thinking.
-fn needs_whole_sentence(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
+/// How many steps, from the first, may run although the user is still speaking. What was planned from half
+/// a sentence is often wrong ("read the la..." was heard as "read the link"), so a step waits until the
+/// user has gone on from the words it was planned for. The app sees that itself, the AI need not mark it.
+/// `latest` is all that was said by now, which is often much more than when the AI started to think.
+fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> usize {
     if planned_for.is_final
         || crate::local::asks_to_press(&planned_for.text)
         || steps.iter().any(|s| s.tool == "draw_strokes")
     {
-        return false;
+        return steps.len();
     }
+    let since = said_since(&planned_for.text, latest);
     let said = planned_for.text.to_lowercase();
-    let named = |step: &PlannedStep| {
+    let node = |step: &PlannedStep| {
         let arg = |key| step.args.get(key).and_then(|v| v.as_str());
-        let name = snap.and_then(|s| s.find_node(arg("id"), arg("name"))).map(|n| n.name.as_str()).or(arg("name"));
+        snap.and_then(|s| s.find_node(arg("id"), arg("name")))
+    };
+    let named = |step: &PlannedStep| {
+        let name = node(step).map(|n| n.name.as_str()).or(step.args.get("name").and_then(|v| v.as_str()));
         let first: Vec<String> = name.unwrap_or("").to_lowercase()
             .split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(2).map(String::from).collect();
         !first.is_empty() && first.iter().all(|w| said.split(|c: char| !c.is_alphanumeric()).any(|s| s == w))
     };
-    // Only what comes first runs at once. The later steps are checked against new words as they come.
-    steps.iter().find(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop" | "close_tabs"))
-        .is_some_and(|s| match s.tool.as_str() {
-            "click" | "toggle" => !(named(s) || is_for_a_finished_part(s, latest)),
-            "close_tabs" => !is_for_a_finished_part(s, latest),
-            // Enter can send a message that the user is still adding to.
-            "type_text" => s.args.get("press_enter").and_then(|v| v.as_bool()) == Some(true)
-                || !is_for_a_finished_part(s, latest),
-            _ => true,
-        })
+    let sends = |step: &PlannedStep| {
+        buadive_providers::is_consequential_step(&step.tool, &step.args)
+            || node(step).is_some_and(|n| buadive_providers::is_consequential_step("click", &serde_json::json!({"name": n.name})))
+    };
+    let ready = |step: &PlannedStep| match step.tool.as_str() {
+        "click" | "toggle" | "select" | "expand" => {
+            !sends(step) && (since >= 2 || named(step) || is_for_a_finished_part(step, latest))
+        }
+        // More words may still belong to the text.
+        "type_text" => {
+            // Enter in a search box only searches. Anywhere else it can send what is not finished.
+            let enter = step.args.get("press_enter").and_then(|v| v.as_bool()) == Some(true);
+            (!enter || node(step).is_some_and(|n| n.role == "combo")) && !sends(step)
+                && (since >= 5 || is_for_a_finished_part(step, latest))
+        }
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => {
+            !sends(step) && step.args.get("keys").and_then(|v| v.as_str()).is_none_or(|k| !k.eq_ignore_ascii_case("enter"))
+        }
+        // "...except this one" may follow.
+        "close_tabs" => since >= 8 || is_for_a_finished_part(step, latest),
+        "drag_drop" => since >= 5,
+        "recycle_files" => false,
+        _ => true,
+    };
+    steps.iter().position(|s| !ready(s)).unwrap_or(steps.len())
+}
+
+fn needs_whole_sentence(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
+    steps_ready(planned_for, latest, steps, snap) < steps.len()
+}
+
+/// Whether any of the steps changes something, not just looks or waits.
+fn does_something(steps: &[PlannedStep]) -> bool {
+    steps.iter().any(|s| !matches!(s.tool.as_str(), "wait" | "inspect" | "screenshot" | "done"))
+}
+
+/// How many words came after those the plan was made for. Zero if the earlier words were heard differently
+/// since, as the plan may then be for something that was never said.
+fn said_since(planned_for: &str, latest: &str) -> usize {
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase().split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty() && !matches!(*w, "uh" | "um" | "mm" | "er")).map(String::from).collect()
+    };
+    let (before, now) = (words(planned_for), words(latest));
+    if now.starts_with(&before) { now.len() - before.len() } else { 0 }
+}
+
+#[test]
+fn a_long_request_is_done_part_by_part_while_the_user_speaks() {
+    let half = |text| SteerEvent::voice_partial(text, text, 3);
+    let step = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
+    let mail = [
+        step("click", serde_json::json!({"name": "Compose"})),
+        step("type_text", serde_json::json!({"name": "To", "text": "Mary"})),
+    ];
+    let ready = |planned, latest, steps: &[PlannedStep]| steps_ready(&half(planned), latest, steps, None);
+    let planned = "Now open Gmail, uh, draft a new";
+    // The AI did not mark the step with the user's words, as it often does not.
+    assert_eq!(ready(planned, "Now open Gmail. draft a new email to Mary", &mail), 1, "the name may go on");
+    assert_eq!(ready(planned, "Now open Gmail. draft a new email to Mary and then go to", &mail), 2);
+    assert_eq!(ready(planned, planned, &mail), 0, "nothing was said since");
+    assert_eq!(ready("read the link", "read the latest news from today", &mail), 0, "it was heard wrongly");
+    let send = [step("click", serde_json::json!({"name": "Send"}))];
+    assert_eq!(ready(planned, "Now open Gmail. draft a new email to Mary and then go to", &send), 0);
+    let enter = [step("hotkey", serde_json::json!({"keys": "enter"}))];
+    assert_eq!(ready(planned, "Now open Gmail. draft a new email to Mary and then go to", &enter), 0);
+
+    let mut snap = UiSnapshot::default();
+    for (id, role) in [("e1", "combo"), ("e2", "edit")] {
+        snap.nodes.push(buadive_uia::UiNode { id: id.into(), role: role.into(), name: id.into(), is_enabled: true, ..Default::default() });
+    }
+    let typed = |id: &str| [step("type_text", serde_json::json!({"id": id, "text": "Sheep", "press_enter": true}))];
+    let (planned, latest) = ("play the song Sheep", "play the song Sheep then stop it and open Chrome");
+    assert_eq!(steps_ready(&half(planned), latest, &typed("e1"), Some(&snap)), 1, "a search");
+    assert_eq!(steps_ready(&half(planned), latest, &typed("e2"), Some(&snap)), 0, "perhaps a message");
 }
 
 /// The step carries out words the user has already gone on from, so nothing they say next completes them.

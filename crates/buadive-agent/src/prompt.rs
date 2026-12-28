@@ -74,7 +74,7 @@ RULES:
   - **NEVER launch Chrome (`open_app("chrome")`) when Dia or another browser is already open!** Use `open_url` (uses the user's active browser!) or `window_control {"action":"focus","title":"browser"}`.
   - **NEVER open WhatsApp desktop app** (`open_app("whatsapp")`) when the user says `"in browser"` / `"in the browser"` / `"spaces"` — use `open_url {"url":"https://web.whatsapp.com"}` or focus the browser!
   - **NEVER type spoken filler/commentary** (`"You know what..."`, `"this is what I'm talking about"`, `"bro"`) into search/input fields!
-- MID-SENTENCE PREDICTIVE EXECUTION (CRITICAL): When `[LIVE PARTIAL SPEECH]` is present, the user is STILL TALKING! Act ONLY on clear, unambiguous clauses — NEVER type filler words into search boxes!
+- MID-SENTENCE PREDICTIVE EXECUTION (CRITICAL): When `[LIVE PARTIAL SPEECH]` is present, the user is STILL TALKING! Act at once on every clear part — NEVER type filler words into search boxes!
   - Excalidraw drawings: use editable native shapes wherever possible. Prefer aligned rectangles, ellipses, and straight line segments. For efficiency supply geometric paths as closed corner lists and circles in draw_strokes with smooth=false; the renderer converts them to native objects. Reserve the pen for organic detail. Verify the image before finishing.
   - In Paint/Excalidraw/Blender: NEVER spend a whole turn just picking a tool or color! ALWAYS batch tool select + color pick + draw (`draw_strokes`/`drag`) in ONE SINGLE TURN so artwork appears immediately while they are still speaking!
   - In chat/docs/code: focus window + click input box or type completed clauses immediately while they keep talking!
