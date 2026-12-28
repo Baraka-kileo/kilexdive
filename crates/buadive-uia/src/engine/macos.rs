@@ -685,6 +685,10 @@ impl Backend {
         Ok(self.bind("q", found, limit))
     }
 
+    pub fn page_text(&mut self, _hwnd: isize, _most: usize) -> Result<String> {
+        Err(anyhow!("Reading a whole page at once is not available on macOS yet"))
+    }
+
     pub fn query_region(&mut self, hwnd: isize, region: Rect, limit: usize) -> Result<Vec<UiNode>> {
         if region.is_empty() {
             return Ok(Vec::new());

@@ -45,7 +45,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_TabControlTypeId, UIA_TextPatternId, IUIAutomationTextPattern, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
     UIA_WindowControlTypeId,
@@ -143,6 +143,23 @@ impl Backend {
     pub fn query_controls(&mut self, hwnd: isize, roles: &[String], name_hint: Option<&str>, limit: usize) -> Result<Vec<UiNode>> {
         let h = or_foreground(hwnd);
         query_controls_targeted(&self.automation, &self.cache_req, h, roles, name_hint, limit, &mut self.element_cache)
+    }
+
+    pub fn page_text(&mut self, hwnd: isize, most: usize) -> Result<String> {
+        let h = or_foreground(hwnd);
+        unsafe {
+            let root = self.automation.ElementFromHandle(h).context("The window is gone")?;
+            let document = self.automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &windows::core::VARIANT::from(UIA_DocumentControlTypeId.0),
+            )?;
+            let page = root.FindFirst(TreeScope_Subtree, &document).context("This window has no page text")?;
+            let pattern: IUIAutomationTextPattern = page
+                .GetCurrentPattern(UIA_TextPatternId)
+                .and_then(|p| p.cast())
+                .context("This page does not give its text")?;
+            Ok(pattern.DocumentRange()?.GetText(most as i32)?.to_string())
+        }
     }
 
     pub fn query_region(&mut self, hwnd: isize, region: Rect, limit: usize) -> Result<Vec<UiNode>> {

@@ -41,6 +41,11 @@ enum UiaCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<UiNode>>>,
     },
+    PageText {
+        hwnd: isize,
+        most: usize,
+        reply: oneshot::Sender<Result<String>>,
+    },
     QueryRegion {
         hwnd: isize,
         region: Rect,
@@ -151,6 +156,9 @@ impl UiaEngine {
                         }
                         UiaCommand::QueryControls { hwnd, roles, name_hint, limit, reply } => {
                             let _ = reply.send(backend.query_controls(hwnd, &roles, name_hint.as_deref(), limit));
+                        }
+                        UiaCommand::PageText { hwnd, most, reply } => {
+                            let _ = reply.send(backend.page_text(hwnd, most));
                         }
                         UiaCommand::QueryRegion { hwnd, region, limit, reply } => {
                             let _ = reply.send(backend.query_region(hwnd, region, limit));
@@ -272,6 +280,15 @@ impl UiaEngine {
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "query_controls", Duration::from_millis(2500)).await
+    }
+
+    /// The whole text of the page or document in a window, also what is scrolled out of sight.
+    pub async fn page_text(&self, hwnd: isize, most: usize) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::PageText { hwnd, most, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "page_text", Duration::from_millis(2500)).await
     }
 
     /// Spatial UIA query returning visible controls intersecting `region`, sorted smallest-area

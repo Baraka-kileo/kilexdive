@@ -2932,6 +2932,25 @@ impl AgentHarness {
                 }
 
                 AgentDecision::Steps { thought, steps } => {
+                    if needs_whole_sentence(&planned_for, &steps) {
+                        if !input.is_final && input.text == planned_for.text
+                            && let Ok(Some(ev)) = tokio::time::timeout(
+                                Duration::from_millis(1200), next_user_intent(steer_rx)).await
+                        {
+                            transition = agenda::route(&input, &ev);
+                            if transition.is_some() {
+                                continue;
+                            }
+                            self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                            task_record.note_goal(&input);
+                        }
+                        if !same_words(&input.text, &planned_for.text) {
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                "Waited for the whole sentence", ""));
+                            recovery_note = "Your last plan was made before the user finished speaking and did not run. Plan again for the full goal.".into();
+                            continue;
+                        }
+                    }
                     if reviewing_paint {
                         let small_stroke_fix = steps.len() == 1
                             && steps[0].tool == "draw_strokes"
@@ -4246,6 +4265,25 @@ fn with_open_items(summary: String, task: &TaskRecord) -> String {
         return summary;
     }
     format!("{} Not done: {}.", summary.trim(), open.join(", "))
+}
+
+/// A click or typing planned from half a sentence is often wrong: "read the la…" was heard as "read the
+/// link" and clicked one. Opening things and drawing may start early, and so may a click asked for outright.
+fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep]) -> bool {
+    !planned_for.is_final
+        && !crate::local::asks_to_press(&planned_for.text)
+        && !steps.iter().any(|s| s.tool == "draw_strokes")
+        && steps.iter().any(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop"))
+}
+
+/// The ending of a sentence often only adds a full stop or a capital letter.
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |s: &str| {
+        s.to_lowercase().split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| !w.is_empty()).collect::<Vec<_>>()
+    };
+    words(a) == words(b)
 }
 
 /// Whether to wait for the rest of the sentence before acting. While the user is still speaking
