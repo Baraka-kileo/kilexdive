@@ -861,7 +861,7 @@ fn shown_control(cmd: &str) -> Option<String> {
     for prefix in ["where ", "is ", "the "] {
         q = q.strip_prefix(prefix).unwrap_or(q).trim();
     }
-    (!q.is_empty() && q.split_whitespace().count() <= 4 && !q.contains(" and ") && !q.starts_with("how "))
+    (!matches!(q, "" | "the" | "a" | "this" | "that") && q.split_whitespace().count() <= 4 && !q.contains(" and ") && !q.starts_with("how "))
         .then(|| q.to_string())
 }
 
