@@ -839,9 +839,38 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     None
 }
 
+/// The last sentence, if nothing before it asks for something else to be done first.
+fn last_request(goal: &str) -> &str {
+    let goal = goal.trim();
+    let end = goal.trim_end_matches(['.', '!', '?']);
+    let Some(at) = [". ", "? ", "! "].iter().filter_map(|s| end.rfind(s)).max() else { return goal };
+    const DOES: [&str; 20] = ["open", "go", "click", "press", "type", "write", "send", "play", "search", "close",
+        "find", "drag", "move", "make", "create", "delete", "copy", "book", "remember", "translate"];
+    let before = goal[..at].to_lowercase();
+    if before.split(|c: char| !c.is_alphanumeric()).any(|w| DOES.contains(&w)) { goal } else { &goal[at + 2..] }
+}
+
+/// "Show me the create button" names a control, unlike "show me how this works" or "show me my mail".
+fn shown_control(cmd: &str) -> Option<String> {
+    let cmd = cmd.strip_prefix("a ").unwrap_or(cmd);
+    let mut q = cmd.strip_prefix("show me ").or_else(|| cmd.strip_prefix("show "))?.trim();
+    for suffix in [" please", " on this page", " on the page", " on my screen", " on the screen"] {
+        q = q.strip_suffix(suffix).unwrap_or(q).trim();
+    }
+    q = [" button", " icon", " link", " tab", " menu"].iter().find_map(|s| q.strip_suffix(s))?.trim();
+    for prefix in ["where ", "is ", "the "] {
+        q = q.strip_prefix(prefix).unwrap_or(q).trim();
+    }
+    (!q.is_empty() && q.split_whitespace().count() <= 4 && !q.contains(" and ") && !q.starts_with("how "))
+        .then(|| q.to_string())
+}
+
 /// Location questions point to an existing control or text. Preserve filenames and punctuation.
 pub(crate) fn location_query(goal: &str) -> Option<String> {
-    let cmd = command(goal);
+    let cmd = command(last_request(goal));
+    if let Some(q) = shown_control(&cmd) {
+        return Some(q);
+    }
     let mut q = ["show me where ", "show where ", "where exactly is ", "where is ",
         "where's ", "where’s ", "where can i find ", "where does it say ", "point out ",
         "point to ", "highlight ", "locate ", "find on screen "]
@@ -1096,6 +1125,19 @@ mod tests {
         for goal in ["Where is payment written", "Where is pay", "Open Report.pdf",
             "Where is missing.pdf", "Show me where report.pdf is and open it"] {
             assert!(point_out(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn show_me_a_button_needs_no_ai() {
+        for goal in ["Show me the create button", "Ching to you too. A show me is the create button.",
+            "Can you show me the Create button please?", "show me where the create button is"] {
+            assert_eq!(location_query(goal).as_deref(), Some("create"), "{goal}");
+        }
+        for goal in ["Show me how to use this page", "Show me my latest emails", "Show me the menu",
+            "Open Gmail. Show me the compose button", "Show me the save and close button",
+            "Show me the create button. Now open Gmail"] {
+            assert_eq!(location_query(goal), None, "{goal}");
         }
     }
 

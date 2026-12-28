@@ -1260,6 +1260,23 @@ impl AgentHarness {
                     _ => {}
                 }
 
+                // A control that the short list left out is looked up by name, which is far quicker than the AI.
+                if input.is_final
+                    && let Some(name) = crate::local::location_query(&input.text)
+                    && let Some(snap) = last_snap.as_mut()
+                    && crate::local::point_out(&input.text, snap).is_none()
+                {
+                    let roles = ["btn", "link", "tab", "menu"].map(String::from).to_vec();
+                    let found = self.executor.uia.query_controls(snap.window.hwnd, roles, Some(name), 16);
+                    if let Ok(Ok(found)) = tokio::time::timeout(Duration::from_millis(900), found).await {
+                        for node in found {
+                            if !snap.nodes.iter().any(|n| n.rect == node.rect && n.role == node.role) {
+                                snap.nodes.push(node);
+                            }
+                        }
+                    }
+                }
+
                 let prefix = pending_launch.filter(|(first, _)| input.extends(first));
                 let has_more = prefix.is_some();
                 let direct = prefix
@@ -1951,7 +1968,7 @@ impl AgentHarness {
                 }
             }
             if crate::local::location_query(&input.text).is_some() {
-                turn_prompt.push_str("[LOCATE] Point out the requested file, control or text with annotate_screen. Use a visible UIA id, or inspect a screenshot and box the exact region if needed. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
+                turn_prompt.push_str("[LOCATE] Point out the requested file, control or text on the screen. If it is in the UI list, use note with its id now, without a screenshot. Only if it is not listed, take one screenshot and box it with annotate_screen. Do not open or activate the target unless asked. If ambiguous, ask which one. Never claim to have highlighted an unseen target.\n");
             }
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
