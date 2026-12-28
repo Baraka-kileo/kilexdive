@@ -962,6 +962,51 @@ fn names_control(name: &str, target: &str) -> bool {
 /// Zero-LLM local click when a finalized spoken/typed command directly names a unique
 /// visible enabled UIA button (e.g. `"show full message"`, `"click show full message"`).
 pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let target = click_target(goal)?;
+    let pick = |fits: &dyn Fn(&str) -> bool| {
+        let found: Vec<_> = snap.nodes.iter().filter(|n| {
+            matches!(n.role.as_str(), "btn" | "link" | "tab")
+                && n.is_enabled
+                && !n.is_protected
+                && !n.rect.is_empty()
+                && fits(&n.name)
+        }).collect();
+        found
+    };
+    let mut found = pick(&|name| names_control(name, &target));
+    if found.is_empty() {
+        found = pick(&|name| nearly_names(name, &target));
+    }
+    // Must be unique and non-consequential so Send/Delete/Submit still go through full safety gates
+    let [node] = found[..] else { return None };
+    let args = json!({"id": node.id, "name": node.name});
+    if buadive_providers::is_consequential_step("click", &args) {
+        return None;
+    }
+    Some(LocalLaunch {
+        tool: "click",
+        args,
+        has_trailing_clause: false,
+    })
+}
+
+/// "Notify" is close enough to "Notifications", and "message" to "Messaging". Only for single words.
+fn nearly_names(name: &str, target: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let word = name.split([' ', ',']).next().unwrap_or("");
+    let same = word.chars().zip(target.chars()).take_while(|(a, b)| a == b).count();
+    let size = target.chars().count();
+    !target.contains(' ') && size >= 6 && same >= 5 && same + 1 >= size && names_control(&name, word)
+}
+
+/// Whether the request says outright to press or go to something, so that searching for it is worth the time.
+pub(crate) fn asks_to_press(goal: &str) -> bool {
+    let cmd = command(goal);
+    ["click ", "press ", "tap ", "go to ", "go on "].iter().any(|p| cmd.starts_with(p))
+}
+
+/// The name of the control to press, in lower case.
+pub(crate) fn click_target(goal: &str) -> Option<String> {
     let cmd = command(goal);
     let cmd = ["i'll ", "i will ", "let's ", "then ", "to "].iter().find_map(|p| cmd.strip_prefix(p)).unwrap_or(&cmd);
     // "Go home", "go to my notifications" and "open on liked songs" name what to press too.
@@ -987,27 +1032,7 @@ pub(crate) fn click_visible_button(goal: &str, snap: &UiSnapshot) -> Option<Loca
     if target.len() < 4 || target.contains(" and ") || target.contains(" then ") {
         return None;
     }
-    let mut matches = snap.nodes.iter().filter(|n| {
-        matches!(n.role.as_str(), "btn" | "link" | "tab")
-            && n.is_enabled
-            && !n.is_protected
-            && !n.rect.is_empty()
-            && names_control(&n.name, target)
-    });
-    let node = matches.next()?;
-    // Must be unique and non-consequential so Send/Delete/Submit still go through full safety gates
-    if matches.next().is_some() {
-        return None;
-    }
-    let args = json!({"id": node.id, "name": node.name});
-    if buadive_providers::is_consequential_step("click", &args) {
-        return None;
-    }
-    Some(LocalLaunch {
-        tool: "click",
-        args,
-        has_trailing_clause: false,
-    })
+    Some(target.to_string())
 }
 
 pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> {
@@ -1169,10 +1194,10 @@ mod tests {
         snap.nodes.push(make("e3", "Liked Songs", 70));
         snap.nodes.push(make("e4", "Settings and privacy", 100));
         for (goal, id) in [("Uh, go home.", "e1"), ("I'll go home.", "e1"), ("Go to my notifications", "e2"),
-            ("Open liked songs", "e3"), ("Can you open on my notifications?", "e2")] {
+            ("Open liked songs", "e3"), ("Click notify", "e2"), ("Can you open on my notifications?", "e2")] {
             assert_eq!(click_visible_button(goal, &snap).unwrap().args["id"], id, "{goal}");
         }
-        for goal in ["Go to settings", "Open liked songs and play one", "What is home"] {
+        for goal in ["Go to settings", "Open liked songs and play one", "What is home", "Click note"] {
             assert!(click_visible_button(goal, &snap).is_none(), "{goal}");
         }
     }

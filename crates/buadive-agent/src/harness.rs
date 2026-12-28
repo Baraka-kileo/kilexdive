@@ -1261,10 +1261,15 @@ impl AgentHarness {
                 }
 
                 // A control that the short list left out is looked up by name, which is far quicker than the AI.
+                let wanted = crate::local::location_query(&input.text).or_else(|| {
+                    crate::local::asks_to_press(&input.text).then(|| crate::local::click_target(&input.text)).flatten()
+                });
                 if input.is_final
-                    && let Some(name) = crate::local::location_query(&input.text)
+                    && let Some(name) = wanted
                     && let Some(snap) = last_snap.as_mut()
                     && crate::local::point_out(&input.text, snap).is_none()
+                    && crate::local::click_visible_button(&input.text, snap).is_none()
+                    && crate::local::early_launch(&input, Some(&self.executor.apps)).is_none()
                 {
                     let roles = ["btn", "link", "tab", "menu"].map(String::from).to_vec();
                     let found = self.executor.uia.query_controls(snap.window.hwnd, roles, Some(name), 16);
