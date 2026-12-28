@@ -14,6 +14,7 @@ use buadive_core::{
     VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
+use buadive_providers::stream_parser::extract_checklist;
 use buadive_providers::{
     extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, StreamParseEvent,
     StreamingActionParser, TurnDelta, TurnRequest,
@@ -127,6 +128,8 @@ pub struct AgentRunOutcome {
     pub steps_taken: usize,
     pending_tasks: Vec<Paused>,
     cancel_epoch: u64,
+    /// The user pressed or said Stop. Only "continue" picks this job up again.
+    stopped: bool,
     pub task_record: Option<TaskRecord>,
     pub total_ms: u64,
 }
@@ -391,9 +394,11 @@ impl AgentHarness {
 
         // Structured TaskRecord preserving constraints, target bindings, pending draft slots,
         // and recent canvas shape geometry across consecutive turns in the same session!
-        let mut task_record = match resume.and_then(|p| p.task_record.clone()) {
+        let stopped = resume.is_some_and(|p| p.stopped);
+        let continues = agenda::is_continue(&input.text);
+        let mut task_record = match resume.filter(|_| !stopped || continues).and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
-                if prev_rec.try_fill_pending_draft(&input) {
+                if !stopped && prev_rec.try_fill_pending_draft(&input) {
                     self.traces.push_event(
                         &run_id,
                         TraceEvent::new(
@@ -408,7 +413,7 @@ impl AgentHarness {
                     // Earlier sentences still count when the last answer asked for more, when the user
                     // says "continue", and for the rest of the same sentence. Otherwise a new job begins.
                     let answers_a_question = resume.is_some_and(|p| !p.success) && !agenda::starts_new_job(&input);
-                    if continuation.is_none() && !answers_a_question && !agenda::is_continue(&input.text) {
+                    if continuation.is_none() && !answers_a_question && !continues {
                         prev_rec.start_job(&input);
                     }
                     prev_rec.ingest_utterance(&input);
@@ -424,6 +429,17 @@ impl AgentHarness {
             }
             _ => TaskRecord::from_utterance(&input),
         };
+        // "Continue" means the last job, so that request becomes the goal again.
+        let resumed_goal = resume
+            .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
+            .and_then(|p| goal_to_continue(&p.latest_input.text));
+        if let Some(goal) = &resumed_goal {
+            input.text = goal.clone();
+            input.word_count = goal.split_whitespace().count();
+            task_record.goal = goal.clone();
+            self.traces.update_goal(&run_id, goal.as_str());
+            self.live_status.write().goal = goal.clone();
+        }
         let mut active_canvas_tool = String::from("Shape");
         let mut last_canvas_click_xy: Option<(i32, i32)> = None;
         let mut last_hotkey_was_select_all = false;
@@ -448,6 +464,7 @@ impl AgentHarness {
         let mut model_calls_count = 0usize;
         let mut model_executed_actions = 0usize;
         let mut unexecuted_done_rejects = 0usize;
+        let mut done_guard = DoneGuard::default();
         let mut missing_visual_checks = 0usize;
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
@@ -505,7 +522,7 @@ impl AgentHarness {
         let mut final_quiet = false;
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
-        let mut committed_prefix = String::new();
+        let mut committed_prefix = resumed_goal.clone().unwrap_or_default();
         // The unfinished sentence we already waited for, so each one is held only once.
         let mut held_for = String::new();
 
@@ -552,6 +569,16 @@ impl AgentHarness {
             .map(|p| p.recent_actions.clone())
             .unwrap_or_default();
         let mut total_actions_count: usize = recent_actions.len();
+        if resumed_goal.is_some() {
+            // A result here also keeps the instant commands from running the old request again.
+            last_action_report = if recent_actions.is_empty() {
+                "No action has run yet.".to_string()
+            } else {
+                recent_actions.join("\n")
+            };
+            recovery_note = continue_note(&task_record);
+            held_for = input.text.clone();
+        }
 
         // T3-style Provider Context Handoff when user switches provider/model mid-session!
         let mut handoff_packet: Option<String> = None;
@@ -613,6 +640,8 @@ impl AgentHarness {
         let mut bot_game: Option<crate::bot::Game> = None;
         let mut progress = Progress::default();
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
+        let rescue_model =
+            crate::model_profile::rescue_model(&cfg.stuck_escalation_model, &cfg.provider, &cfg.model);
         let app_notes = buadive_core::AppNotesStore::load();
         'planning: loop {
             if cfg.model.trim().is_empty() {
@@ -686,6 +715,7 @@ impl AgentHarness {
                             said: std::mem::take(&mut task_record.source_utterances),
                             done: std::mem::take(&mut task_record.completed_effects),
                             left: std::mem::take(&mut task_record.unresolved_steps),
+                            todo: std::mem::take(&mut task_record.todo),
                         });
                         // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
                         if pending.len() > 2 {
@@ -709,6 +739,7 @@ impl AgentHarness {
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
+                done_guard = DoneGuard::default();
                 progress = Progress::default();
                 last_tool_sig.clear();
                 repeat_count = 0;
@@ -724,6 +755,7 @@ impl AgentHarness {
                     task_record.source_utterances = old.said;
                     task_record.completed_effects = old.done;
                     task_record.unresolved_steps = old.left;
+                    task_record.todo = old.todo;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
                     last_action_report = old.last_result;
@@ -892,7 +924,7 @@ impl AgentHarness {
 
             self.live_status.write().step = step;
 
-            let pending_launch = if round == 1 && pinned_hwnd.is_none() {
+            let pending_launch = if round == 1 && pinned_hwnd.is_none() && last_action_report.is_empty() {
                 instant_launch(&input, &self.executor.apps)
                     .map(|action| (input.clone(), action))
             } else { None };
@@ -903,6 +935,7 @@ impl AgentHarness {
                 if ev.source == SteerSource::DomChange {
                     dom_steers.push(ev);
                 } else {
+                    if self.set_aside(&input, &task_record, &ev) { continue; }
                     if let Some(change) = agenda::route(&input, &ev) {
                         transition = Some(change);
                         continue 'planning;
@@ -924,6 +957,7 @@ impl AgentHarness {
                     biased;
                     _ = self.hub.cancelled() => continue 'planning,
                     Some(ev) = next_user_intent(steer_rx) => {
+                        if self.set_aside(&input, &task_record, &ev) { continue; }
                         if let Some(change) = agenda::route(&input, &ev) {
                             transition = Some(change);
                             continue 'planning;
@@ -1413,6 +1447,7 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx) => {
+                                    if self.set_aside(&input, &task_record, &ev) { continue; }
                                     if let Some(change) = agenda::route(&input, &ev) {
                                         let _ = emergency_release_all_inputs();
                                         transition = Some(change);
@@ -1474,6 +1509,7 @@ impl AgentHarness {
                             let mut redirected = has_trailing || local_steered_in_flight;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
+                                    if self.set_aside(&input, &task_record, &ev) { continue; }
                                     if let Some(change) = agenda::route(&input, &ev) {
                                         transition = Some(change);
                                         continue 'planning;
@@ -1929,7 +1965,7 @@ impl AgentHarness {
                             .iter().any(|v|goal.contains(v))
                 });
             let (turn_model_ref, is_escalated_turn) =
-                escalation.select_turn_model(&cfg.model, &cfg.stuck_escalation_model);
+                escalation.select_turn_model(&cfg.model, &rescue_model);
             let turn_model = turn_model_ref.to_string();
             if is_escalated_turn {
                 self.traces.push_event(
@@ -2209,6 +2245,7 @@ impl AgentHarness {
                         }
                         if let Ok(ev) = ev_res {
                             if ev.is_user_intent() {
+                                if self.set_aside(&input, &task_record, &ev) { continue; }
                                 let correction = is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -2383,7 +2420,7 @@ impl AgentHarness {
                         break;
                     }
                     parse_failures += 1;
-                    escalation.record_stuck(&cfg.stuck_escalation_model);
+                    escalation.record_stuck(&rescue_model);
                     if parse_failures >= 2 {
                         final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
                         self.traces.push_event(&run_id, TraceEvent::new(
@@ -2407,6 +2444,9 @@ impl AgentHarness {
                     continue;
                 }
             };
+
+            let checklist = extract_checklist(&resp.raw_text);
+            let ticked = task_record.apply_checklist(checklist.todo, &checklist.finished);
 
             // A CLI may mistake the absence of an in-process canvas for a missing
             // renderer. Recover once, without repeating any already executed action.
@@ -2481,7 +2521,7 @@ impl AgentHarness {
                         )
                         .await
                         {
-                            if ev.is_user_intent() {
+                            if ev.is_user_intent() && !self.set_aside(&input, &task_record, &ev) {
                                 if let Some(change) = agenda::route(&input, &ev) {
                                     transition = Some(change);
                                     continue 'planning;
@@ -2548,6 +2588,16 @@ impl AgentHarness {
                             }
                         }
                         recovery_note = "Continuous mode is still active until the user says stop. Check the latest messages/screen and continue replying or call wait({\"ms\":15000,\"until_change\":true}) if still waiting.".into();
+                        continue;
+                    }
+                    if !self.hub.is_cancelled()
+                        && let Some(note) = done_guard.refuse(&task_record, &summary, model_executed_actions)
+                    {
+                        recovery_note = note;
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(step, TraceEventKind::LocalDecision, "Rejected done with open items", &recovery_note),
+                        );
                         continue;
                     }
                     if needs_visual_verify
@@ -2665,8 +2715,8 @@ impl AgentHarness {
                         }
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
-                    final_quiet = quiet;
-                    final_summary = summary;
+                    final_quiet = quiet && task_record.open_items().is_empty();
+                    final_summary = with_open_items(summary, &task_record);
                     if final_success && !pending.is_empty() {
                         transition = Some(Change::Finished);
                         continue;
@@ -2976,6 +3026,7 @@ impl AgentHarness {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
+                                if self.set_aside(&input, &task_record, &ev) { continue; }
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
                                 }
@@ -3013,7 +3064,7 @@ impl AgentHarness {
                                 )
                                 .await
                                 {
-                                    if ev.is_user_intent() {
+                                    if ev.is_user_intent() && !self.set_aside(&input, &task_record, &ev) {
                                         if let Some(change) = agenda::route(&input, &ev) {
                                             transition = Some(change);
                                             continue 'planning;
@@ -3041,7 +3092,7 @@ impl AgentHarness {
                                 )
                                 .await
                                 {
-                                    if ev.is_user_intent() {
+                                    if ev.is_user_intent() && !self.set_aside(&input, &task_record, &ev) {
                                         if let Some(change) = agenda::route(&input, &ev) {
                                             transition = Some(change);
                                             continue 'planning;
@@ -3079,6 +3130,17 @@ impl AgentHarness {
                                 .is_some_and(|s| should_reject_premature_chess_done(s, &input.text))
                             {
                                 recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Inspect the live board and play your next move IMMEDIATELY!".into();
+                                break;
+                            }
+                            let claimed = planned.args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                            if !self.hub.is_cancelled()
+                                && let Some(note) = done_guard.refuse(&task_record, claimed, model_executed_actions)
+                            {
+                                recovery_note = note;
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(step, TraceEventKind::LocalDecision, "Rejected done with open items", &recovery_note),
+                                );
                                 break;
                             }
                             if needs_visual_verify
@@ -3157,7 +3219,11 @@ impl AgentHarness {
                                 break;
                             }
                             final_success = !is_clarification_or_incomplete(&final_summary);
-                            final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
+                            final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true)
+                                && task_record.open_items().is_empty();
+                            if !is_placeholder_done(&final_summary) {
+                                final_summary = with_open_items(final_summary, &task_record);
+                            }
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
                                 continue 'planning;
@@ -3220,7 +3286,7 @@ impl AgentHarness {
                         if sig == last_tool_sig && !is_passive_watch {
                             repeat_count += 1;
                             if repeat_count >= 2 {
-                                escalation.record_stuck(&cfg.stuck_escalation_model);
+                                escalation.record_stuck(&rescue_model);
                                 recovery_note = format!(
                                     "Repeated '{}' with no progress. Try a different element, hotkey, coordinate click, or screenshot(resolution=\"480p\").",
                                     planned.tool
@@ -3285,6 +3351,7 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx) => {
+                                        if self.set_aside(&input, &task_record, &ev) { continue; }
                                         if is_watch_tool {
                                             transition = agenda::route(&input, &ev);
                                             if transition.is_none() {
@@ -3553,6 +3620,7 @@ impl AgentHarness {
                                                 &reason,
                                             ),
                                         );
+                                        task_record.reopen(&ticked);
                                         recovery_note = format!(
                                             "Halted remaining batch steps after '{}': {}. Inspect the current UI and continue cleanly.",
                                             planned.tool, reason
@@ -3567,8 +3635,9 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
-                                escalation.record_stuck(&cfg.stuck_escalation_model);
+                                escalation.record_stuck(&rescue_model);
                                 self.live_status.write().action_flash = None;
+                                task_record.reopen(&ticked);
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
                                 self.traces.push_event(
                                     &run_id,
@@ -3603,7 +3672,7 @@ impl AgentHarness {
             final_summary = "Cancelled by user.".into();
         }
         if final_summary.is_empty() {
-            final_summary = format!("Reached max steps ({}).", cfg.max_steps);
+            final_summary = with_open_items(format!("Reached max steps ({}).", cfg.max_steps), &task_record);
         }
 
         // The action cue fades independently, even for tasks shorter than one frame.
@@ -3714,7 +3783,8 @@ impl AgentHarness {
             steps_taken,
             cancel_epoch,
             pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
-            task_record: if self.hub.is_cancelled() { None } else { Some(task_record) },
+            stopped: self.hub.is_cancelled(),
+            task_record: Some(task_record),
             total_ms,
         })
     }
@@ -3770,6 +3840,31 @@ impl AgentHarness {
         }
     }
 
+    /// Speech that must not reach the running job (yet). The start of a possible new job waits for its
+    /// ending. The microphone sends no ending when it equals the last words it already sent, so after
+    /// a silence those words are sent again as the whole sentence.
+    fn set_aside(&self, input: &SteerEvent, task: &TaskRecord, ev: &SteerEvent) -> bool {
+        // Only the copy made below is a partial and final. The real ending may have come first.
+        if ev.source == SteerSource::VoicePartial && ev.is_final && task.heard_ending(ev) {
+            return true;
+        }
+        if !agenda::waits_for_ending(input, ev) {
+            return false;
+        }
+        let mut whole = ev.clone();
+        whole.is_final = true;
+        let hub = self.hub.clone();
+        let epoch = hub.cancel_epoch();
+        let mut later = hub.subscribe();
+        tokio::spawn(async move {
+            let silent = tokio::time::timeout(SENTENCE_END, next_user_intent(&mut later)).await.is_err();
+            if silent && hub.cancel_epoch() == epoch {
+                hub.send(whole);
+            }
+        });
+        true
+    }
+
     fn apply_steer_event(
         &self,
         run_id: &str,
@@ -3785,6 +3880,9 @@ impl AgentHarness {
             | SteerSource::VoiceFinal
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
+                if self.set_aside(input, task, ev) {
+                    return;
+                }
                 if !apply_cumulative_voice_update(input, committed_prefix, ev) {
                     task.forget_words(ev);
                     return;
@@ -3848,6 +3946,71 @@ const CORRECTION_MARK: &str = "Correction (newer words win):";
 
 /// How long a sentence that is clearly not finished waits for its ending.
 const UNFINISHED_HOLD: Duration = Duration::from_millis(2500);
+
+/// Silence after which a sentence that may start another job counts as finished.
+const SENTENCE_END: Duration = Duration::from_millis(1500);
+
+/// The request that "continue" carries on with.
+fn goal_to_continue(last_goal: &str) -> Option<String> {
+    let goal = last_goal.trim();
+    (!goal.is_empty() && !agenda::is_continue(goal)).then(|| goal.to_string())
+}
+
+fn continue_note(task: &TaskRecord) -> String {
+    let open = task.open_items();
+    let left = if open.is_empty() { String::new() } else { format!(" Still open: {}.", open.join(", ")) };
+    format!(
+        "[CONTINUE] The user wants the last job carried on.{left} Never repeat finished steps. Do everything that is left, to the end. If nothing is left, say so."
+    )
+}
+
+/// Refuses "done" while parts of the job are open, so one sentence gets the whole job done.
+#[derive(Debug, Default)]
+struct DoneGuard {
+    in_a_row: usize,
+    total: usize,
+    actions_then: usize,
+}
+
+impl DoneGuard {
+    /// The note for the next turn, or `None` when the answer may end the job. `actions` counts the
+    /// actions run so far: without a new one, the third "done" in a row is accepted.
+    fn refuse(&mut self, task: &TaskRecord, summary: &str, actions: usize) -> Option<String> {
+        const MAX_IN_A_ROW: usize = 2;
+        const MAX_TOTAL: usize = 24;
+        let open = task.open_items();
+        if open.is_empty() || asks_or_blocked(summary) {
+            return None;
+        }
+        if actions > self.actions_then {
+            self.in_a_row = 0;
+        }
+        if self.in_a_row >= MAX_IN_A_ROW || self.total >= MAX_TOTAL {
+            return None;
+        }
+        self.in_a_row += 1;
+        self.total += 1;
+        self.actions_then = actions;
+        Some(format!(
+            "Still open: {}. Do them now. If one is blocked, say which and why. If one is done already, add its number to \"finished\".",
+            open.join(", ")
+        ))
+    }
+}
+
+/// The user has to answer, or something truly stands in the way.
+fn asks_or_blocked(summary: &str) -> bool {
+    summary.contains('?') || is_clarification_or_incomplete(summary) || reports_blocker(summary)
+}
+
+/// A job that ends with open parts says so.
+fn with_open_items(summary: String, task: &TaskRecord) -> String {
+    let open = task.open_items();
+    if open.is_empty() || asks_or_blocked(&summary) {
+        return summary;
+    }
+    format!("{} Not done: {}.", summary.trim(), open.join(", "))
+}
 
 /// Whether to wait for the rest of the sentence before acting. While the user is still speaking
 /// only a missing object is worth it. After the pause every unfinished ending waits, once.
@@ -4973,6 +5136,69 @@ mod tests {
         assert!(input.is_final);
     }
 
+    fn job_with_parts(parts: &[&str], finished: &[usize]) -> TaskRecord {
+        let mut task = TaskRecord::from_utterance(&SteerEvent::voice_final("Plan the trip", 3));
+        task.apply_checklist(Some(parts.iter().map(|p| p.to_string()).collect()), finished);
+        task
+    }
+
+    #[test]
+    fn done_is_refused_until_every_part_is_finished() {
+        let mut task = job_with_parts(&["find a train", "book a room", "pack a list", "mail Ana", "set a reminder"], &[1]);
+        let mut guard = DoneGuard::default();
+        // One action per part, and a "done" after each: refused every time while something is open.
+        for part in 2..=5 {
+            let note = guard.refuse(&task, "Found the train.", part).expect("parts are open");
+            assert!(note.starts_with(&format!("Still open: {part}. ")) && note.contains("Do them now."), "{note}");
+            task.apply_checklist(None, &[part]);
+        }
+        assert!(guard.refuse(&task, "All five parts are done.", 6).is_none());
+        assert_eq!(with_open_items("All done.".into(), &task), "All done.");
+        // Without a checklist nothing changes.
+        assert!(DoneGuard::default().refuse(&job_with_parts(&[], &[]), "Done.", 0).is_none());
+    }
+
+    #[test]
+    fn a_stuck_or_blocked_job_ends_instead_of_looping() {
+        let task = job_with_parts(&["find a train", "book a room"], &[1]);
+        let mut guard = DoneGuard::default();
+        assert!(guard.refuse(&task, "Found it.", 3).is_some());
+        assert!(guard.refuse(&task, "Found it.", 3).is_some());
+        assert!(guard.refuse(&task, "Found it.", 3).is_none(), "accepted without a new action");
+        assert!(guard.refuse(&task, "Found it.", 4).is_some(), "a new action starts over");
+        assert_eq!(with_open_items("Found it.".into(), &task), "Found it. Not done: 2. book a room.");
+        for honest in ["Which room do you want?", "The room can’t be booked: the site is down.", "Please sign in first."] {
+            assert!(DoneGuard::default().refuse(&task, honest, 1).is_none(), "{honest}");
+            assert_eq!(with_open_items(honest.into(), &task), honest);
+        }
+        let mut endless = DoneGuard::default();
+        assert_eq!((1..200).filter(|n| endless.refuse(&task, "Found it.", *n).is_some()).count(), 24);
+    }
+
+    #[test]
+    fn continue_takes_up_the_last_job_with_its_open_parts() {
+        assert_eq!(goal_to_continue(" Plan the trip ").as_deref(), Some("Plan the trip"));
+        assert!(goal_to_continue("continue").is_none() && goal_to_continue("").is_none());
+        let note = continue_note(&job_with_parts(&["find a train", "book a room"], &[1]));
+        assert!(note.starts_with("[CONTINUE]") && note.contains("Still open: 2. book a room."), "{note}");
+        assert!(!continue_note(&job_with_parts(&[], &[])).contains("Still open"));
+        // The rest of "continue with the hotel" is added to the job instead of replacing it.
+        let mut prefix = String::from("Plan the trip");
+        let mut input = SteerEvent::voice_partial("Plan the trip", "", 3).in_session(3).in_utterance(2);
+        let ending = SteerEvent::voice_final("continue with the hotel", 4).in_session(3).in_utterance(2);
+        assert!(apply_cumulative_voice_update(&mut input, &mut prefix, &ending));
+        assert_eq!(input.text, "Plan the trip. continue with the hotel");
+    }
+
+    #[test]
+    fn a_repeated_ending_is_recognized() {
+        let ending = SteerEvent::voice_final("open Calculator", 2).in_session(3).in_utterance(2);
+        let task = TaskRecord::from_utterance(&ending);
+        assert!(task.heard_ending(&ending));
+        let other = SteerEvent::voice_final("open Calculator", 2).in_session(3).in_utterance(3);
+        assert!(!task.heard_ending(&other));
+    }
+
     #[test]
     fn unfinished_speech_is_held_once_and_only_after_the_pause() {
         let done = SteerEvent::voice_final("make a folder called", 4);
@@ -5360,15 +5586,10 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
     )
 }
 
-/// Detects when a low-reasoning model claims `done` with 0 executed desktop actions
-/// despite an explicit imperative desktop-action goal (e.g. "scroll down, click Issues",
-/// "draw a house", "type hello and paste screenshot", "calculate 7*8 by clicking buttons").
-fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
-    if is_clarification_or_incomplete(summary) {
-        return false;
-    }
-    let sum_low = summary.to_ascii_lowercase();
-    let truthful_blocker = [
+/// The summary admits that something could not be done.
+fn reports_blocker(summary: &str) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    [
         "could not",
         "couldn't",
         "cannot",
@@ -5382,8 +5603,19 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         "sign in",
         "log in",
         "missing",
-    ];
-    if truthful_blocker.iter().any(|p| sum_low.contains(p)) {
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+
+/// Detects when a low-reasoning model claims `done` with 0 executed desktop actions
+/// despite an explicit imperative desktop-action goal (e.g. "scroll down, click Issues",
+/// "draw a house", "type hello and paste screenshot", "calculate 7*8 by clicking buttons").
+fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
+    if is_clarification_or_incomplete(summary) {
+        return false;
+    }
+    if reports_blocker(summary) {
         return false;
     }
     let low = goal.to_ascii_lowercase();

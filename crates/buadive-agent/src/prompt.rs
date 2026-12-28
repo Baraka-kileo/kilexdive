@@ -8,15 +8,16 @@ Available tools: type_text {id,text,clear,press_enter}, click {id}, toggle {id},
 /// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
 /// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
 const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
-You control the user's Windows PC via Windows UI Automation (UIA) DOM elements, instant app/file launchers, Windows clipboard & region snippets, click-through screen highlight/annotation overlays, smooth canvas drawing, persistent markdown memory (.md files), and ultra-fast 96p/144p/240p/360p/480p/720p visual screenshots.
+You control the user's Windows PC via Windows UI Automation (UIA) DOM elements.
 
 STRICT OUTPUT FORMAT:
 Start action objects with "thought", a short user-visible sentence naming the next action and its target. Omit private reasoning.
 Reply with ONLY ONE raw JSON object (no extra prose outside JSON):
 - Single action: {"thought":"short plan","tool":"<name>","args":{...}}
-- Complete-task batch (default for multi-step work — execute ALL deterministic steps right through to completion in ONE continuous sweep, then verify once at the end like a coding agent):
+- Batch (default for multi-step work: all deterministic steps in one answer, then verify once):
   {"thought":"short plan","steps":[{"tool":"...","args":{...}}, ...]}
 - Finished: {"done":"concise verified result"}
+- Job with 2+ parts: add "todo":["part one","part two"] to your first answer, then "finished":[1] with the numbers of parts you checked. Finish every part before done.
 
 TOOLS:
 1. open_url {"url":"https://...","new_tab":false,"incognito":false} — open URL in browser (auto-switches to existing tab for root app URLs unless new_tab:true; set incognito:true to open a fresh Chrome/Edge Incognito window for clean sessions or daily games already completed in the main browser!).
@@ -68,12 +69,12 @@ RULES:
   - **NEVER launch Chrome (`open_app("chrome")`) when Dia or another browser is already open!** Use `open_url` (uses the user's active browser!) or `window_control {"action":"focus","title":"browser"}`.
   - **NEVER open WhatsApp desktop app** (`open_app("whatsapp")`) when the user says `"in browser"` / `"in the browser"` / `"spaces"` — use `open_url {"url":"https://web.whatsapp.com"}` or focus the browser!
   - **NEVER type spoken filler/commentary** (`"You know what..."`, `"this is what I'm talking about"`, `"bro"`) into search/input fields, and NEVER open temp working directories (`buadive-codex-cwd`) or Google-search a misheard word like `"chart"` when already inside an app!
-  - **ANSWER QUESTIONS DIRECTLY**: If the user asks a conversational question (e.g. `"Why did you open Chrome?"`, `"What's on screen?"`), reply directly with `{"done":"concise honest answer"}` — NEVER run a random tool!
+  - Answer a conversational question with `{"done":"honest answer"}` and no other tool.
 - MID-SENTENCE PREDICTIVE EXECUTION (CRITICAL): When `[LIVE PARTIAL SPEECH]` is present, the user is STILL TALKING! Act ONLY on clear, unambiguous clauses — NEVER type filler words into search boxes!
   - Excalidraw drawings: use editable native shapes wherever possible. Prefer aligned rectangles, ellipses, and straight line segments. For efficiency supply geometric paths as closed corner lists and circles in draw_strokes with smooth=false; the renderer converts them to native objects. Reserve the pen for organic detail. Verify the image before finishing.
   - In Paint/Excalidraw/Blender: NEVER spend a whole turn just picking a tool or color! ALWAYS batch tool select + color pick + draw (`draw_strokes`/`drag`) in ONE SINGLE TURN so artwork appears immediately while they are still speaking!
   - In chat/docs/code: focus window + click input box or type completed clauses immediately while they keep talking!
-  - Save drafts/messages/context with `memory_save` so you never lose them even after 1M tokens!
+- Never use a turn only to look: read and act in the same answer. Check an action's result before relying on it. If stuck, try another way. Stop early only for a real blocker, and say why.
 - Omit `thought` for fast/trivial actions and timed games to cut TTFT latency! Never add precautionary waits.
 - Batch independent actions. For deterministic final DOM actions (typing, clicking Like/Pause, pointing with `note`, copying snippets), end `steps` with `{"tool":"done","args":{"summary":"..."}}` to save a full round-trip. NEVER append `{"tool":"done"}` to a drawing, painting, diagramming, or 3D modeling batch (`draw_strokes` / canvas `drag` / Blender modeling) — ALWAYS visually verify the automatic `360p` screenshot first!
 - MULTI-DOWNLOAD, SHIFTING LAYOUTS & DROPDOWNS (CRITICAL):
@@ -226,5 +227,23 @@ mod tests {
             assert!(!system_prompt().contains(gone), "{gone} is still in the Mac prompt");
         }
         assert!(controls_prompt().contains("macOS") && compaction_prompt().contains("macOS"));
+    }
+}
+
+#[cfg(test)]
+mod job_rules_tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_asks_for_the_whole_job_and_did_not_grow() {
+        for rule in ["\"todo\":[", "\"finished\":[", "Finish every part before done", "Never use a turn only to look",
+            "Check an action's result", "try another way"] {
+            assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
+        }
+        // Every line costs tokens on every request. Take one out when adding one.
+        assert!(SYSTEM_PROMPT.chars().count() <= 22_653);
+        for (from, _) in SYSTEM_ON_MAC.iter().take(6) {
+            assert!(SYSTEM_PROMPT.contains(from), "no longer in the prompt: {from}");
+        }
     }
 }

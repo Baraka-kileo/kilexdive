@@ -138,6 +138,16 @@ pub enum SendAuthVerdict {
     MissingTargetBinding,
 }
 
+/// One part of a job with several parts, from the AI's own checklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub text: String,
+    pub done: bool,
+}
+
+const TODO_MAX_ITEMS: usize = 12;
+const TODO_MAX_CHARS: usize = 100;
+
 /// Complete structured state for one active task (replaces ad-hoc last-utterance tracking).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -152,6 +162,8 @@ pub struct TaskRecord {
     #[serde(default)]
     pub canvas_shapes: Vec<CanvasShapeRecord>,
     pub unresolved_steps: Vec<String>,
+    #[serde(default)]
+    pub todo: Vec<TodoItem>,
     pub verification_state: VerificationState,
     pub verification_evidence: Vec<String>,
 }
@@ -169,6 +181,7 @@ impl TaskRecord {
             completed_effects: Vec::new(),
             canvas_shapes: Vec::new(),
             unresolved_steps: Vec::new(),
+            todo: Vec::new(),
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
         };
@@ -230,8 +243,63 @@ impl TaskRecord {
         self.source_utterances.clear();
         self.completed_effects.clear();
         self.unresolved_steps.clear();
+        self.todo.clear();
         self.goal = ev.text.trim().to_string();
         self.remember_words(ev);
+    }
+
+    /// Whether the end of this sentence was heard already.
+    pub(crate) fn heard_ending(&self, ev: &SteerEvent) -> bool {
+        ev.utterance.is_some()
+            && self
+                .source_utterances
+                .iter()
+                .any(|u| u.is_final && u.session == ev.session && u.utterance == ev.utterance)
+    }
+
+    /// Takes a new checklist and ticks finished items, counted from 1. Returns the newly ticked ones.
+    pub(crate) fn apply_checklist(&mut self, todo: Option<Vec<String>>, finished: &[usize]) -> Vec<usize> {
+        if let Some(list) = todo {
+            let mut items: Vec<TodoItem> = Vec::new();
+            for text in list.iter().take(TODO_MAX_ITEMS) {
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text: String = words.chars().take(TODO_MAX_CHARS).collect();
+                let done = self.todo.iter().any(|old| old.done && same_words(&old.text, &text));
+                items.push(TodoItem { text, done });
+            }
+            if !items.is_empty() {
+                self.todo = items;
+            }
+        }
+        let mut ticked = Vec::new();
+        for &number in finished {
+            if let Some(item) = number.checked_sub(1).and_then(|i| self.todo.get_mut(i)) {
+                if !item.done {
+                    item.done = true;
+                    ticked.push(number);
+                }
+            }
+        }
+        ticked
+    }
+
+    /// The steps that should have finished these items failed.
+    pub(crate) fn reopen(&mut self, numbers: &[usize]) {
+        for &number in numbers {
+            if let Some(item) = number.checked_sub(1).and_then(|i| self.todo.get_mut(i)) {
+                item.done = false;
+            }
+        }
+    }
+
+    /// The open checklist items with their numbers: "2. mail Ana".
+    pub(crate) fn open_items(&self) -> Vec<String> {
+        self.todo
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.done)
+            .map(|(i, item)| format!("{}. {}", i + 1, item.text))
+            .collect()
     }
 
     /// Reads constraints, follow-up steps and drafts from the current goal.
@@ -502,6 +570,10 @@ impl TaskRecord {
                 None => parts.push(format!("Pending {:?} draft: awaiting your words", d.kind)),
             }
         }
+        let open = self.open_items();
+        if !open.is_empty() {
+            parts.push(format!("Left: {}", open.join("; ")));
+        }
         if !self.dependencies.is_empty() {
             parts.push(format!("Queued next: {}", self.dependencies.join(" -> ")));
         }
@@ -543,8 +615,13 @@ impl TaskRecord {
             .map(String::as_str)
             .filter(|s| self.draft.is_none() || !(s.starts_with("Waiting for") || s.starts_with("Draft ready")))
             .collect();
+        // The checklist is short already, and a cut item could not be done.
+        let mut open = self.open_items();
         if !left.is_empty() {
-            out.push_str(&format!("[LEFT]: {}\n", clip(&left.join("; "), 270)));
+            open.push(clip(&left.join("; "), 270));
+        }
+        if !open.is_empty() {
+            out.push_str(&format!("[LEFT]: {}\n", open.join("; ")));
         }
         if !self.constraints.is_empty() {
             out.push_str("[TASK CONSTRAINTS — MUST PRESERVE]: ");
@@ -1001,5 +1078,37 @@ mod tests {
         assert!(block.contains("[LEFT]: Choose a date; y"));
         assert!(block.chars().count() < 600, "{}", block.chars().count());
         assert!(!rec.prompt_block(false).contains("[DONE]"));
+    }
+
+    #[test]
+    fn the_checklist_shows_open_items_with_their_numbers() {
+        let list = |items: &[&str]| Some(items.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let mut rec = TaskRecord::from_utterance(&said(1, "Plan the trip"));
+        assert!(rec.apply_checklist(None, &[1]).is_empty(), "nothing to tick yet");
+        assert_eq!(rec.apply_checklist(list(&["find a train", "book a hotel", "mail Ana"]), &[1, 9, 0]), vec![1]);
+        assert!(rec.prompt_block(false).contains("[LEFT]: 2. book a hotel; 3. mail Ana\n"));
+        // A new list keeps what was finished under the same words.
+        rec.apply_checklist(list(&["mail Ana", "Find a train"]), &[]);
+        assert_eq!(rec.open_items(), vec!["1. mail Ana"]);
+        assert_eq!(rec.apply_checklist(None, &[1, 2]), vec![1]);
+        assert!(!rec.prompt_block(false).contains("[LEFT]"));
+        rec.reopen(&[1]);
+        assert_eq!(rec.open_items().len(), 1);
+
+        let long = vec!["word ".repeat(60); 20];
+        rec.apply_checklist(Some(long), &[]);
+        assert_eq!(rec.todo.len(), TODO_MAX_ITEMS);
+        assert!(rec.todo.iter().all(|item| item.text.chars().count() <= TODO_MAX_CHARS));
+        rec.start_job(&said(2, "Draw a house"));
+        assert!(rec.todo.is_empty());
+    }
+
+    #[test]
+    fn a_record_saved_without_a_checklist_still_loads() {
+        let rec = TaskRecord::from_utterance(&said(1, "Plan the trip"));
+        let mut saved = serde_json::to_value(&rec).unwrap();
+        saved.as_object_mut().unwrap().remove("todo");
+        let loaded: TaskRecord = serde_json::from_value(saved).unwrap();
+        assert!(loaded.todo.is_empty() && loaded.goal == "Plan the trip");
     }
 }

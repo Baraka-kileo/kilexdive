@@ -87,6 +87,24 @@ impl ModelPromptProfile {
     }
 }
 
+/// The model for the rescue turn: the configured one, or Opus when a smaller Claude model gets stuck.
+/// The user's own choice is used for every other turn.
+pub fn rescue_model(configured: &str, provider: &ProviderKind, model: &str) -> String {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        return configured.to_string();
+    }
+    let model = model.to_ascii_lowercase();
+    if !matches!(provider, ProviderKind::Claude) || !(model.contains("haiku") || model.contains("sonnet")) {
+        return String::new();
+    }
+    buadive_providers::discovery::fallback_models(provider)
+        .into_iter()
+        .map(|m| m.id)
+        .find(|id| id.contains("opus"))
+        .unwrap_or_default()
+}
+
 /// Tracks consecutive stuck turns (`stale_target`, parse error, or repeated no-progress action)
 /// and triggers **exactly one** recovery turn on `stuck_escalation_model` before returning
 /// immediately to the cheap default model (DIVE3 §3.4).
@@ -162,6 +180,23 @@ mod tests {
             assert!(full.starts_with(base), "cache prefix must stay byte-identical");
             assert!(prof.addendum.len() < 700, "addendum must stay compact");
         }
+    }
+
+    #[test]
+    fn a_stuck_small_claude_model_is_rescued_by_opus() {
+        let claude = ProviderKind::Claude;
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-6"] {
+            let rescue = rescue_model("", &claude, model);
+            assert!(rescue.contains("opus"), "{model}: {rescue}");
+            let mut tracker = EscalationTracker::new(2);
+            tracker.record_stuck(&rescue);
+            assert!(tracker.record_stuck(&rescue));
+            assert_eq!(tracker.select_turn_model(model, &rescue), (rescue.as_str(), true));
+            assert_eq!(tracker.select_turn_model(model, &rescue), (model, false));
+        }
+        assert_eq!(rescue_model("my-model", &claude, "claude-haiku-5-5"), "my-model");
+        assert!(rescue_model("", &claude, "claude-opus-5-6").is_empty());
+        assert!(rescue_model(" ", &ProviderKind::Antigravity, "claude-sonnet-5-6").is_empty());
     }
 
     #[test]
