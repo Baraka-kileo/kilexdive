@@ -1579,8 +1579,12 @@ impl ToolExecutor {
                     })
                     .await
                     .unwrap_or(false);
-                    result = if clicked { "The user clicked it" } else { "The user did not click" }.into();
-                    output += &format!(" {result}.");
+                    if !clicked {
+                        // The later steps of a lesson would point at things that are not there yet.
+                        return Err(anyhow!("The user did not click. Ask whether to go on."));
+                    }
+                    result = "The user clicked it".into();
+                    output += " The user clicked it.";
                     need_dom_refresh = true;
                     settle_ms = 120;
                 }

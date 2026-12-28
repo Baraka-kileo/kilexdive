@@ -1021,6 +1021,17 @@ pub(crate) fn asks_to_press(goal: &str) -> bool {
     ["click ", "press ", "tap ", "go to ", "go on "].iter().any(|p| cmd.starts_with(p))
 }
 
+/// Whether a half-spoken request already gives one control's whole name. "Go to settings" does not while
+/// "Settings and privacy" is also there, since the user may be about to say the rest.
+pub(crate) fn names_it_fully(goal: &str, snap: &UiSnapshot) -> bool {
+    let Some(target) = click_target(goal).filter(|_| asks_to_press(goal) || command(goal).starts_with("open ")) else {
+        return false;
+    };
+    let starts = |n: &&buadive_uia::UiNode| n.name.trim().to_lowercase().starts_with(&target);
+    let mut fits = snap.nodes.iter().filter(|n| matches!(n.role.as_str(), "btn" | "link" | "tab" | "item")).filter(starts);
+    fits.next().is_some_and(|n| names_control(&n.name, &target)) && fits.next().is_none()
+}
+
 /// The name of the control to press, in lower case.
 pub(crate) fn click_target(goal: &str) -> Option<String> {
     let cmd = command(goal);
@@ -1213,6 +1224,8 @@ mod tests {
             ("Open liked songs", "e3"), ("Click notify", "e2"), ("Go to my like songs", "e3"), ("Can you open on my notifications?", "e2")] {
             assert_eq!(click_visible_button(goal, &snap).unwrap().args["id"], id, "{goal}");
         }
+        assert!(names_it_fully("Open liked songs", &snap) && names_it_fully("go to my notifications", &snap));
+        assert!(!names_it_fully("go to settings", &snap) && !names_it_fully("open liked", &snap));
         for goal in ["Go to settings", "Open liked songs and play one", "What is home", "Click note", "Open like song"] {
             assert!(click_visible_button(goal, &snap).is_none(), "{goal}");
         }

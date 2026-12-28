@@ -1319,10 +1319,9 @@ impl AgentHarness {
                         })
                     })
                     .or_else(|| {
-                        input
-                            .is_final
-                            .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
-                            .flatten()
+                        let launch = crate::local::click_visible_button(&input.text, last_snap.as_ref()?)?;
+                        // While the user still speaks, only a full name that no longer name starts with.
+                        (input.is_final || crate::local::names_it_fully(&input.text, last_snap.as_ref()?)).then_some(launch)
                     });
                 if !model_ready
                     && (direct.is_some()
@@ -2932,7 +2931,7 @@ impl AgentHarness {
                 }
 
                 AgentDecision::Steps { thought, steps } => {
-                    if needs_whole_sentence(&planned_for, &steps) {
+                    if needs_whole_sentence(&planned_for, &steps, last_snap.as_ref()) {
                         if !input.is_final && input.text == planned_for.text
                             && let Ok(Some(ev)) = tokio::time::timeout(
                                 Duration::from_millis(1200), next_user_intent(steer_rx)).await
@@ -4268,12 +4267,39 @@ fn with_open_items(summary: String, task: &TaskRecord) -> String {
 }
 
 /// A click or typing planned from half a sentence is often wrong: "read the la…" was heard as "read the
-/// link" and clicked one. Opening things and drawing may start early, and so may a click asked for outright.
-fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep]) -> bool {
-    !planned_for.is_final
-        && !crate::local::asks_to_press(&planned_for.text)
-        && !steps.iter().any(|s| s.tool == "draw_strokes")
-        && steps.iter().any(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop"))
+/// link" and clicked one. Everything else starts while the user speaks: opening, drawing, and a click on
+/// something whose name was already said.
+fn needs_whole_sentence(planned_for: &SteerEvent, steps: &[PlannedStep], snap: Option<&UiSnapshot>) -> bool {
+    if planned_for.is_final
+        || crate::local::asks_to_press(&planned_for.text)
+        || steps.iter().any(|s| s.tool == "draw_strokes")
+    {
+        return false;
+    }
+    let said = planned_for.text.to_lowercase();
+    let named = |step: &PlannedStep| {
+        let arg = |key| step.args.get(key).and_then(|v| v.as_str());
+        let name = snap.and_then(|s| s.find_node(arg("id"), arg("name"))).map(|n| n.name.as_str()).or(arg("name"));
+        let first: Vec<String> = name.unwrap_or("").to_lowercase()
+            .split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).take(2).map(String::from).collect();
+        !first.is_empty() && first.iter().all(|w| said.split(|c: char| !c.is_alphanumeric()).any(|s| s == w))
+    };
+    // Only what comes first runs at once. The later steps are checked against new words as they come.
+    steps.iter().find(|s| matches!(s.tool.as_str(), "click" | "toggle" | "type_text" | "drag_drop"))
+        .is_some_and(|s| !matches!(s.tool.as_str(), "click" | "toggle") || !named(s))
+}
+
+#[test]
+fn a_click_starts_early_only_on_something_already_named() {
+    let step = |tool: &str, args: serde_json::Value| vec![PlannedStep { tool: tool.into(), args }];
+    let half = |text| SteerEvent::voice_partial(text, text, 3);
+    let click = |name: &str| step("click", serde_json::json!({"name": name}));
+    assert!(!needs_whole_sentence(&half("open my liked songs and"), &click("Liked Songs"), None));
+    assert!(!needs_whole_sentence(&half("click that one"), &click("Anything"), None));
+    assert!(needs_whole_sentence(&half("now I need you to read the link"), &click("Ten tips for winter"), None));
+    assert!(needs_whole_sentence(&half("write that the"), &step("type_text", serde_json::json!({"text": "a"})), None));
+    assert!(!needs_whole_sentence(&half("read the latest"), &step("open_url", serde_json::json!({})), None));
+    assert!(!needs_whole_sentence(&SteerEvent::voice_final("read the link", 3), &click("Ten tips"), None));
 }
 
 /// The ending of a sentence often only adds a full stop or a capital letter.
