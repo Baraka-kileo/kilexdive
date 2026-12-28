@@ -1019,7 +1019,7 @@ fn paint_compact_notch(
             let bx = wave_x0 + i as f32 * 2.8;
             let by = cy - height * 0.5;
             let level = (108.0 + t * 78.0) as u8;
-            paint.set_color(Color::from_rgba8(level, level, level, 240));
+            paint.set_color(wave_color(level, t, 240));
             if let Some(bar) = rounded_rect(bx, by, 1.5, height, 0.75) {
                 frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
             }
@@ -1402,7 +1402,7 @@ fn paint_notch(
         let bx = wave_x0 + i as f32 * (2.8 + t * 0.35);
         let by = wave_cy - height * 0.5;
         let level = (101. + t * (67. + 72. * active_amp.min(1.))) as u8;
-        paint.set_color(Color::from_rgba8(level, level, level, 245));
+        paint.set_color(wave_color(level, t, 245));
         let bar = rounded_rect(bx, by, 1.5, height, 0.75)?;
         frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
     }
@@ -1762,6 +1762,12 @@ fn compact_output_drawer_expands_hides_and_reappears_on_new_output() {
     assert!(is_compact_output_visible("New replacement output.", Some(t2), None));
     // 5. Cancellation notices never pop open a sticky output drawer
     assert!(!is_compact_output_visible("Cancelled by user.", Some(t2), None));
+}
+
+/// Grey while resting, pink as the notch opens.
+fn wave_color(level: u8, open: f32, alpha: u8) -> Color {
+    let mix = |to: f32| (f32::from(level) + (to - f32::from(level)) * open.clamp(0., 1.)) as u8;
+    Color::from_rgba8(mix(236.), mix(72.), mix(153.), alpha)
 }
 
 fn scale_rgb(rgb: (u8, u8, u8), a: f32) -> (u8, u8, u8) {

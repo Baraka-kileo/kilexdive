@@ -218,7 +218,7 @@ fn render_cursor_frame(
         let alpha = ((1.0 - ripple_t) * 0.85).clamp(0.0, 1.0);
         if let Some(circle) = PathBuilder::from_circle(tx, ty, radius) {
             let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba(0.92, 0.92, 0.95, alpha).unwrap());
+            paint.set_color(Color::from_rgba(0.9, 0.21, 0.56, alpha).unwrap());
             paint.anti_alias = true;
             let stroke = Stroke {
                 width: 2.6 * (1.0 - ripple_t * 0.5),
@@ -241,13 +241,16 @@ fn render_cursor_frame(
     pb.close();
     if let Some(arrow) = pb.finish() {
         let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(12, 12, 14, 235));
-        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3., ..Stroke::default() }, Transform::identity(), None);
+        // A thin dark line outside a white one, so the pink shows on any background.
+        paint.set_color(Color::from_rgba8(12, 12, 14, 90));
+        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 5., ..Stroke::default() }, Transform::identity(), None);
+        paint.set_color(Color::WHITE);
+        pixmap.stroke_path(&arrow, &paint, &Stroke { width: 3.4, ..Stroke::default() }, Transform::identity(), None);
         paint.shader = tiny_skia::LinearGradient::new(
             tiny_skia::Point::from_xy(tx, ty), tiny_skia::Point::from_xy(tx + 4., ty + 27.),
-            vec![tiny_skia::GradientStop::new(0., Color::WHITE),
-                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(249, 249, 250, 255)),
-                 tiny_skia::GradientStop::new(1., Color::from_rgba8(194, 196, 202, 255))],
+            vec![tiny_skia::GradientStop::new(0., Color::from_rgba8(246, 84, 166, 255)),
+                 tiny_skia::GradientStop::new(0.49, Color::from_rgba8(229, 53, 143, 255)),
+                 tiny_skia::GradientStop::new(1., Color::from_rgba8(196, 36, 118, 255))],
             tiny_skia::SpreadMode::Pad, Transform::identity()).unwrap();
         pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
     }
@@ -268,7 +271,7 @@ fn render_cursor_frame(
             pixmap.fill_path(&pill_path, &bg, FillRule::Winding, Transform::identity(), None);
 
             let mut rim = Paint::default();
-            rim.set_color(Color::from_rgba8(255, 255, 255, 58));
+            rim.set_color(Color::from_rgba8(229, 53, 143, 190));
             rim.anti_alias = true;
             pixmap.stroke_path(
                 &pill_path,
