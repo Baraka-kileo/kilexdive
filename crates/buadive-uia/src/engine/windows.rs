@@ -1373,7 +1373,7 @@ fn query_controls_targeted(
         None => role_cond,
     };
     let arr = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req)? };
-    let len = unsafe { arr.Length().unwrap_or(0) }.min(400);
+    let len = unsafe { arr.Length().unwrap_or(0) }.min(if name_hint.is_some() { 1500 } else { 400 });
     let hint_low = name_hint
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty());
