@@ -272,10 +272,11 @@ impl ToolExecutor {
             }
         }
         let place = place_of(tool, args);
-        let windows_before: Vec<isize> = match place {
-            Some(_) => self.uia.list_windows().await.unwrap_or_default().iter().map(|w| w.hwnd).collect(),
-            None => Vec::new(),
+        let windows_before = match tool {
+            "open_url" | "open_app" => self.uia.list_windows().await.unwrap_or_default(),
+            _ => Vec::new(),
         };
+        let mut app_window = None;
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -287,7 +288,6 @@ impl ToolExecutor {
                     .or_else(|| args.get("private"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                 let reused_tab = if !incognito && place.is_none() {
                     if let Some(site_key) = reusable_tab_query_for_url(url, args) {
                         self.try_activate_existing_tab(&site_key, Some(url)).await
@@ -327,13 +327,11 @@ impl ToolExecutor {
                             if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(160)).await;
-                            if let Ok(wins) = self.uia.list_windows().await {
-                                if let Some(fg) = wins.iter().find(|w| w.is_foreground) {
-                                    if !prev_title.is_empty() && fg.title != prev_title {
-                                        break;
-                                    }
-                                }
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if let Ok(wins) = self.uia.list_windows().await
+                                && front_changed(&windows_before, &wins)
+                            {
+                                break;
                             }
                         }
                     }
@@ -503,19 +501,22 @@ impl ToolExecutor {
                     if observe_after {
                         // A window that gets a place is waited for below.
                         let wait_budget_ms = if place.is_some() { 0 } else if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
-                        let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
+                        // Other apps are watched below until their window stops changing.
+                        let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 0 };
                         let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
                         while Instant::now() < deadline {
                             if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                                 break;
                             }
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                            tokio::time::sleep(Duration::from_millis(60)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
-                                if let Some(launched) = wins.into_iter().find(|w| {
+                                // "File Explorer" calls its window "Home", so a new window counts as well.
+                                if let Some(launched) = new_window(&windows_before, &wins).cloned().or_else(|| wins.into_iter().find(|w| {
                                     !w.title.is_empty()
                                         && (w.title.to_ascii_lowercase().contains(&app_low)
                                             || w.process_name.to_ascii_lowercase().contains(&app_low))
-                                }) {
+                                })) {
+                                    app_window = Some(launched.hwnd);
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
                                     break;
@@ -2021,7 +2022,7 @@ impl ToolExecutor {
                 }
                 let windows = self.uia.list_windows().await.unwrap_or_default();
                 let theirs = |w: &&buadive_uia::WindowInfo| !buadive_uia::is_self_window(w) && !w.title.is_empty();
-                let new = windows.iter().filter(theirs).find(|w| !windows_before.contains(&w.hwnd));
+                let new = new_window(&windows_before, &windows);
                 // An app with a single window, or a browser that takes no flag, uses the one it had.
                 let late = started.elapsed() > Duration::from_millis(1500);
                 found = new.or_else(|| windows.iter().filter(theirs).find(|w| late && w.is_foreground)).map(|w| w.hwnd);
@@ -2212,7 +2213,8 @@ impl ToolExecutor {
                         "vscode" | "vs code" => "visual studio code",
                         other => other,
                     };
-                    now.window.title.to_ascii_lowercase().contains(q_key)
+                    app_window == Some(now.window.hwnd)
+                        || now.window.title.to_ascii_lowercase().contains(q_key)
                         || now.window.process_name.to_ascii_lowercase().contains(q_key)
                 } else {
                     true
@@ -2546,7 +2548,7 @@ fn is_self_target_query(q: &str) -> bool {
 /// Returns a site-matching query when `open_url` targets a root app/site homepage that should
 /// switch to an already-open tab instead of spawning a duplicate tab (unless `new_tab: true`).
 fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
-    if args.get("new_tab").and_then(|v| v.as_bool()) == Some(true) {
+    if args.get("new_tab").and_then(|v| v.as_bool()) == Some(true) || url.trim().starts_with("ms-") {
         return None;
     }
     let trimmed = url.trim();
@@ -2665,6 +2667,22 @@ async fn paste_long_text(text: &str) -> Result<bool> {
         let _ = clipboard_write_text(&before);
     }
     Ok(true)
+}
+
+/// The window that opened since `before`.
+fn new_window<'a>(before: &[buadive_uia::WindowInfo], now: &'a [buadive_uia::WindowInfo]) -> Option<&'a buadive_uia::WindowInfo> {
+    now.iter().find(|w| {
+        !w.title.is_empty() && !buadive_uia::is_self_window(w) && !before.iter().any(|b| b.hwnd == w.hwnd)
+    })
+}
+
+/// Whether another window or page came to the front.
+fn front_changed(before: &[buadive_uia::WindowInfo], now: &[buadive_uia::WindowInfo]) -> bool {
+    let front = |list: &[buadive_uia::WindowInfo]| {
+        list.iter().find(|w| w.is_foreground).map(|w| (w.hwnd, w.title.clone()))
+    };
+    let now = front(now);
+    now.is_some() && now != front(before)
 }
 
 /// Where a site or app should open, when the plan says so.
@@ -3912,6 +3930,20 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn an_opened_window_is_seen_whatever_its_name() {
+        let window = |hwnd, title: &str, is_foreground| buadive_uia::WindowInfo {
+            hwnd, title: title.into(), process_name: "explorer.exe".into(), class_name: String::new(),
+            rect: Default::default(), is_minimized: false, is_maximized: false, is_foreground,
+        };
+        let before = [window(1, "New Tab", true)];
+        assert!(!front_changed(&before, &before) && new_window(&before, &before).is_none());
+        assert!(front_changed(&before, &[window(1, "YouTube", true)]));
+        let after = [window(2, "Home", true), window(1, "New Tab", false)];
+        assert_eq!(new_window(&before, &after).map(|w| w.hwnd), Some(2));
+        assert!(front_changed(&before, &after) && !front_changed(&before, &[]));
     }
 
     #[test]
