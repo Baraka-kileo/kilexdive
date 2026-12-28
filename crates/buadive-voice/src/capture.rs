@@ -1,4 +1,6 @@
 use crate::corrector::ContextSpeechCorrector;
+#[cfg(windows)]
+use crate::echo_gate::{EchoGate, Verdict, Who};
 use crate::ending::{ending, Ending, CATCH_UP_FRAMES, PATIENT_FRAMES, QUICK_FRAMES};
 use crate::ffi::TranscribeEngine;
 use crate::resampler::Resampler16k;
@@ -307,6 +309,8 @@ fn run_with_config(
     let mut selected_device: Option<String> = cfg.input_device.clone();
     let mut idle_since = Instant::now();
 
+    #[cfg(windows)]
+    let mut echo_gate = EchoGate::new();
     #[cfg(target_os = "macos")]
     let mut quiet_mic = None;
     #[cfg(target_os = "macos")]
@@ -403,6 +407,8 @@ fn run_with_config(
                 corrector,
                 &speaker_verifier,
                 speech_guard,
+                #[cfg(windows)]
+                &mut echo_gate,
                 #[cfg(target_os = "macos")]
                 &mut quiet_mic,
             );
@@ -537,25 +543,27 @@ fn open_default_input_config(
     Ok((def.into(), fmt))
 }
 
-fn build_resampled_input_stream(
+/// Hands over 16 kHz mono sound with its place in time, in samples (see `speakers::now`).
+pub(crate) fn build_resampled_input_stream(
     device: &cpal::Device,
     stream_cfg: &cpal::StreamConfig,
     sample_fmt: cpal::SampleFormat,
-    pcm_tx: mpsc::SyncSender<Vec<f32>>,
+    mut on_sound: impl FnMut(i64, Vec<f32>) + Send + 'static,
+    err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<cpal::Stream> {
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
-    let err_fn = |err| tracing::warn!("cpal audio input error: {err}");
+    let mut placer = crate::speakers::Placer::default();
 
     let stream = match sample_fmt {
         cpal::SampleFormat::F32 => {
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
                 stream_cfg,
-                move |data: &[f32], _| {
+                move |data: &[f32], info: &cpal::InputCallbackInfo| {
                     let mono16 = resampler.push_interleaved(data);
                     if !mono16.is_empty() {
-                        let _ = pcm_tx.try_send(mono16);
+                        on_sound(placer.place(info.timestamp().capture, mono16.len()), mono16);
                     }
                 },
                 err_fn,
@@ -566,11 +574,11 @@ fn build_resampled_input_stream(
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
                 stream_cfg,
-                move |data: &[i16], _| {
+                move |data: &[i16], info: &cpal::InputCallbackInfo| {
                     let f32s: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
                     let mono16 = resampler.push_interleaved(&f32s);
                     if !mono16.is_empty() {
-                        let _ = pcm_tx.try_send(mono16);
+                        on_sound(placer.place(info.timestamp().capture, mono16.len()), mono16);
                     }
                 },
                 err_fn,
@@ -581,14 +589,14 @@ fn build_resampled_input_stream(
             let mut resampler = Resampler16k::new(src_rate, channels);
             device.build_input_stream(
                 stream_cfg,
-                move |data: &[u16], _| {
+                move |data: &[u16], info: &cpal::InputCallbackInfo| {
                     let f32s: Vec<f32> = data
                         .iter()
                         .map(|&s| (s as f32 - 32768.0) / 32768.0)
                         .collect();
                     let mono16 = resampler.push_interleaved(&f32s);
                     if !mono16.is_empty() {
-                        let _ = pcm_tx.try_send(mono16);
+                        on_sound(placer.place(info.timestamp().capture, mono16.len()), mono16);
                     }
                 },
                 err_fn,
@@ -600,8 +608,25 @@ fn build_resampled_input_stream(
     Ok(stream)
 }
 
+fn send_sound(
+    device: &cpal::Device,
+    stream_cfg: &cpal::StreamConfig,
+    sample_fmt: cpal::SampleFormat,
+    pcm_tx: mpsc::SyncSender<(i64, Vec<f32>)>,
+) -> Result<cpal::Stream> {
+    build_resampled_input_stream(
+        device,
+        stream_cfg,
+        sample_fmt,
+        move |at, samples| {
+            let _ = pcm_tx.try_send((at, samples));
+        },
+        |err| tracing::warn!("cpal audio input error: {err}"),
+    )
+}
+
 /// Starts the microphone as it is, with whatever it hears.
-fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>)> {
+fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Stream, mpsc::Receiver<(i64, Vec<f32>)>)> {
     let (stream_cfg, sample_fmt) = open_default_input_config(device)?;
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
@@ -615,8 +640,8 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Strea
     );
     // Audio arrives in chunks of about 10 ms and is dropped once this is full. Qwen3 can take seconds
     // to decode a long window on a slow CPU, so keep about 10 s.
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
-    let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<(i64, Vec<f32>)>(1024);
+    let stream = send_sound(device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
     Ok((stream, pcm_rx))
 }
@@ -638,6 +663,7 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    #[cfg(windows)] echo_gate: &mut EchoGate,
     #[cfg(target_os = "macos")] quiet_mic: &mut Option<crate::echo::QuietMic>,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
@@ -655,9 +681,19 @@ fn run_continuous_listening(
     #[cfg(target_os = "macos")]
     let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
     let pcm_rx = pcm_rx.ok_or_else(|| anyhow!("no microphone started"))?;
+    #[cfg(windows)]
+    let speakers = {
+        echo_gate.resume();
+        crate::speakers::Speakers::listen()
+    };
+    #[cfg(windows)]
+    let mic = dev_name.clone();
     ui.write().mic_name = dev_name;
 
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
+    // When the first sample of `acc` was heard.
+    #[cfg(windows)]
+    let mut acc_at = 0i64;
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
     let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
@@ -716,7 +752,7 @@ fn run_continuous_listening(
             }
         }
 
-        let chunk = match pcm_rx.recv_timeout(Duration::from_millis(35)) {
+        let (_at, chunk) = match pcm_rx.recv_timeout(Duration::from_millis(35)) {
             Ok(c) => {
                 missed = 0;
                 c
@@ -732,10 +768,34 @@ fn run_continuous_listening(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
+        #[cfg(windows)]
+        {
+            // Sound that was dropped while the computer was busy leaves a gap.
+            let at = _at - acc.len() as i64;
+            if (at - acc_at).abs() > 160 {
+                acc_at = at;
+            }
+            echo_gate.use_devices(&mic, &speakers.device());
+        }
         acc.extend_from_slice(&chunk);
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
+            #[cfg(windows)]
+            let heard_now = {
+                let played = speakers.played(acc_at, frame.len());
+                acc_at += frame.len() as i64;
+                echo_gate.hear(frame, &played)
+            };
+            #[cfg(windows)]
+            let frame = heard_now.samples.clone();
             let (voiced, rms, _prob, ended) = vad.process(&frame);
+            // A video played by this computer is not the user.
+            #[cfg(windows)]
+            let voiced = voiced && heard_now.who != Who::Speakers;
+            #[cfg(windows)]
+            let lead_frames = if heard_now.playing { 6 } else { 14 };
+            #[cfg(not(windows))]
+            let lead_frames = 14;
             let now_ms = session_clock.elapsed().as_millis() as u64;
             let frame_seq = ring.push(now_ms, rms, voiced, frame.clone());
 
@@ -762,10 +822,15 @@ fn run_continuous_listening(
                     own_voice = crate::speak::in_the_air();
                     speech_frames = 0;
                     quiet_frames = 0;
+                    #[cfg(windows)]
+                    {
+                        echo_gate.new_utterance();
+                        echo_gate.note(&heard_now, true);
+                    }
 
                     // Replay ONLY unconsumed ring frames (up to 14 frames / ~448ms) so opening
                     // interruption syllables ("no, Ahmed") are never clipped or double-fed!
-                    let lead = ring.take_unconsumed_pcm(14);
+                    let lead = ring.take_unconsumed_pcm(lead_frames);
                     if !lead.is_empty() {
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
@@ -782,6 +847,16 @@ fn run_continuous_listening(
             }
 
             speech_frames += 1;
+            #[cfg(windows)]
+            let frame: Vec<f32> = {
+                echo_gate.note(&heard_now, voiced);
+                if heard_now.leave_out { frame.iter().map(|v| v * 0.1).collect() } else { frame }
+            };
+            #[cfg(windows)]
+            let (from_user, from_speakers) =
+                (echo_gate.verdict() == Verdict::User, echo_gate.verdict() == Verdict::Speakers);
+            #[cfg(not(windows))]
+            let (from_user, from_speakers) = (true, false);
             if let Some(said) = crate::speak::in_the_air() {
                 own_voice = Some(said);
             }
@@ -813,6 +888,8 @@ fn run_continuous_listening(
                     }
                     None => trimmed,
                 };
+                // Nothing starts before it is clear that it is not a video.
+                let heard = if from_user || is_cancel_command(heard) { heard } else { "" };
                 if !heard.is_empty() && heard != last_partial {
                     crate::speak::stop_speaking();
                     last_partial = heard.to_string();
@@ -933,6 +1010,12 @@ fn run_continuous_listening(
                     }
                     None => chosen_raw,
                 };
+                let chosen_raw = if from_speakers && !is_cancel_command(&chosen_raw) {
+                    tracing::debug!("Ignored what the computer itself was playing");
+                    String::new()
+                } else {
+                    chosen_raw
+                };
                 if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
                     crate::speak::stop_speaking();
                 }
@@ -1014,6 +1097,8 @@ fn run_continuous_listening(
                 stt.reset();
                 steerer.reset();
                 vad.reset_utterance();
+                #[cfg(windows)]
+                echo_gate.new_utterance();
                 utterance_pcm.clear();
                 utterance_onset_ms = None;
                 last_partial.clear();
@@ -1102,8 +1187,8 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         .ok_or_else(|| anyhow!("no default microphone found"))?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
     let (stream_cfg, sample_fmt) = open_default_input_config(&device)?;
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(256);
-    let stream = build_resampled_input_stream(&device, &stream_cfg, sample_fmt, pcm_tx)?;
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<(i64, Vec<f32>)>(256);
+    let stream = send_sound(&device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
 
     let mut vad = VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
@@ -1118,7 +1203,7 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
     let target = Duration::from_millis(duration_ms.max(300));
 
     while started.elapsed() < target {
-        if let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(40)) {
+        if let Ok((_, chunk)) = pcm_rx.recv_timeout(Duration::from_millis(40)) {
             total_samples += chunk.len();
             acc.extend_from_slice(&chunk);
             while acc.len() >= 512 {

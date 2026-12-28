@@ -2,6 +2,8 @@ pub mod capture;
 pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod echo_gate;
 mod ending;
 pub mod ffi;
 pub mod resampler;
@@ -10,6 +12,8 @@ pub mod silero;
 mod speak;
 pub mod speaker;
 pub mod speech_out;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod speakers;
 pub mod steerer;
 pub mod vad;
 

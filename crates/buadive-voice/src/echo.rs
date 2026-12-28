@@ -27,7 +27,7 @@ struct Ducking {
 /// it 0.1 s, so it is kept between sessions to catch the first word.
 pub(crate) struct QuietMic {
     unit: AudioUnit,
-    audio: mpsc::Receiver<Vec<f32>>,
+    audio: mpsc::Receiver<(i64, Vec<f32>)>,
     devices: (String, Option<u32>),
 }
 
@@ -38,7 +38,7 @@ impl QuietMic {
         let unit = open(microphone, move |samples| {
             let samples = resampler.push_interleaved(samples);
             if !samples.is_empty() {
-                let _ = tx.try_send(samples);
+                let _ = tx.try_send((0, samples));
             }
         })?;
         Ok(Self { unit, audio, devices: (microphone.to_owned(), get_default_device_id(false)) })
@@ -64,7 +64,7 @@ impl QuietMic {
 pub(crate) struct Listening<'a>(&'a mut QuietMic);
 
 impl Listening<'_> {
-    pub(crate) fn audio(&self) -> &mpsc::Receiver<Vec<f32>> {
+    pub(crate) fn audio(&self) -> &mpsc::Receiver<(i64, Vec<f32>)> {
         &self.0.audio
     }
 
