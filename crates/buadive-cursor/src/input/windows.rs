@@ -32,6 +32,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE,
 };
 
+/// Windows drops every click and key that an ordinary app sends to a window running as administrator, and
+/// reports success all the same.
+pub fn ignores_our_input(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    /// None when even asking is not allowed.
+    fn elevated(process: HANDLE) -> Option<bool> {
+        let mut token = HANDLE::default();
+        let mut info = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        unsafe {
+            OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+            let read = GetTokenInformation(token, TokenElevation, Some(&mut info as *mut _ as *mut core::ffi::c_void),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut size);
+            let _ = CloseHandle(token);
+            read.ok().map(|()| info.TokenIsElevated != 0)
+        }
+    }
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        if elevated(GetCurrentProcess()) == Some(true) {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut core::ffi::c_void), Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let theirs = elevated(process);
+        let _ = CloseHandle(process);
+        theirs != Some(false)
+    }
+}
+
 pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     let mut saved = POINT::default();
     unsafe { GetCursorPos(&mut saved).ok().map(|()| (saved.x, saved.y)) }

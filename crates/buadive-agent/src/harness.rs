@@ -2168,6 +2168,9 @@ impl AgentHarness {
                     turn_prompt.push_str(&notes_ctx);
                     turn_prompt.push('\n');
                 }
+                if buadive_cursor::ignores_our_input(snap.window.hwnd) {
+                    turn_prompt.push_str("[ADMIN WINDOW] Windows ignores your clicks and keys in this window. Do what you can elsewhere, else tell the user what to press there with \"need\":\"screen\".\n");
+                }
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 turn_prompt.push_str(&snap.to_compact_prompt(90));
             }
@@ -3070,12 +3073,23 @@ impl AgentHarness {
                             .with_duration(started.elapsed().as_millis() as u64));
                         break;
                     }
-                    if !input.is_final
-                        && let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(900)).await
-                    {
+                    // More words of the same talk would get the same answer. Asked again once they name another
+                    // thing to do, complete this one, or the sentence ends.
+                    let asked_so_far = agenda::actions_named(&planned_for.text);
+                    let was_cut_off = agenda::ends_in_action(&planned_for.text);
+                    while !input.is_final && transition.is_none() {
+                        let Some(ev) = rest_of_sentence(&self.hub, &input, steer_rx, Duration::from_millis(1500)).await else { break };
+                        if self.set_aside(&input, &task_record, &ev) { continue; }
                         transition = agenda::route(&input, &ev);
                         if transition.is_none() {
+                            let before = input.text.clone();
                             self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                            if input.text != before
+                                && (was_cut_off || asked_so_far.is_none() || is_explicit_correction(&ev.text)
+                                    || agenda::actions_named(&input.text) > asked_so_far)
+                            {
+                                break;
+                            }
                         }
                     }
                     if input.is_final {
@@ -4097,7 +4111,9 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
-                                escalation.record_stuck(&rescue_model);
+                                if !err.to_string().contains(crate::executor::ADMIN_WINDOW) {
+                                    escalation.record_stuck(&rescue_model);
+                                }
                                 self.live_status.write().action_flash = None;
                                 plan_log.failed(&planned_for.text);
                                 task_record.reopen(&ticked);
@@ -4107,6 +4123,12 @@ impl AgentHarness {
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
+                                // Only the user can go on here, and asking the AI would not change that.
+                                if emsg.contains(crate::executor::ADMIN_WINDOW) {
+                                    let title = last_snap.as_ref().map_or("", |s| s.window.title.trim());
+                                    waiting = Some(ask_to_press(title, planned.args.get("name").and_then(|v| v.as_str())));
+                                    break;
+                                }
                                 if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
                                     // Don't burn a visual verification pass on a coordinate/tool error —
                                     // retry the polish fix cleanly!
@@ -4471,7 +4493,7 @@ async fn rest_of_sentence(
     most: Duration,
 ) -> Option<SteerEvent> {
     let until = tokio::time::Instant::now() + most;
-    while !hub.has_ended(input) && tokio::time::Instant::now() < until {
+    while !hub.has_ended(input) && !hub.is_cancelled() && tokio::time::Instant::now() < until {
         if let Ok(ev) = tokio::time::timeout(Duration::from_millis(40), next_user_intent(rx)).await {
             return ev;
         }
@@ -4853,6 +4875,12 @@ fn a_click_starts_early_only_on_something_already_named() {
 
 /// A plan that only reads the controls again. The next request brings them along anyway, so while the
 /// user speaks it is only a lost turn.
+fn ask_to_press(title: &str, button: Option<&str>) -> String {
+    let window = if title.is_empty() { "This window".to_string() } else { format!("\"{title}\"") };
+    let press = button.map(str::trim).filter(|b| !b.is_empty()).map_or("Do this step yourself".to_string(), |b| format!("Press **{b}** yourself"));
+    format!("{window} runs as administrator, so Windows only lets you press its buttons. {press}, then I'll go on.")
+}
+
 fn only_looks(steps: &[PlannedStep]) -> bool {
     steps.iter().all(|s| s.tool == "inspect" && s.args.get("text").and_then(|v| v.as_bool()) != Some(true))
 }
@@ -4883,7 +4911,9 @@ fn should_hold(input: &SteerEvent, held_for: &str, launch_ready: bool) -> bool {
         return false;
     }
     if !input.is_final {
-        return agenda::missing_object(&input.text);
+        // Someone who is still only telling a story has nothing to do for the AI yet.
+        return agenda::missing_object(&input.text)
+            || (!launch_ready && input.text != held_for && agenda::actions_named(&input.text) == Some(0));
     }
     input.text != held_for
         && (agenda::missing_object(&input.text) || (!launch_ready && agenda::unfinished_request(&input.text)))

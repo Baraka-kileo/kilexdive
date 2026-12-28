@@ -16,7 +16,7 @@ pub use helper::{
     UIA_HELPER_TIMEOUT,
 };
 pub use types::{
-    verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
+    page_area, verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
     UiSnapshot, WindowInfo,
 };
 pub use watcher::{UiaChangeSignal, UiaEventWatcher};

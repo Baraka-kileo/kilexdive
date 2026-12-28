@@ -213,6 +213,9 @@ impl ToolExecutor {
         let mut uia_rev_rx = self.uia_signal.as_ref().map(|s| s.subscribe());
 
         let window = last_snap.map_or(0, |s| s.window.hwnd);
+        if out_of_reach(tool, args, window) {
+            return Err(anyhow!("this window {ADMIN_WINDOW}, so Windows ignores clicks and keys from this app. Nothing was pressed"));
+        }
         let has_dom_watch_args = matches!(tool, "wait" | "watch_dom")
             && parse_dom_watch_spec(args, last_snap).is_some();
         let wait_until_change_arg = matches!(tool, "wait" | "watch_dom")
@@ -878,6 +881,13 @@ impl ToolExecutor {
                                     "btn" | "link" | "tab" | "menu" | "chk" | "rad"
                                 )
                         });
+                    if prefer_hw_click && seen_near.is_none() {
+                        let under = self.uia.controls_at(window, live_center).await.unwrap_or_default();
+                        if let Some(other) = on_top(&under, node, live_center) {
+                            return Err(anyhow!("\"{}\" is covered by \"{}\". Nothing was clicked. Close what is on top first",
+                                short_label(&node.name, 40), short_label(&other.name, 40)));
+                        }
+                    }
                     if !prefer_hw_click {
                         // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
                         // CRITICAL: On Chromium/Electron React apps (T3 Code, VS Code, Dia, Chrome, Discord),
@@ -982,6 +992,10 @@ impl ToolExecutor {
                     output = "Aborted by user override.".into();
                 } else {
                     let before = if value_set || text.is_empty() { None } else { self.focused_box().await };
+                    if matched_node.is_none() && would_reach_someone(before.as_ref(), text, press_enter) {
+                        return Err(anyhow!("the cursor is in \"{}\", so this would be sent to someone. Nothing was typed. Give the box by id or name, and use open_url for a web address",
+                            before.as_ref().map(|b| short_label(b.name.trim(), 40)).unwrap_or_default()));
+                    }
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
@@ -1920,7 +1934,8 @@ impl ToolExecutor {
                 if !observe_after && !has_watch && !wait_until_change {
                     // Mid-batch mechanical settle sleep (e.g. menu open -> submenu hotkey):
                     // sleep exact requested duration without burning 350ms on an unused UIA DOM scan!
-                    let sleep_ms = ms.min(2500);
+                    // Steps wait for what they need, so a short precaution only costs time.
+                    let sleep_ms = if ms < 2000 { ms.min(400) } else { ms.min(2500) };
                     if let Some(ref hub) = cancel_hub {
                         tokio::select! {
                             biased;
@@ -2253,6 +2268,8 @@ impl ToolExecutor {
                     "window_control" | "focus_window" => (180, 140, 20),
                     "drag" | "draw_strokes" => (60, 100, 18),
                     "wait" if wait_until_change => (refresh_budget, 240, 50),
+                    // What was going to move has mostly begun by now. A long wait was asked for.
+                    "wait" if refresh_budget < 2000 => (refresh_budget.clamp(220, 450), refresh_budget, 36),
                     "wait" => (refresh_budget.clamp(220, 1000), refresh_budget, 36),
                     _ => (75, 135, 18),
                 };
@@ -2336,6 +2353,7 @@ impl ToolExecutor {
                 "open_url" | "open_path" => 1100,
                 "click" | "select" if is_yt_sort_tab => 700,
                 "wait" if wait_until_change || cv_already_settled => 0,
+                "wait" if refresh_budget < 2000 => refresh_budget.min(450),
                 "wait" => refresh_budget.min(600),
                 _ => 0,
             };
@@ -3001,6 +3019,56 @@ fn has_arrived(tool: &str, args: &Value, before: Option<&UiSnapshot>, now: &UiSn
 }
 
 /// Said when typed text did not go into a text box.
+/// Said when Windows would drop the input, so that nobody goes on clicking.
+pub(crate) const ADMIN_WINDOW: &str = "runs as administrator";
+
+/// The window that would get this step's clicks or keys, when Windows keeps them away from it.
+fn out_of_reach(tool: &str, args: &Value, window: isize) -> bool {
+    let front = || buadive_cursor::foreground_window_rect().map_or(0, |w| w.0);
+    let target = match tool {
+        "click" | "type_text" | "toggle" | "select" | "expand" | "scroll" | "drag" | "draw_strokes" if window != 0 => window,
+        "clipboard_write" | "clipboard_copy_files" if args["paste"] != true => return false,
+        "click" | "type_text" | "scroll" | "drag" | "draw_strokes" | "hotkey" | "escape" | "press" | "press_key" | "keypress"
+        | "key" | "hold_key" | "clipboard_write" | "clipboard_copy_files" => front(),
+        _ => return false,
+    };
+    buadive_cursor::ignores_our_input(target)
+}
+
+/// A box whose text goes to other people.
+fn is_message_box(node: &UiNode) -> bool {
+    let name = node.name.to_lowercase();
+    node.role == "edit" && !name.contains("body") && !name.contains("search")
+        && ["message", "comment", "reply", "chat", "ujumbe", "maoni", "jibu", "mensaje", "mensagem", "nachricht"]
+            .iter().any(|w| name.contains(w))
+}
+
+/// Text without a named box goes wherever the cursor is. In a conversation that would send it to someone.
+fn would_reach_someone(cursor_in: Option<&UiNode>, text: &str, press_enter: bool) -> bool {
+    let address = text.starts_with("http") && !text.contains(char::is_whitespace);
+    (press_enter || address) && cursor_in.is_some_and(is_message_box)
+}
+
+/// Something else that lies on top of `target` at the place of the click.
+fn on_top<'a>(under: &'a [UiNode], target: &UiNode, (x, y): (i32, i32)) -> Option<&'a UiNode> {
+    let (own, r) = (target.name.trim().to_lowercase(), &target.rect);
+    let hit: Vec<&UiNode> = under.iter()
+        .filter(|n| x >= n.rect.left && x < n.rect.right && y >= n.rect.top && y < n.rect.bottom).collect();
+    let same = |n: &UiNode| {
+        let name = n.name.trim().to_lowercase();
+        name.is_empty() || own.contains(&name) || name.contains(&own)
+    };
+    if own.is_empty() || hit.iter().any(|n| same(n)) {
+        return None;
+    }
+    let top = hit.into_iter().min_by_key(|n| n.rect.area())?;
+    // A small button inside a row is part of it, and a list around it holds it.
+    let within = top.rect.left >= r.left && top.rect.top >= r.top && top.rect.right <= r.right && top.rect.bottom <= r.bottom;
+    let around = top.rect.left <= r.left && top.rect.top <= r.top && top.rect.right >= r.right && top.rect.bottom >= r.bottom;
+    let large = top.rect.area() * 2 > r.area();
+    (!around && (!within || large)).then_some(top)
+}
+
 pub(crate) const NO_TEXT_BOX: &str = "no text box is selected";
 
 fn typed_place(focused: &UiNode) -> String {
@@ -4732,5 +4800,40 @@ mod tests {
         let (dd_pt, dd_kind) = resolve_scroll_target_point(&dd, None, None, None).unwrap();
         assert_eq!(dd_kind, "overlay");
         assert_eq!(dd_pt, (520, 380));
+    }
+}
+
+#[cfg(test)]
+mod reaching_others {
+    use super::*;
+
+    fn node(role: &str, name: &str, (left, top, right, bottom): (i32, i32, i32, i32)) -> UiNode {
+        UiNode { role: role.into(), name: name.into(), is_enabled: true,
+            rect: buadive_uia::Rect { left, top, right, bottom }, ..Default::default() }
+    }
+
+    #[test]
+    fn text_without_a_named_box_is_never_sent_to_someone() {
+        let at = (0, 0, 100, 20);
+        let chat = node("edit", "Type a message to Ann", at);
+        assert!(would_reach_someone(Some(&chat), "https://www.youtube.com", true));
+        assert!(would_reach_someone(Some(&chat), "https://www.youtube.com", false));
+        assert!(would_reach_someone(Some(&chat), "hello", true));
+        assert!(!would_reach_someone(Some(&chat), "hello", false));
+        assert!(!would_reach_someone(Some(&node("edit", "Address and search bar", at)), "https://www.youtube.com", true));
+        assert!(!would_reach_someone(Some(&node("edit", "Search messages", at)), "ann", true));
+        assert!(!would_reach_someone(None, "hello", true));
+    }
+
+    #[test]
+    fn a_row_under_another_panel_is_not_clicked() {
+        let row = node("item", "Ann Yesterday", (100, 500, 500, 572));
+        let at = (300, 536);
+        assert!(on_top(&[node("btn", "Spell check", (110, 505, 490, 565))], &row, at).is_some());
+        assert!(on_top(&[node("btn", "Spell check", (100, 520, 500, 590))], &row, at).is_some());
+        assert!(on_top(&[node("btn", "Menu", (290, 526, 310, 546))], &row, at).is_none());
+        assert!(on_top(&[node("item", "Ann", (100, 500, 500, 572))], &row, at).is_none());
+        assert!(on_top(&[node("item", "Chat list", (0, 0, 600, 900))], &row, at).is_none());
+        assert!(on_top(&[], &row, at).is_none());
     }
 }

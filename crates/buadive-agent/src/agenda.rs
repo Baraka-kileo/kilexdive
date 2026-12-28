@@ -232,6 +232,45 @@ pub(crate) fn is_noise(active_text: &str, ev: &SteerEvent) -> bool {
 }
 
 /// The object is still missing: "draw a", "search for". Worth waiting for even mid-sentence.
+const ACTION_VERBS: &[&str] = &[
+    "click", "press", "tap", "type", "enter", "close", "quit", "exit", "scroll", "minimize", "minimise", "maximize",
+    "maximise", "move", "put", "snap", "switch", "select", "choose", "pick", "copy", "paste", "cut", "delete", "remove",
+    "clear", "undo", "redo", "save", "stop", "pause", "resume", "skip", "mute", "turn", "set", "change", "start", "run",
+    "install", "uninstall", "update", "restart", "read", "explain", "describe", "teach", "help", "compare", "circle",
+    "highlight", "mark", "point", "label", "count", "add", "make", "build", "edit", "rename", "drag", "drop", "zoom",
+    "resize", "reply", "message", "text", "email", "call", "post", "share", "watch", "listen", "record", "log", "sign",
+    "fill", "get", "give", "take", "bring", "hide", "list", "sort", "filter", "google", "convert", "fix", "finish",
+    "what", "what's", "who", "when", "where", "which", "why", "how", "does", "did", "refresh", "reload",
+    "back", "print", "draft", "organize", "organise", "clean", "transcribe", "keep", "continue", "use", "try", "do",
+    "fungua", "funga", "andika", "tafuta", "tuma", "cheza", "soma", "onyesha", "nionyeshe", "bonyeza", "tafsiri",
+    "eleza", "nieleze", "weka", "futa", "badilisha", "chora", "simamisha", "anza", "ongeza", "punguza", "nipe", "niambie",
+];
+
+fn is_action(word: &str) -> bool {
+    JOB_VERBS.contains(&word) || TYPED_JOB_VERBS.contains(&word) || ACTION_VERBS.contains(&word)
+}
+
+/// How many words so far ask for something. None for a language this list does not know.
+pub(crate) fn actions_named(s: &str) -> Option<usize> {
+    let text = to_matchable(s);
+    text.is_ascii().then(|| spoken_words(&text).iter().filter(|w| is_action(w)).count())
+}
+
+/// The request was cut off right where its object comes: "can you open".
+pub(crate) fn ends_in_action(s: &str) -> bool {
+    unfinished_request(s) || spoken_words(&to_matchable(s)).iter().rev().take(2).any(|w| is_action(w))
+}
+
+#[test]
+fn talk_that_asks_for_nothing_yet_is_heard() {
+    assert_eq!(actions_named("You see, I have this bottle"), Some(0));
+    assert_eq!(actions_named("Okay, my name is"), Some(0));
+    assert_eq!(actions_named("this bottle, can you open Spotify"), Some(1));
+    assert!(ends_in_action("Can you open"));
+    assert!(ends_in_action("Can you click the"));
+    assert!(!ends_in_action("Can you open my photos from yesterday"));
+}
+
 pub(crate) fn missing_object(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s) || buadive_core::arabic::is_unfinished(s) {
         return true;

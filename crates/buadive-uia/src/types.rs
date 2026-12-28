@@ -545,20 +545,29 @@ impl UiSnapshot {
             if id.is_some_and(|id| !id.trim().is_empty()) || q.chars().count() < 3 {
                 return None;
             }
-            if let Some(n) = self
-                .nodes
-                .iter()
-                .find(|n| n.is_interactive() && n.name.to_ascii_lowercase().contains(&q))
-            {
+            // A name that begins this way, or one in the page, is meant sooner than a browser extension or
+            // toolbar button that happens to have the word in it.
+            let part = |n: &&UiNode| n.is_interactive() && n.name.to_ascii_lowercase().contains(&q);
+            if let Some(n) = self.nodes.iter().filter(part).find(|n| n.name.to_ascii_lowercase().starts_with(&q)) {
+                return Some(n);
+            }
+            let page = page_area(&self.nodes);
+            let in_page = |n: &&UiNode| page.is_none_or(|p| p.contains_point(n.center().0, n.center().1));
+            if let Some(n) = self.nodes.iter().filter(part).find(in_page) {
                 return Some(n);
             }
             return self
                 .nodes
                 .iter()
-                .find(|n| n.name.to_ascii_lowercase().contains(&q));
+                .find(|n| !(page.is_some() && n.is_interactive()) && n.name.to_ascii_lowercase().contains(&q));
         }
         None
     }
+}
+
+/// Where the page of a browser is. Around it are the browser's own buttons and its extensions.
+pub fn page_area(nodes: &[UiNode]) -> Option<Rect> {
+    nodes.iter().filter(|n| n.role == "doc" && !n.rect.is_empty() && n.value.as_deref().is_some_and(|v| v.contains("://"))).map(|n| n.rect).max_by_key(|r| r.area())
 }
 
 pub fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -613,6 +622,22 @@ mod tests {
         assert!(snap.find_node(None, Some("1")).is_none());
         assert!(snap.find_node(None, Some("claude")).is_some());
         assert!(snap.find_node(Some("e32"), Some("desktop - claude - 213x62")).is_some());
+    }
+
+    #[test]
+    fn an_extension_with_the_word_in_its_name_is_not_the_button_of_the_page() {
+        let at = |id: &str, role: &str, name: &str, top: i32, bottom: i32| UiNode {
+            id: id.into(), role: role.into(), name: name.into(), is_enabled: true,
+            rect: Rect { left: 0, top, right: 900, bottom }, ..Default::default()
+        };
+        let mut bar = vec![at("e1", "btn", "Helper settings", 0, 40), at("e2", "doc", "Chats", 80, 900)];
+        bar[1].value = Some("https://example.com/".into());
+        let mut snap = UiSnapshot { nodes: bar, ..Default::default() };
+        assert!(snap.find_node(None, Some("Settings")).is_none());
+        snap.nodes.push(at("e3", "btn", "Open settings", 100, 140));
+        assert_eq!(snap.find_node(None, Some("Settings")).unwrap().id, "e3");
+        snap.nodes.push(at("e4", "btn", "Settings and more", 0, 40));
+        assert_eq!(snap.find_node(None, Some("Settings")).unwrap().id, "e4");
     }
 
     #[test]

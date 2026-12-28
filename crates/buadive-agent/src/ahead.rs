@@ -8,6 +8,8 @@ use buadive_uia::{Rect, UiLayer, UiNode, UiSnapshot};
 use std::time::{Duration, Instant};
 
 const MOST_WAIT: Duration = Duration::from_secs(6);
+/// A page that stands still this long will not bring the control any more.
+const STANDS_STILL: Duration = Duration::from_millis(2200);
 /// Before this, only the exact name counts: "Add to liked songs" may show up before "Liked Songs".
 const EXACT_ONLY: Duration = Duration::from_millis(1200);
 /// Two of the same name may be the old page leaving while the new one comes in.
@@ -35,11 +37,13 @@ fn inside(a: &Rect, b: &Rect) -> bool {
 /// How often a name is on the screen. A link and the words inside it are one thing.
 fn seen(nodes: &[UiNode], name: &str, loosely: bool) -> Seen {
     let name = name.trim().to_lowercase();
+    let page = buadive_uia::page_area(nodes);
     let mut hits: Vec<&UiNode> = Vec::new();
     for node in nodes.iter().filter(|n| n.is_enabled) {
         let own = node.name.trim().to_lowercase();
         let fits = if own == name { loosely || node.is_interactive() } else {
             loosely && node.is_interactive() && name.chars().count() >= 3 && own.contains(&name)
+                && (own.starts_with(&name) || page.is_none_or(|p| p.contains_point(node.center().0, node.center().1)))
         };
         if fits && !hits.iter().any(|h| inside(&h.rect, &node.rect) || inside(&node.rect, &h.rect)) {
             hits.push(node);
@@ -158,6 +162,7 @@ impl ToolExecutor {
     ) -> Result<()> {
         let started = Instant::now();
         let mut several_since: Option<Instant> = None;
+        let mut moved = Instant::now();
         loop {
             if let Some(snap) = shown.as_mut() {
                 let loosely = started.elapsed() >= EXACT_ONLY;
@@ -186,7 +191,7 @@ impl ToolExecutor {
                     Seen::Nowhere => several_since = None,
                 }
             }
-            if started.elapsed() >= MOST_WAIT {
+            if started.elapsed() >= MOST_WAIT || moved.elapsed() >= STANDS_STILL {
                 return Err(anyhow!(
                     "\"{name}\" did not appear. The steps after it were not run. Plan the rest from the current screen"
                 ));
@@ -197,6 +202,10 @@ impl ToolExecutor {
                 None => self.uia.snapshot_foreground(90).await,
             };
             if let Ok(fresh) = fresh {
+                // A page without content yet is still loading.
+                if !shown.as_ref().is_some_and(|before| at_rest(before, &fresh)) {
+                    moved = Instant::now();
+                }
                 *shown = Some(fresh);
             }
         }

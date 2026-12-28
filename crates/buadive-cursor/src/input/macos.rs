@@ -29,6 +29,11 @@ fn require_access() -> Result<()> {
     Ok(())
 }
 
+/// Only Windows keeps input away from programs with more rights.
+pub fn ignores_our_input(_hwnd: isize) -> bool {
+    false
+}
+
 pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     let at = CGEvent::location(Some(&*CGEvent::new(None)?));
     Some((at.x.round() as i32, at.y.round() as i32))
