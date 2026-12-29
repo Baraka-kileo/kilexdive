@@ -2,6 +2,7 @@
 //! on. The AI only sends what to show. Clicks, words, waiting and pace are decided here, without the AI.
 use crate::executor::{first_text, note_items, note_target, ExecutedAction, ToolExecutor};
 use crate::harness::{Activity, LiveStatus};
+use crate::spoken::{self, part_ended, say_part, spoken_part};
 use anyhow::{anyhow, ensure, Result};
 use buadive_core::{AppConfig, SteerEvent, SteeringHub};
 use buadive_cursor::{bubble_answer, clear_notes, hide_bubble, show_bubble, show_guide, Bubble, Guiding, Near, Note, Touch};
@@ -21,7 +22,12 @@ const MOST_STEPS: usize = 8;
 const MOST_MARKS: usize = buadive_cursor::MAX_NOTES;
 const MOST_WORDS: usize = 24;
 /// After this long without the user, the lesson ends by itself.
-const LEFT_ALONE: Duration = Duration::from_secs(600);
+const LEFT_ALONE: Duration = Duration::from_secs(300);
+/// Numbers to choose from do not wait as long.
+const CHOOSING: Duration = Duration::from_secs(60);
+/// The longest a part waits for the voice to begin, and to end.
+const VOICE_BEGINS: Duration = Duration::from_secs(3);
+const VOICE_ENDS: Duration = Duration::from_secs(40);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Way {
@@ -263,9 +269,9 @@ impl Course {
     }
 }
 
-/// How long a part stays before the next one. With a voice, the end of the voice counts as well.
-fn pace(words: usize, aloud: bool) -> Duration {
-    Duration::from_millis(if aloud { 1100 + 120 * words as u64 } else { 1300 + 340 * words as u64 })
+/// How long a part stays before the next one, without a voice.
+fn pace(words: usize) -> Duration {
+    Duration::from_millis(1300 + 340 * words as u64)
 }
 
 /// One thing to mark.
@@ -366,6 +372,7 @@ impl Learned {
 #[derive(Default)]
 struct Stage {
     bubble: Option<u64>,
+    spoke: bool,
 }
 
 impl Stage {
@@ -392,15 +399,79 @@ impl Drop for Stage {
     fn drop(&mut self) {
         self.quiet();
         clear_notes();
+        if self.spoke { spoken::stop(); }
         *LISTENER.lock() = None;
     }
 }
 
-/// Ends once the words had their time and the voice is silent.
-async fn told(since: Instant, words: usize, aloud: bool) {
-    let end = since + pace(words, aloud);
-    while Instant::now() < end || aloud && buadive_voice::is_speaking() {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+/// Takes the marks of a job away with it, unless it ended well. Those leave once they are read.
+#[derive(Default)]
+pub(crate) struct Marks {
+    pub may_stay: bool,
+}
+
+impl Drop for Marks {
+    fn drop(&mut self) {
+        if !self.may_stay { let _ = buadive_cursor::clear_screen_annotations(); }
+    }
+}
+
+/// The parts that are spoken or wait for it: the step and its number for the voice.
+#[derive(Default)]
+struct Voice {
+    parts: Vec<(usize, u64)>,
+}
+
+impl Voice {
+    fn part(&self, step: usize) -> Option<u64> {
+        self.parts.iter().find(|p| p.0 == step).map(|p| p.1)
+    }
+
+    fn add(&mut self, step: usize, text: &str) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        say_part(id, text);
+        self.parts.push((step, id));
+        id
+    }
+
+    fn hush(&mut self) {
+        self.parts.clear();
+        spoken::stop();
+    }
+
+    /// Says this step now. If the voice has come here by itself, it simply goes on.
+    fn say(&mut self, step: usize, text: &str) -> u64 {
+        if let Some(id) = self.part(step) && (spoken_part() == Some(id) || part_ended(id)) {
+            return id;
+        }
+        self.hush();
+        self.add(step, text)
+    }
+}
+
+/// Ends once the words had their time, or the voice has gone on to the `next` part.
+async fn told(words: usize, voice: Option<u64>, next: Option<u64>) {
+    let since = Instant::now();
+    let Some(id) = voice else { return tokio::time::sleep(pace(words)).await };
+    while since.elapsed() < VOICE_ENDS && !goes_on(spoken_part(), next, part_ended, id) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// The voice is at the next part. The last part is over when it was said.
+fn goes_on(spoken: Option<u64>, next: Option<u64>, ended: impl Fn(u64) -> bool, id: u64) -> bool {
+    match next {
+        Some(next) => spoken == Some(next) || ended(next),
+        None => ended(id),
+    }
+}
+
+/// Waits until the voice says this part, so that its mark comes with the words.
+async fn begins(id: u64) {
+    let since = Instant::now();
+    while since.elapsed() < VOICE_BEGINS && spoken_part() != Some(id) && !part_ended(id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -452,9 +523,10 @@ impl ToolExecutor {
             stage.say(sentence, Near::Thing(l, t, r, b), &[], None);
         }
         notch_line(live, "Click a number, or say it");
-        if cfg.voice.speak_answers { buadive_voice::speak(sentence); }
+        let mut voice = Voice::default();
+        if cfg.voice.speak_answers { stage.spoke = true; voice.say(0, sentence); }
         let mut course = Course::new(Way::Choose, stops.len());
-        let end = tokio::time::Instant::now() + LEFT_ALONE;
+        let end = tokio::time::Instant::now() + CHOOSING;
         loop {
             let event = tokio::select! {
                 Some(word) = words.recv() => Event::Said(word),
@@ -471,7 +543,7 @@ impl ToolExecutor {
                 }
                 Do::Repeat => {
                     touches = show_guide(marks(), look)?;
-                    if cfg.voice.speak_answers { buadive_voice::speak(sentence); }
+                    if cfg.voice.speak_answers { voice.hush(); voice.say(0, sentence); }
                 }
                 Do::Stop => return give_up(hub).await,
                 _ => {}
@@ -494,6 +566,9 @@ impl ToolExecutor {
         let (mut full, mut hush) = (false, false);
         // How often a thing was gone, and whether it only looks different now and then, like a video.
         let (mut lost, mut lively) = (0, false);
+        let mut voice = Voice::default();
+        // Dropped only when the next marks are there, so that nothing flickers.
+        let mut touches;
         loop {
             let (i, stop) = (course.at, &stops[course.at]);
             let app = |s: &Option<UiSnapshot>| s.as_ref().map_or(String::new(), |s| s.window.process_name.clone());
@@ -508,10 +583,20 @@ impl ToolExecutor {
             };
             let known = learned.as_ref().is_some_and(|l| l.knows(&app(&shown), &stop.name)) && !std::mem::take(&mut full);
             let text = if known || way == Way::Best { "" } else { stop.say.as_str() };
+            // An explained part comes with its words, and the next one waits right behind it.
+            let mut spoken = None;
+            if way != Way::Lesson && aloud && !stop.say.is_empty() {
+                stage.spoke = true;
+                let id = voice.say(i, &stop.say);
+                begins(id).await;
+                let next = stops.get(i + 1).filter(|n| way == Way::Parts && !n.say.is_empty())
+                    .map(|n| voice.part(i + 1).unwrap_or_else(|| voice.add(i + 1, &n.say)));
+                spoken = Some((id, next));
+            }
             stage.quiet();
             let writes = stop.writes || shown.as_ref().and_then(|s| named(s, &stop.name)).is_some_and(|n| n.role == "edit");
             let look = Guiding { dim: way != Way::Lesson, numbers: false, lively };
-            let mut touches = show_guide(vec![Note { target, text: text.into(), over: false }], look)?;
+            touches = show_guide(vec![Note { target, text: text.into(), over: false }], look)?;
             let count = stop.say.split_whitespace().count();
             match way {
                 Way::Lesson if stops.len() == 1 => notch_line(live, "Your turn"),
@@ -524,10 +609,19 @@ impl ToolExecutor {
                 let (l, t, r, b) = target;
                 stage.say(&stop.say, Near::Thing(l, t, r, b), more, None);
             }
-            if !std::mem::take(&mut hush) && aloud && !known && !stop.say.is_empty() { buadive_voice::speak(&stop.say); }
-            let since = Instant::now();
-            let extra = if way == Way::Best { 6 } else { 0 };
-            let telling = told(since, count + extra, aloud);
+            if way == Way::Lesson && aloud && !std::mem::take(&mut hush) {
+                voice.hush();
+                if !known && !stop.say.is_empty() {
+                    stage.spoke = true;
+                    spoken = Some((voice.add(i, &stop.say), None));
+                }
+            }
+            let extra = if way == Way::Best { 8 } else { 0 };
+            let telling = async {
+                told(count + extra, spoken.map(|s| s.0), spoken.and_then(|s| s.1)).await;
+                // Time to ask for the second best.
+                if way == Way::Best && aloud { tokio::time::sleep(Duration::from_secs(3)).await; }
+            };
             tokio::pin!(telling);
             // A lesson only points at what sends, pays or deletes. Nobody has to click that to go on.
             let only_seen = way == Way::Lesson && !stop.name.is_empty() && is_theirs(&stop.name, cfg);
@@ -564,14 +658,14 @@ impl ToolExecutor {
                     if act != Do::Nothing { while touches.try_recv().is_ok() {} }
                 }
                 match act {
-                    Do::Nothing => {}
+                    Do::Nothing | Do::Press => {}
                     Do::Hint => stage.say("Not that one. It is the marked one.", Near::Mouse, &[], Some(Duration::from_millis(1800))),
                     Do::Offer => stage.say("Want me to click it?", Near::Mouse, &["Yes, click it"], Some(Duration::from_secs(12))),
                     Do::Hold => {
-                        buadive_voice::stop_speaking();
+                        voice.hush();
                         notch_line(live, "Holding. Click it to go on");
                     }
-                    Do::Repeat => { full = true; lively = false; course.arrive(i); place = Some(target); break; }
+                    Do::Repeat => { voice.hush(); full = true; lively = false; course.arrive(i); place = Some(target); break; }
                     Do::Show(to) => {
                         course.arrive(to);
                         lively = false;
@@ -979,8 +1073,12 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_gets_time_to_finish() {
-        assert!(pace(6, false) > Duration::from_secs(3) && pace(6, false) < Duration::from_secs(4));
-        assert!(pace(6, true) < pace(6, false), "the end of the voice counts");
+    fn the_mark_goes_when_the_voice_goes_on() {
+        assert!(pace(6) > Duration::from_secs(3) && pace(6) < Duration::from_secs(4));
+        let nothing = |_| false;
+        assert!(!goes_on(Some(1), Some(2), nothing, 1), "still at this part");
+        assert!(!goes_on(None, Some(2), |id| id == 1, 1), "the mark stays in the short silence between two parts");
+        assert!(goes_on(Some(2), Some(2), nothing, 1));
+        assert!(goes_on(None, None, |id| id == 1, 1) && !goes_on(Some(1), None, nothing, 1));
     }
 }

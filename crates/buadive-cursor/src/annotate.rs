@@ -124,6 +124,15 @@ pub fn show_screen_annotations(
     Ok(count)
 }
 
+/// Takes away what was only there to be read once: notes and highlights, but no drawing that the user
+/// asked for.
+pub fn clear_marks() {
+    crate::notes::clear_notes();
+    if let Some(tx) = OVERLAY.get() {
+        let _ = tx.send(AnnotateCmd::Clear);
+    }
+}
+
 /// Immediately hides and clears all active on-screen annotations and notes.
 pub fn clear_screen_annotations() -> Result<()> {
     crate::notes::clear_notes();
@@ -188,7 +197,9 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         if visible {
             // What stays until Esc goes at Esc.
             let escaped = expires_at.is_none() && !crate::input::is_synthetic_escape_active() && crate::panel::escape_down();
-            if escaped || expires_at.is_some_and(|exp| Instant::now() >= exp) {
+            // The user went on working.
+            let clicked = drawing.is_none() && crate::panel::left_pressed();
+            if escaped || clicked || expires_at.is_some_and(|exp| Instant::now() >= exp) {
                 active_items.clear();
                 drawing = None;
                 expires_at = None;

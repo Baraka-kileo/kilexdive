@@ -7,6 +7,7 @@ mod commands;
 mod draw_tool;
 mod eyes;
 mod lesson;
+mod spoken;
 mod links;
 mod local;
 mod repeat;

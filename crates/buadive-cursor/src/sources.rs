@@ -1,13 +1,16 @@
 //! Where the lines of an answer come from. Pointing at a line marks its place, if that can be seen now.
-use crate::notes::{clear_notes, show_guide, Guiding, Note, Spot};
+use crate::notes::{clear_notes, show_guide, Guiding, Note, Spot, Touch};
 use crate::placement::Bounds;
 use parking_lot::Mutex;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 struct Sources {
     /// One for each line, in order.
     places: Vec<Option<Spot>>,
     /// The line under the mouse.
     pointed: Option<usize>,
+    /// The mark stays as long as this does.
+    mark: Option<UnboundedReceiver<Touch>>,
 }
 
 static SOURCES: Mutex<Option<Sources>> = Mutex::new(None);
@@ -19,7 +22,7 @@ pub fn set_sources(places: Vec<Option<Bounds>>) {
         // Looking at the places takes a moment, and the answer must not wait for it.
         std::thread::spawn(move || {
             let places = places.into_iter().map(|p| p.and_then(Spot::at)).collect();
-            *SOURCES.lock() = Some(Sources { places, pointed: None });
+            *SOURCES.lock() = Some(Sources { places, pointed: None, mark: None });
         });
     }
 }
@@ -38,8 +41,11 @@ pub(crate) fn hover(lines: &[Bounds]) {
         return;
     }
     match line.and_then(|i| sources.places[i].as_ref()).and_then(Spot::now) {
-        Some(target) => { let _ = show_guide(vec![Note { target, text: String::new(), over: false }], Guiding::default()); }
-        None => clear_notes(),
+        Some(target) => sources.mark = show_guide(vec![Note { target, text: String::new(), over: false }], Guiding::default()).ok(),
+        None => {
+            sources.mark = None;
+            clear_notes();
+        }
     }
 }
 

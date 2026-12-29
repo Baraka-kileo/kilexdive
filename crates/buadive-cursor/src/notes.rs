@@ -39,7 +39,10 @@ const SHORTEST: f32 = 330.;
 const WET: f32 = 6.;
 /// How far up and down a scrolled item is looked for.
 const REACH: f32 = 520.;
-const STAYS: Duration = Duration::from_secs(90);
+/// However long the voice goes on, notes leave after this.
+const MOST_STAY: Duration = Duration::from_secs(45);
+/// Marks go softly, in this time.
+const FADES: f32 = 150.;
 const CHECK: Duration = Duration::from_millis(200);
 /// While a page is scrolling.
 const CHASE: Duration = Duration::from_millis(30);
@@ -87,6 +90,21 @@ enum Command {
     Show(Vec<Note>, bool),
     Guide(Vec<Note>, Guide),
     Clear,
+}
+
+static VOICE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Tells whether the app speaks now. Notes stay until the sentence about them is over.
+pub fn marks_follow_voice(speaking: fn() -> bool) {
+    let _ = VOICE.set(speaking);
+}
+
+/// Whether notes with so many words have done their work: they had the time to be read, and the voice is
+/// over. `silent` is `None` if there was no voice.
+fn is_read(shown: Duration, silent: Option<Duration>, words: usize, over: bool) -> bool {
+    let words = words as u64;
+    let least = if over { (4000 + 700 * words).clamp(8000, 30_000) } else { (1500 + 350 * words).clamp(3500, 16_000) };
+    shown >= MOST_STAY || shown >= Duration::from_millis(least) && silent.is_none_or(|s| s >= Duration::from_millis(400))
 }
 
 static SENDER: OnceLock<mpsc::Sender<Command>> = OnceLock::new();
@@ -158,19 +176,23 @@ fn run(rx: mpsc::Receiver<Command>) {
     let mut checked = Instant::now();
     let mut moved: Option<Instant> = None;
     let mut writing = false;
+    let mut leaving: Vec<(Shown, Instant)> = Vec::new();
+    // Since when all can be read, and when the app last spoke about it.
+    let (mut ready, mut spoke): (Option<Instant>, Option<Instant>) = (None, None);
     loop {
         pump_messages();
         let chasing = moved.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
-        let wait = if writing { 12 } else if !waiting.is_empty() { 1 } else if shown.is_empty() { 150 } else if chasing || guide.is_some() { 15 } else { 50 };
+        let wait = if writing || !leaving.is_empty() || shade.as_ref().is_some_and(|s| s.moving) { 12 } else if !waiting.is_empty() { 1 } else if shown.is_empty() { 150 } else if chasing || guide.is_some() { 15 } else { 50 };
         let mut changed = false;
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Command::Show(notes, append)) => {
                 held = left_pressed();
                 guide = None;
                 if !append {
-                    shown.clear();
+                    leave(&mut leaving, shown.drain(..));
                     waiting.clear();
                 }
+                (ready, spoke) = (None, None);
                 let several = !append && notes.iter().filter(|n| !n.over).count() > 1;
                 waiting.extend(notes.into_iter().enumerate().map(|(i, n)| {
                     let number = (several && !n.over).then_some(i + 1);
@@ -182,7 +204,8 @@ fn run(rx: mpsc::Receiver<Command>) {
             Ok(Command::Guide(notes, new)) => {
                 // Forgets a click from before the marks were there.
                 held = left_pressed();
-                shown.clear();
+                leave(&mut leaving, shown.drain(..));
+                (ready, spoke) = (None, None);
                 waiting = notes.into_iter().enumerate().map(|(i, n)| (n, new.look.numbers.then_some(i + 1), i)).collect();
                 guide = Some(new);
                 screen = None;
@@ -190,15 +213,17 @@ fn run(rx: mpsc::Receiver<Command>) {
             }
             Ok(Command::Clear) => {
                 guide = None;
-                shown.clear();
+                leave(&mut leaving, shown.drain(..));
                 waiting.clear();
                 changed = true;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if (!shown.is_empty() || !waiting.is_empty()) && !crate::input::is_synthetic_escape_active() && escape_down() {
-            shown.clear();
+        let escaped = (!shown.is_empty() || !waiting.is_empty()) && !crate::input::is_synthetic_escape_active() && escape_down();
+        // Whoever wanted the marks is gone: stopped, failed or crashed.
+        if escaped || guide.as_ref().is_some_and(|g| g.tell.is_closed()) {
+            leave(&mut leaving, shown.drain(..));
             waiting.clear();
             guide = None;
             changed = true;
@@ -233,20 +258,17 @@ fn run(rx: mpsc::Receiver<Command>) {
             note.write();
         }
         // Everything but the marked thing goes darker, and stays so from one part to the next.
-        match shown.last().filter(|_| guide.as_ref().is_some_and(|g| g.look.dim)) {
-            Some(lit) => {
-                let (screen, hole, unit) = (lit.screen, lit.item(), lit.layout.unit);
-                if shade.as_ref().is_none_or(|s| s.screen != screen) {
-                    shade = Shade::new(screen);
-                    shown.iter().for_each(|s| s.panel.raise());
-                }
-                if let Some(shade) = &mut shade {
-                    shade.light(hole, unit);
-                }
-            }
-            None if waiting.is_empty() => shade = None,
-            None => {}
+        let dims = guide.as_ref().is_some_and(|g| g.look.dim);
+        let lit = shown.last().filter(|_| dims).map(|lit| (lit.screen, lit.item(), lit.layout.unit));
+        if let Some((screen, hole, unit)) = lit && shade.as_ref().is_none_or(|s| s.screen != screen) {
+            shade = Shade::new(screen, hole, unit);
+            shown.iter().for_each(|s| s.panel.raise());
         }
+        if let Some(s) = &mut shade {
+            let hole = lit.map(|l| l.1).or((dims && !waiting.is_empty()).then_some(s.hole));
+            if !s.frame(hole) { shade = None; }
+        }
+        leaving.retain(|(s, since)| s.fade(*since));
         let pressed = !shown.is_empty() && left_pressed();
         let click = (pressed && !held).then(crate::input::cursor_pos).flatten();
         held = pressed;
@@ -258,8 +280,8 @@ fn run(rx: mpsc::Receiver<Command>) {
                 Some(Touch::On(place)) => {
                     match &guide {
                         Some(g) if g.look.dim => {}
-                        Some(g) if g.look.numbers => shown.clear(),
-                        _ => shown.retain(|s| s.place != place || s.layout.over),
+                        Some(g) if g.look.numbers => leave(&mut leaving, shown.drain(..)),
+                        _ => leave(&mut leaving, shown.extract_if(.., |s| s.place == place && !s.layout.over)),
                     }
                     if let Some(g) = &guide { let _ = g.tell.send(Touch::On(place)); }
                     changed = true;
@@ -276,24 +298,48 @@ fn run(rx: mpsc::Receiver<Command>) {
         let before = shown.len();
         if checked.elapsed() >= if chasing { CHASE } else { CHECK } {
             checked = Instant::now();
-            shown.retain_mut(|s| match s.follow() {
-                Item::Same => true,
+            let gone = shown.extract_if(.., |s| match s.follow() {
+                Item::Same => false,
                 Item::Moved => {
                     moved = Some(Instant::now());
                     changed = true;
-                    true
+                    false
                 }
                 Item::Gone => {
                     if let Some(g) = &guide { let _ = g.tell.send(Touch::Gone(s.place)); }
-                    false
+                    true
                 }
             });
+            leave(&mut leaving, gone);
         }
-        shown.retain(|s| guide.is_some() || s.since.elapsed() < STAYS);
+        if shown.is_empty() || writing || !waiting.is_empty() {
+            ready = None;
+        } else {
+            let since = *ready.get_or_insert_with(Instant::now);
+            if VOICE.get().is_some_and(|speaking| speaking()) { spoke = Some(Instant::now()); }
+            let words: usize = shown.iter().flat_map(|s| &s.layout.lines).map(|l| l.split_whitespace().count()).sum();
+            let over = shown.iter().any(|s| s.layout.over);
+            if words > 0 && is_read(since.elapsed(), spoke.map(|s| s.elapsed()), words, over) {
+                match &guide {
+                    None => leave(&mut leaving, shown.drain(..)),
+                    // The mark waits for the click. Its words have been read.
+                    Some(g) if !g.look.dim => {
+                        let marks: Vec<Shown> = shown.iter().filter_map(Shown::without_words).collect();
+                        if marks.len() == shown.len() { leave(&mut leaving, std::mem::replace(&mut shown, marks)); }
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if changed || shown.len() != before {
             *AREAS.lock() = shown.iter().map(Shown::area).collect();
         }
     }
+}
+
+fn leave(leaving: &mut Vec<(Shown, Instant)>, gone: impl IntoIterator<Item = Shown>) {
+    leaving.extend(gone.into_iter().map(|s| (s, Instant::now())));
 }
 
 /// A mark as a click sees it: its place in the list, its area, its window with the main window of that,
@@ -740,6 +786,26 @@ impl Shown {
         Some(Self { place, window, frame, panel, layout, screen, shift: (0, 0), picture: None, since: Instant::now(), visible: false, written: false, look, doubt: false })
     }
 
+    /// Only its mark, at the same place, ready drawn.
+    fn without_words(&self) -> Option<Self> {
+        let point = middle(self.layout.target);
+        let layout = Layout { lines: Vec::new(), body: self.layout.target, target: self.layout.target, link: (point, point), close: true, ..self.layout };
+        let panel = Panel::new("BUADiveNoteClass", TITLE).ok()?;
+        let look = self.look.as_ref().map(|l| Look { grey: l.grey.clone() });
+        let picture = layout.draw(layout.length());
+        let mut mark = Self { panel, layout, look, picture, visible: false, written: true, ..*self };
+        mark.present();
+        Some(mark)
+    }
+
+    /// One step of going away. False when it is gone.
+    fn fade(&self, since: Instant) -> bool {
+        let left = 1. - since.elapsed().as_secs_f32() * 1000. / FADES;
+        let Some((x, y, pixmap)) = self.picture.as_ref().filter(|_| left > 0. && animations_on()) else { return false };
+        self.panel.present(x + self.shift.0, y + self.shift.1, pixmap, left);
+        true
+    }
+
     fn moved((l, t, r, b): Bounds, (x, y): (i32, i32)) -> Bounds {
         (l + x, t + y, r + x, b + y)
     }
@@ -825,50 +891,86 @@ fn carried(before: Bounds, now: Bounds) -> Option<(i32, i32)> {
     (size(before) == size(now)).then_some((now.0 - before.0, now.1 - before.1))
 }
 
-/// Darkens a screen around one thing.
+/// Darkens a screen around one thing. The light slides from one thing to the next.
 struct Shade {
     panel: Panel,
     screen: Bounds,
+    unit: f32,
+    picture: Pixmap,
+    /// Where the light comes from, where it goes, and where it is.
+    from: Bounds,
     hole: Bounds,
-    picture: Option<Pixmap>,
-    since: Instant,
-    whole: bool,
+    lit: Bounds,
+    turned: Instant,
+    /// How much of the darkness is there, from 0 to 1.
+    level: f32,
+    last: Instant,
+    moving: bool,
 }
 
-/// How dark, out of 255, and how long it takes in milliseconds.
-const DARKER: u8 = 118;
-const DARKENS: f32 = 160.;
+/// How dark, out of 255, and how long it takes and how long the light slides, in milliseconds.
+const DARKER: u8 = 100;
+const DARKENS: f32 = 180.;
+const SLIDES: f32 = 240.;
 
 impl Shade {
-    fn new(screen: Bounds) -> Option<Self> {
+    fn new(screen: Bounds, hole: Bounds, unit: f32) -> Option<Self> {
         let panel = Panel::new("BUADiveShadeClass", TITLE).ok()?;
-        Some(Self { panel, screen, hole: (0, 0, 0, 0), picture: None, since: Instant::now(), whole: false })
+        let picture = darkened(screen, hole, unit)?;
+        panel.present(screen.0, screen.1, &picture, 0.);
+        panel.set_visible(true);
+        let now = Instant::now();
+        Some(Self { panel, screen, unit, picture, from: hole, hole, lit: hole, turned: now, level: 0., last: now, moving: true })
     }
 
-    fn light(&mut self, hole: Bounds, unit: f32) {
-        if self.hole != hole || self.picture.is_none() {
-            self.picture = darkened(self.screen, hole, unit);
-            self.hole = hole;
-        } else if self.whole {
-            return;
+    /// One step towards the light on `hole`, or towards no darkness at all. False when that is reached.
+    fn frame(&mut self, hole: Option<Bounds>) -> bool {
+        let passed = self.last.elapsed().as_secs_f32() * 1000.;
+        self.last = Instant::now();
+        if let Some(hole) = hole.filter(|h| *h != self.hole) {
+            (self.from, self.hole, self.turned) = (self.lit, hole, self.last);
         }
-        let part = if animations_on() { step(self.since.elapsed().as_secs_f32() * 1000., 0., DARKENS) } else { 1. };
-        let Some(picture) = &self.picture else { return };
-        self.panel.present(self.screen.0, self.screen.1, picture, part);
-        if !std::mem::replace(&mut self.whole, part >= 1.) {
-            self.panel.set_visible(true);
+        let way = if animations_on() { step(self.turned.elapsed().as_secs_f32() * 1000., 0., SLIDES) } else { 1. };
+        let change = if animations_on() { passed / DARKENS } else { 1. };
+        let level = (self.level + if hole.is_some() { change } else { -change }).clamp(0., 1.);
+        let lit = between(self.from, self.hole, way);
+        if lit != self.lit {
+            relight(&mut self.picture, self.screen, Some(self.lit), lit, self.unit);
         }
+        if lit != self.lit || level != self.level {
+            self.panel.present(self.screen.0, self.screen.1, &self.picture, level);
+        }
+        (self.lit, self.level) = (lit, level);
+        self.moving = way < 1. || level != if hole.is_some() { 1. } else { 0. };
+        hole.is_some() || level > 0.
     }
+}
+
+fn between(a: Bounds, b: Bounds, part: f32) -> Bounds {
+    let mix = |a: i32, b: i32| a + ((b - a) as f32 * part).round() as i32;
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2), mix(a.3, b.3))
 }
 
 fn darkened(screen: Bounds, hole: Bounds, unit: f32) -> Option<Pixmap> {
     let mut dark = Pixmap::new((screen.2 - screen.0).max(1) as u32, (screen.3 - screen.1).max(1) as u32)?;
     dark.fill(Color::from_rgba8(6, 12, 14, DARKER));
-    let (x, y) = ((hole.0 - screen.0) as f32, (hole.1 - screen.1) as f32);
-    let path = crate::annotate::rounded_rect(x, y, (hole.2 - hole.0) as f32, (hole.3 - hole.1) as f32, 8. * unit)?;
-    let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Paint::default() };
-    dark.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
+    relight(&mut dark, screen, None, hole, unit);
     Some(dark)
+}
+
+/// Darkens the `old` place again and lights another one, without drawing the whole screen.
+fn relight(dark: &mut Pixmap, screen: Bounds, old: Option<Bounds>, hole: Bounds, unit: f32) {
+    let on_it = |b: Bounds| ((b.0 - screen.0) as f32, (b.1 - screen.1) as f32, (b.2 - screen.0) as f32, (b.3 - screen.1) as f32);
+    let mut paint = Paint { blend_mode: tiny_skia::BlendMode::Source, ..Paint::default() };
+    paint.set_color_rgba8(6, 12, 14, DARKER);
+    if let Some(rect) = old.map(on_it).and_then(|(l, t, r, b)| tiny_skia::Rect::from_ltrb(l - 1., t - 1., r + 1., b + 1.)) {
+        dark.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+    let (l, t, r, b) = on_it(hole);
+    if let Some(path) = crate::annotate::rounded_rect(l, t, r - l, b - t, 8. * unit) {
+        let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Paint::default() };
+        dark.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
+    }
 }
 
 /// A place on the screen and what it looked like, to find it again after scrolling.
@@ -1114,6 +1216,59 @@ mod tests {
             put(&mut page, layout.draw(layout.length()).unwrap());
             save(&page, name);
         }
+    }
+
+    #[test]
+    fn the_light_slides_without_a_trace() {
+        let (a, b) = ((100, 100, 300, 200), (500, 300, 640, 420));
+        let mut dark = darkened((0, 0, W, H), a, 1.).unwrap();
+        let mut lit = a;
+        for i in 1..=10 {
+            let next = between(a, b, i as f32 / 10.);
+            relight(&mut dark, (0, 0, W, H), Some(lit), next, 1.);
+            lit = next;
+        }
+        assert_eq!(lit, b);
+        assert!(dark.data() == darkened((0, 0, W, H), b, 1.).unwrap().data());
+    }
+
+    #[test]
+    fn notes_leave_once_they_were_read_or_spoken() {
+        let s = Duration::from_secs;
+        assert!(!is_read(s(3), None, 4, false) && is_read(s(4), None, 4, false));
+        assert!(!is_read(s(9), None, 40, false) && is_read(s(16), None, 400, false), "never for long");
+        assert!(!is_read(s(20), Some(s(0)), 4, false), "the voice still speaks about it");
+        assert!(is_read(s(20), Some(s(1)), 4, false));
+        assert!(is_read(MOST_STAY, Some(s(0)), 4, false), "a voice without an end keeps nothing");
+        assert!(!is_read(s(7), None, 2, true) && is_read(s(30), None, 200, true));
+    }
+
+    /// The real thing on a real screen: nothing stays behind.
+    #[test]
+    #[cfg(windows)]
+    fn marks_always_leave() {
+        let until = |there: bool, limit: u64| {
+            let start = Instant::now();
+            while areas().is_empty() == there {
+                assert!(start.elapsed() < Duration::from_secs(limit), "marks on the screen: {}", !there);
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        };
+        let note = |text: &str| vec![Note { target: (200, 200, 320, 240), text: text.into(), over: false }];
+        // The lesson ends in any way, also by a crash.
+        let lesson = show_guide(note("Click this one"), Guiding { dim: true, ..Guiding::default() }).unwrap();
+        until(true, 20);
+        drop(lesson);
+        until(false, 2);
+        // A new request or "stop".
+        show_notes(note("Here it is"), false).unwrap();
+        until(true, 20);
+        clear_notes();
+        until(false, 2);
+        // Nobody does anything.
+        show_notes(note("Here it is"), false).unwrap();
+        until(true, 20);
+        until(false, 10);
     }
 
     #[test]

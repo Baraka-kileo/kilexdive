@@ -164,6 +164,7 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
+        buadive_cursor::marks_follow_voice(buadive_voice::is_speaking);
         Self {
             uia,
             cursor,
@@ -1699,7 +1700,7 @@ impl ToolExecutor {
                 let append = args.get("append").and_then(|v| v.as_bool()) == Some(true) && notes.iter().all(|n| n.over);
                 let count = show_notes(notes, append)?;
                 let result = format!("Wrote {count} note(s) on screen");
-                output = format!("Wrote {count} note(s) beside their items. They stay until Esc or the item moves.");
+                output = format!("Wrote {count} note(s) beside their items. They leave by themselves once they are read.");
                 if !missing.is_empty() {
                     output += &format!(" Not on screen, so not noted: {}. Do not claim to have shown these.", missing.join(", "));
                 }
@@ -1707,10 +1708,10 @@ impl ToolExecutor {
             }
 
             "annotate_screen" | "highlight" => {
+                // Nothing stays for good: a highlight cannot follow its item.
                 let stay = args.get("stay").and_then(|v| v.as_bool()) == Some(true);
-                let duration_ms = if stay { 0 } else {
-                    args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(9000)
-                };
+                let duration_ms = args.get("duration_ms").and_then(|v| v.as_u64()).filter(|ms| *ms > 0)
+                    .unwrap_or(if stay { 20_000 } else { 9000 }).min(20_000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
                 let anchor = items.first().and_then(|item| match item {
@@ -1723,15 +1724,7 @@ impl ToolExecutor {
                 cue(anchor, "", false)?;
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
-                output = if duration_ms == 0 {
-                    format!("Drew {} click-through annotation(s) on screen. They stay until Esc or the next drawing.", count)
-                } else {
-                    format!(
-                        "Drew {} click-through annotation(s) on screen (auto-fades in {}s).",
-                        count,
-                        (duration_ms + 500) / 1000
-                    )
-                };
+                output = format!("Drew {count} click-through annotation(s) on screen (auto-fades in {}s).", (duration_ms + 500) / 1000);
             }
 
             "draw" => {

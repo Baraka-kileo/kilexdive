@@ -568,8 +568,10 @@ impl AgentHarness {
         };
         // Notes about the last job would only be in the way of another one.
         if new_job {
-            buadive_cursor::clear_notes();
+            buadive_cursor::clear_marks();
         }
+        // Stopped, failed or crashed: no mark of this job stays.
+        let mut marks = crate::lesson::Marks::default();
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
             .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
@@ -926,7 +928,7 @@ impl AgentHarness {
                         log("Dropped a request without anything to do", &input.text);
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_notes();
+                        buadive_cursor::clear_marks();
                     }
                     Change::Interrupt(next) => {
                         log("Paused task", &input.text);
@@ -948,7 +950,7 @@ impl AgentHarness {
                         }
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_notes();
+                        buadive_cursor::clear_marks();
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
@@ -958,7 +960,7 @@ impl AgentHarness {
                             task_record.remember_words(&input);
                         } else {
                             task_record.start_job(&input);
-                            buadive_cursor::clear_notes();
+                            buadive_cursor::clear_marks();
                         }
                     }
                 }
@@ -1885,7 +1887,7 @@ impl AgentHarness {
                 answered = answered.max(agenda::finished_requests(&input.text).len());
             }
             if std::mem::take(&mut question_goes_on) {
-                buadive_cursor::clear_notes();
+                buadive_cursor::clear_marks();
                 recovery_note = "The user went on with their question. Notes written for its first half were removed. Give one answer to the whole question.".into();
             }
 
@@ -4360,6 +4362,9 @@ impl AgentHarness {
             m.verification_state = verification_state;
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
+        // They leave by themselves once they are read. A drawing the user asked for outlives a failure.
+        marks.may_stay = !self.hub.is_cancelled();
+        if !final_success { buadive_cursor::clear_marks(); }
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -4617,7 +4622,7 @@ impl AgentHarness {
                 }
                 if agenda::is_discard(&ev.text) {
                     task.start_job(ev);
-                    buadive_cursor::clear_notes();
+                    buadive_cursor::clear_marks();
                 } else {
                     task.remember_words(ev);
                 }
