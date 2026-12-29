@@ -36,3 +36,14 @@ The next request then read 87 new tokens and reused 12,167.
 ## Studied, not measured here
 browser-use, Anthropic and Manus advice: keep old text unchanged so that it is reused at a discount,
 pictures only when needed, summarise only near the limit of the conversation.
+
+## Other AIs, only what changed (made-up 10-step job)
+
+| | right | new tokens | seconds |
+|---|---|---|---|
+| OpenCode Big Pickle, everything, 3 runs | 28/30 | 68,530 | 170 |
+| OpenCode Big Pickle, changes, 3 runs | 28/30 | 24,685 | 174 |
+| OpenCode DeepSeek Flash, everything | 9/10 | 23,397 | 26.5 |
+| OpenCode DeepSeek Flash, changes | 9/10 | 15,236 | 28.1 |
+
+Not proven live: ChatGPT (the account was at its limit), Antigravity, Cursor, Kiro, Grok and API keys.
