@@ -644,12 +644,12 @@ const MOST_ROWS: i32 = 110;
 const SAME: i32 = 12;
 
 /// A narrow grey picture of an area.
-struct Look {
+pub(crate) struct Look {
     grey: Vec<i32>,
 }
 
 impl Look {
-    fn at((l, t, r, b): Bounds) -> Option<Self> {
+    pub(crate) fn at((l, t, r, b): Bounds) -> Option<Self> {
         let rows = (b - t).clamp(1, MOST_ROWS);
         let bgra = capture_without(Some(TITLE), (l, t, r - l, rows), ACROSS as i32, rows).ok()?;
         Some(Self::from(&bgra))
@@ -657,6 +657,11 @@ impl Look {
 
     fn from(bgra: &[u8]) -> Self {
         Self { grey: bgra.chunks_exact(4).map(|p| (i32::from(p[0]) + 6 * i32::from(p[1]) + 3 * i32::from(p[2])) / 10).collect() }
+    }
+
+    /// Whether the same thing is still there.
+    pub(crate) fn same(&self, now: &Look) -> bool {
+        self.difference(now, 0) <= SAME
     }
 
     /// Average difference from the part of `other` that starts at `row`.

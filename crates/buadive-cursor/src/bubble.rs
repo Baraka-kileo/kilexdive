@@ -44,7 +44,9 @@ const LABEL_PAD: f32 = 14.;
 const BETWEEN: f32 = 7.;
 const ABOVE_BUTTONS: f32 = 10.;
 const ENTER: f32 = 0.12;
-const LEAVE: f32 = 0.1;
+const LEAVE: f32 = 0.12;
+/// How often it looks whether its thing is still there.
+const CHECK: Duration = Duration::from_millis(350);
 /// A press right after it appeared was meant for what was there before.
 const SETTLE: Duration = Duration::from_millis(250);
 
@@ -54,6 +56,10 @@ enum Message {
     /// The last part: it asks for permission, so our own clicks may not press it.
     Show(u64, Bubble, bool),
     Hide(u64),
+    /// From now on it stays this long.
+    Time(u64, Duration),
+    /// Hides everything but a request for permission.
+    Clear,
 }
 
 #[derive(Default)]
@@ -94,6 +100,21 @@ pub fn hide_bubble(id: u64) {
     }
 }
 
+/// Lets it stay this much longer, counted from now, such as while its text is read aloud.
+pub fn time_bubble(id: u64, stay: Duration) {
+    if bubble_open(id) {
+        send(Message::Time(id, stay));
+    }
+}
+
+/// Hides every bubble, at "Stop" and when the user asks for something new. A request for permission has
+/// its own end.
+pub fn clear_bubbles() {
+    if !STATE.lock().open.is_empty() {
+        send(Message::Clear);
+    }
+}
+
 /// The label of the button the user pressed, once.
 pub fn bubble_answer(id: u64) -> Option<String> {
     STATE.lock().answer.take_if(|(of, _)| *of == id).map(|(_, label)| label)
@@ -130,6 +151,7 @@ pub fn bubble_time(text: &str) -> Duration {
 /// Shows an answer in a bubble if it is short, else on the card at the side. Never both.
 pub fn show_answer(text: &str, near: Near) -> Option<u64> {
     if !fits_bubble(text) {
+        clear_bubbles();
         crate::show_caption(text, crate::reading_time(text));
         return None;
     }
@@ -375,7 +397,10 @@ struct Open {
     ticked: Instant,
     over: Option<usize>,
     guarded: bool,
-    leaving: Option<Instant>,
+    /// Since when it fades, and how visible it was then.
+    leaving: Option<(Instant, f32)>,
+    /// What it is about: where, how that looked, when it was last seen, and whether it was missing then.
+    thing: Option<(Bounds, crate::notes::Look, Instant, bool)>,
     drawn: bool,
 }
 
@@ -400,8 +425,10 @@ impl Open {
         let _ = take_click();
         let now = Instant::now();
         let labels = bubble.buttons.iter().filter(|l| !l.trim().is_empty()).cloned().collect();
+        let thing = Some(scene.aim).filter(|_| scene.thing && !guarded)
+            .and_then(|at| Some((at, crate::notes::Look::at(at)?, now, false)));
         let mut open = Self {
-            id, look, labels, body, keys, picture, at: (x, y, x + size.0, y + size.1), unit, scale, density,
+            id, look, labels, thing, body, keys, picture, at: (x, y, x + size.0, y + size.1), unit, scale, density,
             left: bubble.stay, since: now, ticked: now, over: None, guarded, leaving: None, drawn: false,
         };
         open.present();
@@ -415,8 +442,8 @@ impl Open {
     }
 
     fn opacity(&self) -> f32 {
-        if let Some(at) = self.leaving {
-            return (1. - at.elapsed().as_secs_f32() / LEAVE).clamp(0., 1.);
+        if let Some((at, from)) = self.leaving {
+            return from * (1. - at.elapsed().as_secs_f32() / LEAVE).clamp(0., 1.);
         }
         // The first frame can be read already.
         if animations_on() { (0.45 + 0.55 * self.since.elapsed().as_secs_f32() / ENTER).min(1.) } else { 1. }
@@ -445,6 +472,31 @@ impl Open {
         Duration::from_millis(if self.leaving.is_some() || !self.drawn { 12 } else if self.over.is_some() { 16 } else { 40 })
     }
 
+    fn leave(&mut self) {
+        if self.leaving.is_none() {
+            self.leaving = Some((Instant::now(), self.opacity()));
+            STATE.lock().area = None;
+        }
+    }
+
+    /// Permission was given or refused, so nothing may stand in the way of the next click.
+    fn has_left(&self) -> bool {
+        self.leaving.is_some_and(|(at, _)| self.guarded || !animations_on() || at.elapsed().as_secs_f32() >= LEAVE)
+    }
+
+    /// Whether its thing scrolled, moved or closed, twice in a row so that a flicker does not count.
+    fn alone(&mut self, mouse: Option<(i32, i32)>) -> bool {
+        let Some((at, look, seen, missing)) = &mut self.thing else { return false };
+        // Things often light up under the mouse.
+        let under = mouse.is_some_and(|(x, y)| x >= at.0 && x < at.2 && y >= at.1 && y < at.3);
+        if seen.elapsed() < CHECK || under {
+            return false;
+        }
+        *seen = Instant::now();
+        let gone = crate::notes::Look::at(*at).is_some_and(|now| !look.same(&now));
+        std::mem::replace(missing, gone) && gone
+    }
+
     /// Returns the button that was pressed, or `Some(None)` when it is time to go.
     fn tick(&mut self) -> Option<Option<usize>> {
         let passed = self.ticked.elapsed();
@@ -459,6 +511,9 @@ impl Open {
             return Some(pressed);
         }
         if !crate::input::is_synthetic_escape_active() && escape_down() {
+            return Some(None);
+        }
+        if self.alone(mouse) {
             return Some(None);
         }
         // Nobody has to hurry while the mouse is on it.
@@ -492,8 +547,8 @@ fn closed(id: u64, answer: Option<String>) {
 
 fn run(rx: mpsc::Receiver<Message>) {
     let mut open: Option<Open> = None;
-    // Came while permission was asked.
-    let mut next: Option<(u64, Bubble)> = None;
+    // Comes when the one before has faded, or when permission was given. There are never two at once.
+    let mut next: Option<(u64, Bubble, bool)> = None;
     loop {
         let message = match &open {
             // Nothing is shown and there is no window, so this thread sleeps.
@@ -508,50 +563,57 @@ fn run(rx: mpsc::Receiver<Message>) {
             },
         };
         pump_messages();
-        let mut gone = false;
+        // Which of them goes: the one on the screen, and the one that waits.
+        let asks = |o: &Open| o.guarded && o.leaving.is_none();
+        let (mut now, mut waiting) = (false, false);
+        let mut new = None;
         match message {
             Some(Message::Show(id, bubble, guarded)) => {
-                if !guarded && open.as_ref().is_some_and(|o| o.guarded && o.leaving.is_none()) {
-                    if let Some((old, _)) = next.replace((id, bubble)) {
-                        closed(old, None);
-                    }
-                    continue;
-                }
-                put(&mut open, id, &bubble, guarded);
-                continue;
+                now = guarded || !open.as_ref().is_some_and(asks);
+                waiting = guarded || !next.as_ref().is_some_and(|n| n.2);
+                new = Some((id, bubble, guarded));
             }
             Some(Message::Hide(id)) => {
-                if next.as_ref().is_some_and(|n| n.0 == id) {
-                    next = None;
-                    closed(id, None);
-                }
-                if open.as_ref().is_some_and(|o| o.id == id && o.leaving.is_none()) {
-                    gone = true;
-                    closed(id, None);
+                now = open.as_ref().is_some_and(|o| o.id == id);
+                waiting = next.as_ref().is_some_and(|n| n.0 == id);
+            }
+            Some(Message::Clear) => {
+                now = !open.as_ref().is_some_and(asks);
+                waiting = !next.as_ref().is_some_and(|n| n.2);
+            }
+            Some(Message::Time(id, stay)) => {
+                if let Some(o) = open.as_mut().filter(|o| o.id == id) {
+                    o.left = Some(stay);
+                } else if let Some(n) = next.as_mut().filter(|n| n.0 == id) {
+                    n.1.stay = Some(stay);
                 }
             }
             None => {}
         }
-        let Some(o) = &mut open else { continue };
-        if o.leaving.is_none() && !gone && let Some(pressed) = o.tick() {
-            gone = true;
-            closed(o.id, pressed.map(|b| o.labels[b].clone()));
+        if waiting && let Some((id, ..)) = next.take() {
+            closed(id, None);
         }
-        if gone {
-            o.leaving = Some(Instant::now());
-            STATE.lock().area = None;
+        if let Some(new) = new {
+            if next.is_none() { next = Some(new) } else { closed(new.0, None) }
         }
-        // Permission was given or refused, so nothing may stand in the way of the next click.
-        let over = o.leaving.is_some_and(|at| o.guarded || !animations_on() || at.elapsed().as_secs_f32() >= LEAVE);
-        if !over {
-            if o.leaving.is_some() {
-                o.present();
+        if let Some(o) = &mut open {
+            if o.leaving.is_none() {
+                let pressed = if now { Some(None) } else { o.tick() };
+                if let Some(pressed) = pressed {
+                    o.leave();
+                    closed(o.id, pressed.map(|b| o.labels[b].clone()));
+                }
             }
-            continue;
+            if !o.has_left() {
+                if o.leaving.is_some() {
+                    o.present();
+                }
+                continue;
+            }
+            drop_open(&mut open);
         }
-        drop_open(&mut open);
-        if let Some((id, bubble)) = next.take() {
-            put(&mut open, id, &bubble, false);
+        if let Some((id, bubble, guarded)) = next.take() {
+            put(&mut open, id, &bubble, guarded);
         }
     }
 }
@@ -764,7 +826,20 @@ mod tests {
         assert!(until(&|| !bubble_open(other)) && until(&|| bubble_area().is_none()), "it goes by itself");
         let (one, two) = (show_bubble(ask()), show_bubble(ask()));
         assert!(until(&|| !bubble_open(one)) && bubble_open(two));
-        hide_bubble(two);
+        // Longer because it is read aloud, and then shorter because that ended.
+        time_bubble(two, Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bubble_open(two));
+        time_bubble(two, Duration::from_millis(50));
+        assert!(until(&|| !bubble_open(two)) && until(&|| bubble_area().is_none()));
+        // "Stop" leaves nothing behind but the request for permission, which ends by itself.
+        let (asked, two) = (show_guarded_bubble(ask()), show_bubble(ask()));
+        clear_bubbles();
+        assert!(until(&|| !bubble_open(two)) && bubble_open(asked));
+        hide_bubble(asked);
+        assert!(until(&|| crate::confirm_dialog_hwnd() == 0 && !bubble_open(asked)));
+        let two = show_bubble(ask());
+        clear_bubbles();
         assert!(until(&|| bubble_area().is_none() && !bubble_open(two)));
     }
 }

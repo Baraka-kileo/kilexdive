@@ -27,8 +27,8 @@ pub mod typography;
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{
-    bubble_answer, bubble_area, bubble_open, bubble_time, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
-    show_guarded_bubble, Bubble, Near,
+    bubble_answer, bubble_area, bubble_open, bubble_time, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
+    show_guarded_bubble, time_bubble, Bubble, Near,
 };
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{

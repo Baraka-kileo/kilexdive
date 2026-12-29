@@ -517,7 +517,7 @@ fn tick_notch_animation(hwnd: Window) {
             } else {
                 idle > DOZE + Duration::from_secs(3)
             };
-            if quiet && !buadive_voice::is_speaking() {
+            if quiet && !buadive_voice::is_speaking() && !st.answers.is_aloud() {
                 ensure_timer(hwnd, st, false);
             }
         }

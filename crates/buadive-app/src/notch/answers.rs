@@ -7,6 +7,10 @@ use buadive_cursor::{bubble_answer, bubble_open, fits_bubble, hide_bubble, show_
 const UNDO_TIME: Duration = Duration::from_secs(7);
 /// A question with more letters gets its explanation on the card.
 const LONG_QUESTION: usize = 320;
+/// A question that nobody answers leaves after this time. Its answer can still be spoken.
+const WAITING: Duration = Duration::from_secs(180);
+/// The most time that a text is read aloud, in case the end is missed.
+const ALOUD: Duration = Duration::from_secs(120);
 
 /// What was shown last.
 #[derive(Default)]
@@ -18,6 +22,35 @@ pub(super) struct Answers {
     drafted: usize,
     /// The bubble with this reply, and whether it has buttons that wait for the user.
     bubble: Option<(u64, bool)>,
+    /// When it appeared, and whether the voice is reading it now.
+    since: Option<Instant>,
+    aloud: bool,
+    /// Changes with every "Stop".
+    epoch: u64,
+}
+
+impl Answers {
+    /// The end of the voice still has to be noticed.
+    pub(super) fn is_aloud(&self) -> bool {
+        self.aloud
+    }
+
+    /// The bubble stays while it is read aloud, and goes with the voice.
+    fn follow_voice(&mut self) {
+        let speaking = buadive_voice::is_speaking();
+        if speaking == self.aloud {
+            return;
+        }
+        self.aloud = speaking;
+        let Some((id, false)) = self.bubble else { return };
+        let shown = self.since.map_or(Duration::ZERO, |at| at.elapsed());
+        buadive_cursor::time_bubble(id, if speaking { ALOUD } else { after_voice(shown) });
+    }
+}
+
+/// What is left for the eyes when the voice ends. A single word is said faster than it is found.
+fn after_voice(shown: Duration) -> Duration {
+    Duration::from_millis(2500).saturating_sub(shown).max(Duration::from_millis(500))
 }
 
 /// Whether this reply is shown on the screen, so that the notch does not say it again.
@@ -30,6 +63,17 @@ pub(super) fn belongs_on_screen(live: &LiveStatus) -> bool {
 pub(super) fn update(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     take_answer(st);
+    let epoch = st.shared.hub.cancel_epoch();
+    if epoch != st.answers.epoch {
+        st.answers.epoch = epoch;
+        st.answers.bubble = None;
+        if st.answers.reply.is_some() {
+            st.dismissed_output_at = st.answers.reply;
+        }
+        buadive_cursor::clear_bubbles();
+        buadive_cursor::clear_caption();
+    }
+    st.answers.follow_voice();
     let on = st.shared.config.read().shows_answers_on_screen();
     let now = &mut st.answers;
     let draft = live.draft_text.trim();
@@ -57,10 +101,11 @@ pub(super) fn update(st: &mut NotchWindowState) {
         if had_card { buadive_cursor::clear_caption(); }
         return;
     }
-    if let Some((old, _)) = now.bubble.take() {
-        hide_bubble(old);
-    }
+    now.bubble = None;
+    now.since = new.map(|_| Instant::now());
     if new.is_none() {
+        // A new request started.
+        buadive_cursor::clear_bubbles();
         buadive_cursor::clear_caption();
         return;
     }
@@ -73,7 +118,7 @@ pub(super) fn update(st: &mut NotchWindowState) {
             Some(before) => buadive_cursor::show_caption(before, buadive_cursor::reading_time(before)),
             None => buadive_cursor::clear_caption(),
         }
-        with_buttons(if on { question } else { text }.to_owned(), Near::Mouse, live.question.clone(), None)
+        with_buttons(if on { question } else { text }.to_owned(), Near::Mouse, live.question.clone(), Some(WAITING))
     } else if live.undo {
         let short = on && fits_bubble(text);
         if on && !short {
@@ -85,6 +130,7 @@ pub(super) fn update(st: &mut NotchWindowState) {
     } else if on && belongs_on_screen(&live) {
         buadive_cursor::show_answer(text, near).map(|id| (id, false))
     } else {
+        buadive_cursor::clear_bubbles();
         buadive_cursor::clear_caption();
         None
     };
@@ -135,6 +181,12 @@ mod tests {
         assert!(before.unwrap().ends_with("before noon."));
         let one = "and ".repeat(100) + "?";
         assert_eq!(split_question(&one), (None, one.as_str()));
+    }
+
+    #[test]
+    fn it_goes_with_the_voice_but_can_be_read() {
+        assert_eq!(after_voice(Duration::from_secs(9)), Duration::from_millis(500));
+        assert_eq!(after_voice(Duration::from_secs(1)), Duration::from_millis(1500));
     }
 
     #[test]
