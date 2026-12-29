@@ -1,16 +1,16 @@
 //! Short notes written beside things on the screen, one after another, each with an arrow to its item.
 //! The caller only says which item and which words. This finds the space, draws, follows the items when
 //! the page scrolls, and tidies up.
-use crate::panel::{animations_on, escape_down, left_pressed, monitor_at, pump_messages, unit_at, Panel};
+use crate::panel::{animations_on, escape_down, left_pressed, monitor_at, pump_messages, unit_at, window_at, window_place, Panel};
 use crate::placement::{block, link, Bounds, ScreenMap, CELL, NOTCH};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_text, draw_text_at, fit, inter, measure_text};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 const TITLE: &str = "BUA Dive Note";
@@ -26,6 +26,8 @@ const LINE: f32 = 20.;
 const WIDTH: f32 = 220.;
 const MAX_LINES: usize = 5;
 const PAD: (f32, f32) = (12., 9.);
+/// The round number on the corner of a mark.
+const BADGE: f32 = 26.;
 /// Space around an item, inside its outline.
 const RING: f32 = 5.;
 /// An item this close to its note needs no arrow.
@@ -53,8 +55,37 @@ pub struct Note {
     pub over: bool,
 }
 
+/// What the user did with the marks of `show_guide`, which count from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    /// Clicked the marked thing itself. The app got the click as always.
+    On(usize),
+    /// Clicked something else in the same window.
+    Off,
+    /// The thing is no longer there, or has no place on the screen.
+    Gone(usize),
+}
+
+/// How the marks of `show_guide` look and behave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Guiding {
+    /// Everything else on that screen goes a little darker, and a click on the mark leaves it there.
+    pub dim: bool,
+    /// A number on the corner of each mark. A click on one takes all away.
+    pub numbers: bool,
+    /// The thing changes its looks by itself, like a video, so that does not mean it is gone.
+    pub lively: bool,
+}
+
+/// Marks that somebody waits for.
+struct Guide {
+    tell: UnboundedSender<Touch>,
+    look: Guiding,
+}
+
 enum Command {
     Show(Vec<Note>, bool),
+    Guide(Vec<Note>, Guide),
     Clear,
 }
 
@@ -80,6 +111,23 @@ pub fn show_notes(mut notes: Vec<Note>, append: bool) -> Result<usize> {
         return Err(anyhow!("A note needs a visible item and a few words"));
     }
     let count = notes.len();
+    send(Command::Show(notes, append))?;
+    Ok(count)
+}
+
+/// Marks for teaching, in place of all others. A note without words is only a mark. The
+/// marks stay until the next ones. Tells what the user does with them.
+pub fn show_guide(mut notes: Vec<Note>, look: Guiding) -> Result<UnboundedReceiver<Touch>> {
+    notes.truncate(MAX_NOTES);
+    if notes.is_empty() {
+        return Err(anyhow!("There is nothing to mark"));
+    }
+    let (tell, touches) = unbounded_channel();
+    send(Command::Guide(notes, Guide { tell, look }))?;
+    Ok(touches)
+}
+
+fn send(command: Command) -> Result<()> {
     if SENDER.get().is_none() {
         let (tx, rx) = mpsc::channel();
         if SENDER.set(tx).is_ok() {
@@ -88,9 +136,8 @@ pub fn show_notes(mut notes: Vec<Note>, append: bool) -> Result<usize> {
     }
     SENDER
         .get()
-        .and_then(|tx| tx.send(Command::Show(notes, append)).ok())
-        .ok_or_else(|| anyhow!("Notes could not start"))?;
-    Ok(count)
+        .and_then(|tx| tx.send(command).ok())
+        .ok_or_else(|| anyhow!("Notes could not start"))
 }
 
 pub fn clear_notes() {
@@ -101,8 +148,12 @@ pub fn clear_notes() {
 
 fn run(rx: mpsc::Receiver<Command>) {
     let mut shown: Vec<Shown> = Vec::new();
-    // Notes to write, with their number if there are several.
-    let mut waiting: VecDeque<(Note, Option<usize>)> = VecDeque::new();
+    // Notes to write, with their number if there are several, and their place among the marks.
+    let mut waiting: VecDeque<(Note, Option<usize>, usize)> = VecDeque::new();
+    let mut guide: Option<Guide> = None;
+    let mut shade: Option<Shade> = None;
+    // The button was down at the last look, so it is not a new click.
+    let mut held = false;
     let mut screen: Option<Screen> = None;
     let mut checked = Instant::now();
     let mut moved: Option<Instant> = None;
@@ -110,10 +161,12 @@ fn run(rx: mpsc::Receiver<Command>) {
     loop {
         pump_messages();
         let chasing = moved.is_some_and(|at| at.elapsed() < Duration::from_millis(500));
-        let wait = if writing { 12 } else if !waiting.is_empty() { 1 } else if shown.is_empty() { 150 } else if chasing { 15 } else { 50 };
+        let wait = if writing { 12 } else if !waiting.is_empty() { 1 } else if shown.is_empty() { 150 } else if chasing || guide.is_some() { 15 } else { 50 };
         let mut changed = false;
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(Command::Show(notes, append)) => {
+                held = left_pressed();
+                guide = None;
                 if !append {
                     shown.clear();
                     waiting.clear();
@@ -121,12 +174,22 @@ fn run(rx: mpsc::Receiver<Command>) {
                 let several = !append && notes.iter().filter(|n| !n.over).count() > 1;
                 waiting.extend(notes.into_iter().enumerate().map(|(i, n)| {
                     let number = (several && !n.over).then_some(i + 1);
-                    (n, number)
+                    (n, number, i)
                 }));
                 screen = None;
                 changed = true;
             }
+            Ok(Command::Guide(notes, new)) => {
+                // Forgets a click from before the marks were there.
+                held = left_pressed();
+                shown.clear();
+                waiting = notes.into_iter().enumerate().map(|(i, n)| (n, new.look.numbers.then_some(i + 1), i)).collect();
+                guide = Some(new);
+                screen = None;
+                changed = true;
+            }
             Ok(Command::Clear) => {
+                guide = None;
                 shown.clear();
                 waiting.clear();
                 changed = true;
@@ -137,9 +200,10 @@ fn run(rx: mpsc::Receiver<Command>) {
         if (!shown.is_empty() || !waiting.is_empty()) && !crate::input::is_synthetic_escape_active() && escape_down() {
             shown.clear();
             waiting.clear();
+            guide = None;
             changed = true;
         }
-        if shown.iter().all(|s| s.written) && let Some((note, number)) = waiting.pop_front() {
+        if shown.iter().all(|s| s.written) && let Some((note, number, place)) = waiting.pop_front() {
             while !note.over && shown.iter().filter(|s| !s.layout.over).count() >= MAX_NOTES {
                 if let Some(oldest) = shown.iter().position(|s| !s.layout.over) {
                     shown.remove(oldest);
@@ -150,25 +214,59 @@ fn run(rx: mpsc::Receiver<Command>) {
                 screen = Screen::look(x, y);
             }
             let others: Vec<Bounds> = shown.iter().flat_map(|s| [s.area(), s.item()]).collect();
-            if let Some(screen) = &screen
-                && let Some(layout) = Layout::new(&note, number, screen, &others)
-                && let Some(new) = Shown::new(layout, screen.bounds)
-            {
-                shown.push(new);
-                changed = true;
+            let new = screen.as_ref().and_then(|screen| {
+                Shown::new(Layout::new(&note, number, screen, &others)?, screen.bounds, place)
+            });
+            match (new, &guide) {
+                (Some(mut new), _) => {
+                    if guide.as_ref().is_some_and(|g| g.look.lively) { new.look = None; }
+                    shown.push(new);
+                    changed = true;
+                }
+                (None, Some(guide)) => {
+                    let _ = guide.tell.send(Touch::Gone(place));
+                }
+                _ => {}
             }
         }
         for note in shown.iter_mut().filter(|s| !s.written) {
             note.write();
         }
-        // A note has done its work once the user clicked what it points at.
-        if !shown.is_empty() && left_pressed()
-            && let Some((x, y)) = crate::input::cursor_pos()
-            && let Some(hit) = shown.iter().position(|s| s.written && !s.layout.over && inside(s.item(), x, y))
-        {
-            shown.remove(hit);
-            CLICKS.fetch_add(1, Ordering::Relaxed);
-            changed = true;
+        // Everything but the marked thing goes darker, and stays so from one part to the next.
+        match shown.last().filter(|_| guide.as_ref().is_some_and(|g| g.look.dim)) {
+            Some(lit) => {
+                let (screen, hole, unit) = (lit.screen, lit.item(), lit.layout.unit);
+                if shade.as_ref().is_none_or(|s| s.screen != screen) {
+                    shade = Shade::new(screen);
+                    shown.iter().for_each(|s| s.panel.raise());
+                }
+                if let Some(shade) = &mut shade {
+                    shade.light(hole, unit);
+                }
+            }
+            None if waiting.is_empty() => shade = None,
+            None => {}
+        }
+        let pressed = !shown.is_empty() && left_pressed();
+        let click = (pressed && !held).then(crate::input::cursor_pos).flatten();
+        held = pressed;
+        if let Some(at) = click {
+            let under = window_at(at.0, at.1).map(|w| w.1);
+            let marks: Vec<Marked> = shown.iter().filter(|s| !s.layout.over).map(Shown::marked).collect();
+            match judge(at, under, &marks) {
+                // A note has done its work once the user clicked what it points at.
+                Some(Touch::On(place)) => {
+                    match &guide {
+                        Some(g) if g.look.dim => {}
+                        Some(g) if g.look.numbers => shown.clear(),
+                        _ => shown.retain(|s| s.place != place || s.layout.over),
+                    }
+                    if let Some(g) = &guide { let _ = g.tell.send(Touch::On(place)); }
+                    changed = true;
+                }
+                Some(other) => if let Some(g) = &guide { let _ = g.tell.send(other); },
+                None => {}
+            }
         }
         let now_writing = shown.iter().any(|s| !s.written);
         if writing && !now_writing && waiting.is_empty() {
@@ -185,33 +283,34 @@ fn run(rx: mpsc::Receiver<Command>) {
                     changed = true;
                     true
                 }
-                Item::Gone => false,
+                Item::Gone => {
+                    if let Some(g) = &guide { let _ = g.tell.send(Touch::Gone(s.place)); }
+                    false
+                }
             });
         }
-        shown.retain(|s| s.since.elapsed() < STAYS);
+        shown.retain(|s| guide.is_some() || s.since.elapsed() < STAYS);
         if changed || shown.len() != before {
             *AREAS.lock() = shown.iter().map(Shown::area).collect();
         }
     }
 }
 
-/// Clicks by the user on items that have a note.
-static CLICKS: AtomicU64 = AtomicU64::new(0);
+/// A mark as a click sees it: its place in the list, its area, its window with the main window of that,
+/// and whether the window is still there.
+type Marked = (usize, Bounds, Option<isize>, bool);
 
-/// Waits until the user clicks an item that has a note, for "let me do it, guide me". False if time
-/// ran out or the job was stopped.
-pub fn wait_for_note_click(most: Duration, stopped: impl Fn() -> bool) -> bool {
-    let (before, start) = (CLICKS.load(Ordering::Relaxed), Instant::now());
-    while start.elapsed() < most {
-        if CLICKS.load(Ordering::Relaxed) != before {
-            return true;
-        }
-        if stopped() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(40));
+/// What a click at `at` means. `under` is the main window there. Clicks in other windows mean nothing.
+fn judge(at: (i32, i32), under: Option<isize>, marks: &[Marked]) -> Option<Touch> {
+    let same = |own: Option<isize>| own.is_some() && own == under;
+    // The click itself may have closed the window already.
+    let hit = marks.iter().find(|(_, area, own, there)| {
+        inside(*area, at.0, at.1) && (same(*own) || own.is_none() || under.is_none() || !there)
+    });
+    match hit {
+        Some(mark) => Some(Touch::On(mark.0)),
+        None => marks.iter().any(|m| same(m.2)).then_some(Touch::Off),
     }
-    false
 }
 
 fn middle((l, t, r, b): Bounds) -> (i32, i32) {
@@ -301,6 +400,9 @@ impl Layout {
         if note.over {
             return Self::on_top(note, screen);
         }
+        if note.text.trim().is_empty() {
+            return Self::mark(note.target, number, screen);
+        }
         let lines = wrap(&note.text);
         let unit = screen.unit;
         let widest = lines.iter().map(|l| measure_text(l, SIZE, inter(true))).fold(0., f32::max);
@@ -332,6 +434,22 @@ impl Layout {
         Some(Self { lines, body, target, link: (from, to), close: far <= NEAR * unit, over: false, number, size: SIZE, unit })
     }
 
+    /// Only an outline, with a number on its corner if there is one.
+    fn mark((l, t, r, b): Bounds, number: Option<usize>, screen: &Screen) -> Option<Self> {
+        let unit = screen.unit;
+        let ring = (RING * unit) as i32;
+        let (sl, st, sr, sb) = screen.bounds;
+        let target = ((l - ring).max(sl), (t - ring).max(st), (r + ring).min(sr), (b + ring).min(sb));
+        if target.2 <= target.0 || target.3 <= target.1 {
+            return None;
+        }
+        let size = (BADGE * unit) as i32;
+        let (x, y) = ((target.0 - size / 2).max(sl), (target.1 - size / 2).max(st));
+        let body = if number.is_some() { (x, y, x + size, y + size) } else { target };
+        let point = middle(target);
+        Some(Self { lines: Vec::new(), body, target, link: (point, point), close: true, over: false, number, size: SIZE, unit })
+    }
+
     /// Words that take the place of the item's own.
     fn on_top(note: &Note, screen: &Screen) -> Option<Self> {
         let unit = screen.unit;
@@ -356,7 +474,7 @@ impl Layout {
     /// Milliseconds to write it.
     fn length(&self) -> f32 {
         let letters: usize = self.lines.iter().map(|l| l.chars().count()).sum();
-        if self.over { 210. } else { (40. + (letters as f32 + WET) * LETTER).max(SHORTEST) }
+        if self.over { 210. } else if letters == 0 { 180. } else { (40. + (letters as f32 + WET) * LETTER).max(SHORTEST) }
     }
 
     /// Where the pointer writes at this time.
@@ -366,6 +484,9 @@ impl Layout {
             let part = step(time, 0., 200.);
             let end = self.body.0 as f32 + (self.body.2 - self.body.0) as f32 * part;
             return (end as i32, (self.body.1 + self.body.3) / 2);
+        }
+        if self.lines.is_empty() {
+            return (self.target.2, self.target.3);
         }
         let mut left = self.written(time);
         for (i, line) in self.lines.iter().enumerate() {
@@ -406,10 +527,44 @@ impl Layout {
         Some((self.body.0, self.body.1, pixmap))
     }
 
+    fn draw_mark(&self, time: f32) -> Option<(i32, i32, Pixmap)> {
+        let unit = self.unit;
+        let margin = (6. * unit).ceil() as i32;
+        let (left, top) = (self.body.0.min(self.target.0) - margin, self.body.1.min(self.target.1) - margin);
+        let (right, bottom) = (self.body.2.max(self.target.2) + margin, self.body.3.max(self.target.3) + margin);
+        let mut pixmap = Pixmap::new((right - left).max(1) as u32, (bottom - top).max(1) as u32)?;
+        let part = step(time, 0., 170.);
+        // It closes in on the thing, so that the eye goes there.
+        let away = (1. - part) * 5. * unit;
+        let (x, y) = ((self.target.0 - left) as f32 - away, (self.target.1 - top) as f32 - away);
+        let (w, h) = ((self.target.2 - self.target.0) as f32 + away * 2., (self.target.3 - self.target.1) as f32 + away * 2.);
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let path = crate::annotate::rounded_rect(x, y, w, h, 8. * unit)?;
+        for (color, width) in [(Color::from_rgba8(255, 255, 255, (120. * part) as u8), 6.), (crate::style::color((255. * part) as u8), 3.)] {
+            paint.set_color(color);
+            pixmap.stroke_path(&path, &paint, &Stroke { width: width * unit, ..Stroke::default() }, Transform::identity(), None);
+        }
+        if let Some(number) = self.number && part > 0.5 {
+            let size = (self.body.2 - self.body.0) as f32;
+            let at = ((self.body.0 - left) as f32 + size / 2., (self.body.1 - top) as f32 + size / 2.);
+            for (color, r) in [(Color::from_rgba8(255, 255, 255, 255), size / 2.), (crate::style::color(255), size / 2. - 1.5 * unit)] {
+                paint.set_color(color);
+                pixmap.fill_path(&PathBuilder::from_circle(at.0, at.1, r)?, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let text = number.to_string();
+            let wide = measure_text(&text, SIZE, inter(true)) * unit;
+            draw_text(&mut pixmap, inter(true)?, &text, SIZE * unit, (at.0 - wide / 2.).round() as i32, (at.1 + 5.4 * unit) as i32, (255, 255, 255));
+        }
+        Some((left, top, pixmap))
+    }
+
     /// The note `time` milliseconds after it started, with the position of its top left corner.
     fn draw(&self, time: f32) -> Option<(i32, i32, Pixmap)> {
         if self.over {
             return self.draw_on_top(time);
+        }
+        if self.lines.is_empty() {
+            return self.draw_mark(time);
         }
         let unit = self.unit;
         // The arrow bends to one side, so a long one needs more space.
@@ -559,7 +714,7 @@ struct Shown {
     layout: Layout,
     screen: Bounds,
     /// How far the page moved since the note was written.
-    shift: i32,
+    shift: (i32, i32),
     picture: Option<(i32, i32, Pixmap)>,
     since: Instant,
     visible: bool,
@@ -568,17 +723,25 @@ struct Shown {
     look: Option<Look>,
     /// The last check found something else there.
     doubt: bool,
+    /// Its number in the list it came with, from 0.
+    place: usize,
+    /// The window it is in with the main window of that, and where the window was at the last look.
+    window: Option<(isize, isize)>,
+    frame: Option<Bounds>,
 }
 
 impl Shown {
-    fn new(layout: Layout, screen: Bounds) -> Option<Self> {
+    fn new(layout: Layout, screen: Bounds, place: usize) -> Option<Self> {
         let panel = Panel::new("BUADiveNoteClass", TITLE).ok()?;
         let look = Look::at(layout.target);
-        Some(Self { panel, layout, screen, shift: 0, picture: None, since: Instant::now(), visible: false, written: false, look, doubt: false })
+        let (x, y) = middle(layout.target);
+        let window = window_at(x, y);
+        let frame = window.and_then(|w| window_place(w.0));
+        Some(Self { place, window, frame, panel, layout, screen, shift: (0, 0), picture: None, since: Instant::now(), visible: false, written: false, look, doubt: false })
     }
 
-    fn moved((l, t, r, b): Bounds, by: i32) -> Bounds {
-        (l, t + by, r, b + by)
+    fn moved((l, t, r, b): Bounds, (x, y): (i32, i32)) -> Bounds {
+        (l + x, t + y, r + x, b + y)
     }
 
     fn area(&self) -> Bounds {
@@ -589,11 +752,16 @@ impl Shown {
         Self::moved(self.layout.target, self.shift)
     }
 
+    fn marked(&self) -> Marked {
+        let there = self.window.is_none_or(|w| window_place(w.0).is_some());
+        (self.place, self.item(), self.window.map(|w| w.1), there)
+    }
+
     fn write(&mut self) {
         let length = self.layout.length();
         let time = if animations_on() { self.since.elapsed().as_secs_f32() * 1000. } else { length };
         let (x, y) = self.layout.pen(time);
-        crate::overlay::pen_at(x, y + self.shift);
+        crate::overlay::pen_at(x + self.shift.0, y + self.shift.1);
         self.picture = self.layout.draw(time);
         self.present();
         self.written = time >= length;
@@ -601,7 +769,7 @@ impl Shown {
 
     fn present(&mut self) {
         let Some((x, y, pixmap)) = &self.picture else { return };
-        self.panel.present(*x, y + self.shift, pixmap, 1.);
+        self.panel.present(x + self.shift.0, y + self.shift.1, pixmap, 1.);
         if !self.visible {
             self.panel.raise();
             self.panel.set_visible(true);
@@ -609,9 +777,23 @@ impl Shown {
         }
     }
 
-    /// Moves the note along when its page scrolls. It goes when the item is nowhere to be seen, twice
+    /// Moves the note along when its window moves or its page scrolls. It goes when the item is nowhere to be seen, twice
     /// in a row so that a flicker does not count.
     fn follow(&mut self) -> Item {
+        if let (Some((window, _)), Some(before)) = (self.window, self.frame) {
+            let Some(now) = window_place(window) else { return Item::Gone };
+            if now != before {
+                let Some((x, y)) = carried(before, now) else { return Item::Gone };
+                self.frame = Some(now);
+                self.shift = (self.shift.0 + x, self.shift.1 + y);
+                let ((l, t, r, b), (sl, st, sr, sb)) = (self.item(), self.screen);
+                if l < sl || t < st || r > sr || b > sb {
+                    return Item::Gone;
+                }
+                self.present();
+                return Item::Moved;
+            }
+        }
         let Some(look) = &self.look else { return Item::Same };
         let item = self.item();
         let Some(now) = Look::at(item) else { return Item::Same };
@@ -620,7 +802,7 @@ impl Shown {
             return Item::Same;
         }
         if let Some(by) = look.find(item, self.screen, self.layout.unit) {
-            self.shift += by;
+            self.shift.1 += by;
             self.doubt = false;
             let (_, t, _, b) = self.item();
             if t < self.screen.1 || b > self.screen.3 {
@@ -634,6 +816,82 @@ impl Shown {
             return Item::Same;
         }
         if std::mem::replace(&mut self.doubt, true) { Item::Gone } else { Item::Same }
+    }
+}
+
+/// How far a window went. `None` if its size changed too, because then everything in it may be elsewhere.
+fn carried(before: Bounds, now: Bounds) -> Option<(i32, i32)> {
+    let size = |b: Bounds| (b.2 - b.0, b.3 - b.1);
+    (size(before) == size(now)).then_some((now.0 - before.0, now.1 - before.1))
+}
+
+/// Darkens a screen around one thing.
+struct Shade {
+    panel: Panel,
+    screen: Bounds,
+    hole: Bounds,
+    picture: Option<Pixmap>,
+    since: Instant,
+    whole: bool,
+}
+
+/// How dark, out of 255, and how long it takes in milliseconds.
+const DARKER: u8 = 118;
+const DARKENS: f32 = 160.;
+
+impl Shade {
+    fn new(screen: Bounds) -> Option<Self> {
+        let panel = Panel::new("BUADiveShadeClass", TITLE).ok()?;
+        Some(Self { panel, screen, hole: (0, 0, 0, 0), picture: None, since: Instant::now(), whole: false })
+    }
+
+    fn light(&mut self, hole: Bounds, unit: f32) {
+        if self.hole != hole || self.picture.is_none() {
+            self.picture = darkened(self.screen, hole, unit);
+            self.hole = hole;
+        } else if self.whole {
+            return;
+        }
+        let part = if animations_on() { step(self.since.elapsed().as_secs_f32() * 1000., 0., DARKENS) } else { 1. };
+        let Some(picture) = &self.picture else { return };
+        self.panel.present(self.screen.0, self.screen.1, picture, part);
+        if !std::mem::replace(&mut self.whole, part >= 1.) {
+            self.panel.set_visible(true);
+        }
+    }
+}
+
+fn darkened(screen: Bounds, hole: Bounds, unit: f32) -> Option<Pixmap> {
+    let mut dark = Pixmap::new((screen.2 - screen.0).max(1) as u32, (screen.3 - screen.1).max(1) as u32)?;
+    dark.fill(Color::from_rgba8(6, 12, 14, DARKER));
+    let (x, y) = ((hole.0 - screen.0) as f32, (hole.1 - screen.1) as f32);
+    let path = crate::annotate::rounded_rect(x, y, (hole.2 - hole.0) as f32, (hole.3 - hole.1) as f32, 8. * unit)?;
+    let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Paint::default() };
+    dark.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
+    Some(dark)
+}
+
+/// A place on the screen and what it looked like, to find it again after scrolling.
+pub(crate) struct Spot {
+    area: Bounds,
+    look: Look,
+}
+
+impl Spot {
+    pub fn at(area: Bounds) -> Option<Self> {
+        Some(Self { area, look: Look::at(area)? })
+    }
+
+    /// Where it is now, if it can be seen.
+    pub fn now(&self) -> Option<Bounds> {
+        if self.look.difference(&Look::at(self.area)?, 0) <= SAME {
+            return Some(self.area);
+        }
+        let (x, y) = middle(self.area);
+        let screen = monitor_at(x, y)?;
+        let by = self.look.find(self.area, screen, unit_at(x, y))?;
+        let area = Shown::moved(self.area, (0, by));
+        (area.1 >= screen.1 && area.3 <= screen.3).then_some(area)
     }
 }
 
@@ -772,6 +1030,89 @@ mod tests {
         // A picture of the result, for people to look at.
         if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
             page.save_png(std::path::Path::new(&dir).join("notes.png")).unwrap();
+        }
+    }
+
+    fn save(page: &Pixmap, name: &str) {
+        if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+            page.save_png(std::path::Path::new(&dir).join(name)).unwrap();
+        }
+    }
+
+    fn put(page: &mut Pixmap, (x, y, part): (i32, i32, Pixmap)) {
+        page.draw_pixmap(x, y, part.as_ref(), &tiny_skia::PixmapPaint::default(), Transform::identity(), None);
+    }
+
+    #[test]
+    fn a_click_is_judged_by_its_place_and_window() {
+        let marks = [(0, (100, 100, 200, 130), Some(7), true), (1, (100, 200, 200, 230), Some(7), true)];
+        assert_eq!(judge((150, 110), Some(7), &marks), Some(Touch::On(0)));
+        assert_eq!(judge((150, 210), Some(7), &marks), Some(Touch::On(1)));
+        assert_eq!(judge((400, 400), Some(7), &marks), Some(Touch::Off));
+        assert_eq!(judge((400, 400), Some(8), &marks), None, "another window is not a mistake");
+        assert_eq!(judge((150, 110), Some(8), &marks), None, "another window covers it");
+        assert_eq!(judge((400, 400), None, &marks), None);
+        let closed = [(0, (100, 100, 200, 130), Some(7), false)];
+        assert_eq!(judge((150, 110), Some(8), &closed), Some(Touch::On(0)), "the click closed the window");
+        let unknown = [(0, (100, 100, 200, 130), None, true)];
+        assert_eq!(judge((150, 110), Some(8), &unknown), Some(Touch::On(0)));
+        assert_eq!(judge((1, 1), Some(8), &unknown), None);
+    }
+
+    #[test]
+    fn a_mark_goes_along_with_its_window() {
+        assert_eq!(carried((10, 20, 510, 420), (60, 10, 560, 410)), Some((50, -10)));
+        assert_eq!(carried((10, 20, 510, 420), (0, 0, 1280, 720)), None, "everything in it may have moved");
+        assert_eq!(Shown::moved((1, 2, 3, 4), (10, -2)), (11, 0, 13, 2));
+    }
+
+    #[test]
+    fn a_lesson_marks_one_thing_with_or_without_words() {
+        let (page, items) = page();
+        let screen = screen(&page);
+        for (text, name) in [("Click this one. It starts a new letter.", "lesson.png"), ("", "lesson-known.png")] {
+            let mut page = page.clone();
+            let layout = Layout::new(&Note { target: items[2], text: text.into(), over: false }, None, &screen, &[]).unwrap();
+            assert!(inside(layout.target, items[2].0, items[2].1) && layout.lines.is_empty() == text.is_empty());
+            let mark = layout.draw(layout.length()).unwrap();
+            let middle = middle(items[2]);
+            let inner = mark.2.pixel((middle.0 - mark.0) as u32, (middle.1 - mark.1) as u32).unwrap();
+            assert_eq!(inner.alpha(), 0, "the thing itself stays free");
+            put(&mut page, mark);
+            save(&page, name);
+        }
+    }
+
+    #[test]
+    fn numbers_sit_on_the_corners() {
+        let (mut page, items) = page();
+        let screen = screen(&page);
+        for (i, item) in [0, 2, 7].into_iter().enumerate() {
+            let layout = Layout::new(&Note { target: items[item], text: String::new(), over: false }, Some(i + 1), &screen, &[]).unwrap();
+            assert!(layout.body.0 < items[item].0 && layout.body.1 < items[item].1);
+            assert!(layout.body.2 <= items[item].0 + 12, "the number covers the words");
+            put(&mut page, layout.draw(layout.length()).unwrap());
+        }
+        save(&page, "choose.png");
+        let corner = Layout::new(&Note { target: (0, 0, 60, 20), text: String::new(), over: false }, Some(1), &screen, &[]).unwrap();
+        assert!(corner.body.0 >= 0 && corner.body.1 >= 0);
+        assert!(Layout::new(&Note { target: (W + 9, 0, W + 60, 20), text: String::new(), over: false }, None, &screen, &[]).is_none());
+    }
+
+    #[test]
+    fn one_part_is_lit_and_the_rest_is_darker() {
+        let (page, items) = page();
+        let screen = screen(&page);
+        for (text, name) in [("This part keeps your letters", "part.png"), ("", "best.png")] {
+            let mut page = page.clone();
+            let layout = Layout::new(&Note { target: items[7], text: text.into(), over: false }, None, &screen, &[]).unwrap();
+            let dark = darkened(screen.bounds, layout.target, 1.).unwrap();
+            let (x, y) = middle(items[7]);
+            assert_eq!(dark.pixel(x as u32, y as u32).unwrap().alpha(), 0);
+            assert_eq!(dark.pixel(5, 5).unwrap().alpha(), DARKER);
+            put(&mut page, (0, 0, dark));
+            put(&mut page, layout.draw(layout.length()).unwrap());
+            save(&page, name);
         }
     }
 

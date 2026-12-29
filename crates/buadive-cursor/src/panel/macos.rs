@@ -199,6 +199,15 @@ pub(crate) fn left_pressed() -> bool {
     false
 }
 
+/// Not known here, so marks follow only what they show.
+pub(crate) fn window_at(_x: i32, _y: i32) -> Option<(isize, isize)> {
+    None
+}
+
+pub(crate) fn window_place(_window: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 pub fn escape_down() -> bool {
     const ESCAPE: u16 = 53;
     CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, ESCAPE)

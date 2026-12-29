@@ -6,6 +6,7 @@ mod ahead;
 mod commands;
 mod draw_tool;
 mod eyes;
+mod lesson;
 mod links;
 mod local;
 mod repeat;
