@@ -133,6 +133,11 @@ pub struct CompanionState {
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    quick_google_edit: TextEdit,
+    quick_jev_edit: TextEdit,
+    quick_testing: bool,
+    /// How fast the quick brain answered, or why it did not.
+    quick_result: Option<(bool, String)>,
 
     recording_hotkey: bool,
     hotkey_error: Option<String>,
@@ -200,6 +205,10 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            quick_google_edit: TextEdit::new(&cfg.quick_google_key),
+            quick_jev_edit: TextEdit::new(&cfg.quick_jev_key),
+            quick_testing: false,
+            quick_result: None,
             recording_hotkey: false,
             hotkey_error: None,
             byok_testing: false,
@@ -332,6 +341,10 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            quick_google_edit: TextEdit::new(""),
+            quick_jev_edit: TextEdit::new(""),
+            quick_testing: false,
+            quick_result: None,
             recording_hotkey: false,
             hotkey_error: None,
             byok_testing: false,
@@ -788,6 +801,26 @@ impl CompanionState {
         });
     }
 
+    fn test_quick_brain(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.quick_testing { return; }
+        self.commit_config(true);
+        let cfg = self.cfg_snapshot.clone();
+        let quick = deps.harness.providers.quick.clone();
+        self.quick_testing = true;
+        self.quick_result = None;
+        deps.runtime.spawn(async move {
+            let result = match quick.test(&cfg).await {
+                Ok(ms) => (true, format!("Works. It answered in {:.1} seconds.", ms as f32 / 1000.0)),
+                Err(e) => (false, format!("{e:#}")),
+            };
+            handle.update(move |s, _| {
+                s.quick_testing = false;
+                s.quick_result = Some(result);
+            });
+        });
+    }
+
     fn start_recording_hotkey(&mut self) {
         self.recording_hotkey = !self.recording_hotkey;
         self.hotkey_error = None;
@@ -942,6 +975,8 @@ impl CompanionState {
         self.cfg_snapshot.normalize_model_variant();
         self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
         self.cfg_snapshot.save_model();
+        self.cfg_snapshot.quick_google_key = self.quick_google_edit.text.trim().to_string();
+        self.cfg_snapshot.quick_jev_key = self.quick_jev_edit.text.trim().to_string();
         let api = self.cfg_snapshot.accounts.iter_mut()
             .find(|a| a.kind.is_byok() && a.kind == self.cfg_snapshot.provider && a.selected)
             .map_or(&mut self.cfg_snapshot.byok, |a| &mut a.api);
@@ -2893,6 +2928,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(quick_brain_rows(s, k))
             .child(toggle_row(
                 "Act while still thinking",
                 "Starts the first step before the whole plan is ready. Faster.",
@@ -3380,6 +3416,64 @@ const PAGES: [(&str, usize); 6] =
 const LOOK_SAMPLE: &str = "# Your answers look like this\n- **Short** points, one per line\n- The **important words** stand out\n- It goes away by itself, or press Esc";
 
 /// A setting with a few choices.
+/// Who presses simple buttons, with the key it needs and a test.
+fn quick_brain_rows(s: &CompanionState, k: &Kit) -> El {
+    use buadive_core::QuickBrain;
+    let brain = s.cfg_snapshot.quick_brain;
+    let about = match brain {
+        QuickBrain::Off => "The main AI does every press itself.",
+        QuickBrain::Included => "A small Claude picks simple buttons. Works with a Claude sign-in only.",
+        QuickBrain::Google => "Google gets your short request and the button names, never pictures. With a free key, Google may use them to improve its products.",
+        QuickBrain::Jev => "Jev (TypeSafe) gets your short request and the button names, never pictures. It costs a little per use.",
+    };
+    let rows = col().w_full().gap(8.0).child(choice_row(
+        "Quick brain", "A small, fast AI that presses simple buttons.",
+        SegmentedControl::new(&["Off", "No key", "Google", "Jev"], QuickBrain::ALL.iter().position(|b| *b == brain))
+            .key("seg-quick-brain")
+            .fit()
+            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                s.cfg_snapshot.quick_brain = QuickBrain::ALL.get(idx).copied().unwrap_or_default();
+                s.quick_result = None;
+                s.commit_config(true);
+            })
+            .build(k),
+    ));
+    let rows = match brain {
+        QuickBrain::Google => rows.child(
+            TextInput::new(&s.quick_google_edit).secure().width(None).placeholder("Your Google AI Studio key")
+                .on_edit(|s: &mut CompanionState| &mut s.quick_google_edit)
+                .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+                .build(k).label("Google key"),
+        ),
+        QuickBrain::Jev => rows.child(
+            TextInput::new(&s.quick_jev_edit).secure().width(None).placeholder("Your TypeSafe key")
+                .on_edit(|s: &mut CompanionState| &mut s.quick_jev_edit)
+                .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
+                .build(k).label("Jev key"),
+        ),
+        _ => rows,
+    };
+    let (note, color) = match &s.quick_result {
+        Some((true, msg)) => (msg.clone(), Color::srgb(0x4ADE80)),
+        Some((false, msg)) => (msg.clone(), Color::srgb(0xF87171)),
+        None => (about.to_string(), text_muted()),
+    };
+    let line = row().w_full().items_center().justify_between().gap(12.0).child(
+        text(note).font(inter_style(11.5, 450.0).lh(15.0)).color(color).grow(1.0).shrink().min_w(0.0),
+    );
+    rows.child(if brain == QuickBrain::Off { line } else {
+        line.child(
+            Button::new(if s.quick_testing { "Testing…" } else { "Test speed" })
+                .disabled(s.quick_testing)
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut CompanionState| s.test_quick_brain())
+                .build(k)
+                .key("btn-test-quick"),
+        )
+    })
+}
+
 fn choice_row(title: &str, subtitle: &str, choices: El) -> El {
     row().w_full().py(4.0).items_center().justify_between().gap(12.0)
         .child(

@@ -19,6 +19,7 @@ mod spoken;
 mod links;
 mod local;
 mod pointing;
+mod quick;
 mod repeat;
 mod rest;
 mod reply;

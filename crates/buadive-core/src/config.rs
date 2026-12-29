@@ -189,6 +189,22 @@ fn default_false() -> bool {
     false
 }
 
+/// A small, fast AI that only picks which button is meant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuickBrain {
+    Off,
+    /// A small model of the subscription in use, where it has one.
+    #[default]
+    Included,
+    Google,
+    Jev,
+}
+
+impl QuickBrain {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Included, Self::Google, Self::Jev];
+}
+
 fn default_true() -> bool {
     true
 }
@@ -549,6 +565,13 @@ pub struct AppConfig {
     pub cursor_glide_ms: u64,
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
+    /// Who presses simple buttons while the main AI still thinks.
+    #[serde(default)]
+    pub quick_brain: QuickBrain,
+    #[serde(default)]
+    pub quick_google_key: String,
+    #[serde(default)]
+    pub quick_jev_key: String,
     /// Wait while the user moves the mouse or types, then go on.
     #[serde(default = "default_true")]
     pub wait_for_my_hands: bool,
@@ -624,6 +647,9 @@ impl Default for AppConfig {
             cursor_glide_ms: 180,
             dom_event_steering: true,
             dom_debounce_ms: 85,
+            quick_brain: QuickBrain::default(),
+            quick_google_key: String::new(),
+            quick_jev_key: String::new(),
             wait_for_my_hands: true,
             streaming_execution: true,
             pointer_independent_mode: false,

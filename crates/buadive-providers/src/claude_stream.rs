@@ -315,6 +315,23 @@ impl WarmClaudeClient {
         Ok(())
     }
 
+    /// Starts a spare process, unless the conversation that is open can simply go on.
+    pub async fn keep_spare(&self, model: &str, effort: ReasoningEffort, system_prompt: &str) -> Result<()> {
+        // An answer that is being stopped leaves its conversation behind, ready to go on.
+        if self.stopping.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        let Ok(active) = self.active.try_lock() else { return Ok(()) };
+        if let Some(proc) = active.as_ref()
+            && proc.model == model.trim() && proc.effort == effort && proc.last_system_prompt == system_prompt
+            && proc.is_alive().await
+        {
+            return Ok(());
+        }
+        drop(active);
+        self.prewarm_session(model, effort, system_prompt).await
+    }
+
     pub async fn send_turn(
         &self,
         req: &TurnRequest,

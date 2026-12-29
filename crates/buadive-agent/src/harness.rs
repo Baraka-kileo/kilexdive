@@ -320,6 +320,17 @@ impl AgentHarness {
         if let Some(ref snap) = ctx.snapshot {
             self.record_snapshot_visit(snap);
         }
+        // The user is speaking now, and starting a conversation later would cost them over a second.
+        // Only Claude's program holds one conversation that can be checked. The others start theirs
+        // after a first check, so that no unused ones pile up.
+        let is_claude = matches!(cfg.provider, buadive_core::ProviderKind::Claude);
+        let spare = async {
+            if is_claude || matches!(ctx.readiness, Ok((_, false))) {
+                let prompt = build_turn_system_prompt(cfg, &cfg.model, cfg.reasoning_effort);
+                let _ = providers.keep_spare(cfg.provider.clone(), &cfg.model, cfg.reasoning_effort, &prompt).await;
+            }
+        };
+        tokio::join!(spare, providers.quick.warm(cfg));
     }
 
     /// Probes internet reachability/RTT and updates (or clears) the live network status badge
@@ -2402,11 +2413,6 @@ impl AgentHarness {
                     ),
                 );
             }
-            let model_profile = crate::model_profile::ModelPromptProfile::for_model(
-                &cfg.provider,
-                &turn_model,
-                turn_effort,
-            );
             saw_visual_on_last_turn = !pending_images.is_empty();
             let req = TurnRequest {
                 system_prompt: if native_form {
@@ -2416,8 +2422,8 @@ impl AgentHarness {
                 } else if paint_plan {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
-                    let base = model_profile.build_system_prompt(system_prompt());
-                    if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
+                    // The same words as the spare conversation was started with, or all of them are sent again.
+                    build_turn_system_prompt(&cfg, &turn_model, turn_effort)
                 },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
@@ -2506,6 +2512,21 @@ impl AgentHarness {
             let turn_future = providers
                 .send_turn(&cfg.provider, cfg.api(), &req, Some(delta_tx));
             tokio::pin!(turn_future);
+
+            // The quick brain is asked at the same time. If it is sure first, its press replaces this plan.
+            // It sees no pictures, so what the user circled or shows is not for it.
+            let quick_ask = (pinned_hwnd.is_none() && req.images.is_empty() && last_action_report.is_empty() && !continuous_mode
+                && task_record.steps().1 < 2 && !input.text.contains(CORRECTION_MARK) && providers.quick.is_on(&cfg))
+                .then(|| crate::quick::ask(&input, last_snap.as_ref()?)).flatten();
+            let mut quick_waiting = quick_ask.is_some();
+            let quick_pick = async {
+                match &quick_ask {
+                    Some(ask) => providers.quick.pick(&cfg, ask).await,
+                    None => None,
+                }
+            };
+            tokio::pin!(quick_pick);
+            let mut quick_press: Option<crate::local::LocalLaunch> = None;
 
             let mut interrupted_by_steer: Option<SteerEvent> = None;
             let mut restarted_for_steer = false;
@@ -2684,6 +2705,22 @@ impl AgentHarness {
                             }
                         }
                     }
+                    id = &mut quick_pick, if quick_waiting => {
+                        quick_waiting = false;
+                        // Too late, or no longer what the user said or sees.
+                        let still_fits = streamed_so_far == 0 && interrupted_by_steer.is_none() && !dom_changed_mid_turn
+                            && foreground_hwnd() == plan_snap.as_ref().map(|s| s.window.hwnd)
+                            && !(cfg.wait_for_my_hands && hands.are_busy());
+                        quick_press = id.filter(|_| still_fits)
+                            .and_then(|id| crate::quick::press(&id, plan_snap.as_ref()?));
+                        if quick_press.is_some() {
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                "Quick brain", "").with_duration(provider_started.elapsed().as_millis() as u64));
+                            let _ = tokio::time::timeout(Duration::from_millis(300),
+                                providers.cancel_inflight(&cfg.provider)).await;
+                            break None;
+                        }
+                    }
                     _ = &mut slow_turn, if !slow_shown => {
                         slow_shown = true;
                         let net = if cfg.network_health_monitoring {
@@ -2776,6 +2813,12 @@ impl AgentHarness {
                 last_action_report = streamed_batch_reports.join("\n");
             }
             if transition.is_some() { continue; }
+
+            if let Some(press) = quick_press.filter(|_| !self.hub.is_cancelled()) {
+                chain.push_back(press);
+                chain_for = input.text.clone();
+                continue;
+            }
 
             if restarted_for_steer && !self.hub.is_cancelled() {
                 if let Some(st_ev) = interrupted_by_steer.take() {

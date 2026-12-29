@@ -23,6 +23,8 @@ pub struct ProviderEngine {
     warm_codex: Arc<Mutex<HashMap<Option<uuid::Uuid>, Arc<WarmCodexClient>>>>,
     warm_claude: Arc<Mutex<HashMap<Option<uuid::Uuid>, Arc<WarmClaudeClient>>>>,
     warm_byok: Arc<WarmByokClient>,
+    /// Picks the control a short request means, faster than the main AI.
+    pub quick: crate::quick::QuickClient,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     /// What the command line sessions above and below already hold.
     cli_held: Arc<Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<crate::seen::Held>>>>,
@@ -46,6 +48,7 @@ impl Default for ProviderEngine {
             warm_codex: Arc::new(Mutex::new(HashMap::new())),
             warm_claude: Arc::new(Mutex::new(HashMap::new())),
             warm_byok: Arc::new(WarmByokClient::new()),
+            quick: Default::default(),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_held: Default::default(),
             opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -83,6 +86,7 @@ impl ProviderEngine {
             warm_codex: self.warm_codex.clone(),
             warm_claude: self.warm_claude.clone(),
             warm_byok: self.warm_byok.clone(),
+            quick: self.quick.clone(),
             grok_sessions: self.grok_sessions.clone(),
             cli_held: self.cli_held.clone(),
             opencode_sessions: self.opencode_sessions.clone(),
@@ -328,6 +332,7 @@ impl ProviderEngine {
             return;
         }
         if matches!(kind, ProviderKind::Claude) {
+            self.quick.stop().await;
             if let Some(client) = self.warm_claude.lock().await.remove(&self.account) {
                 client.shutdown().await;
             }
@@ -380,6 +385,14 @@ impl ProviderEngine {
             client.prewarm_session(model, effort, system_prompt).await?;
         }
         Ok(())
+    }
+
+    /// Has the next conversation ready before it is needed. Starting one takes over a second.
+    pub async fn keep_spare(&self, kind: ProviderKind, model: &str, effort: ReasoningEffort, system_prompt: &str) -> Result<()> {
+        if matches!(kind, ProviderKind::Claude) {
+            return self.get_or_create_claude().await?.keep_spare(model, effort, system_prompt).await;
+        }
+        self.warm_up_session(kind, model, effort, system_prompt).await
     }
 
     /// Pre-warms a persistent provider process in the background.
