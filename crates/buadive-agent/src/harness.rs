@@ -313,10 +313,11 @@ impl AgentHarness {
                 ready_reply,
             )
             .await;
-        let mut st = self.live_status.write();
-        st.network_badge = ctx.network.notch_badge();
-        st.network_prompt = ctx.network.user_prompt();
-        drop(st);
+        {
+            let mut st = self.live_status.write();
+            st.network_badge = ctx.network.notch_badge();
+            st.network_prompt = ctx.network.user_prompt();
+        }
         if let Some(ref snap) = ctx.snapshot {
             self.record_snapshot_visit(snap);
         }
