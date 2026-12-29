@@ -12,6 +12,8 @@ This is a fork of BUADive (Rust, Windows first). We are turning it into a deskto
 ## Rules that never change
 - **The AI decides what, the app decides how.** The AI sends an item and a few words. Our code finds the space, draws, animates, moves and follows. Never ask the AI for screen positions if an item id exists.
 - **The user's exact words are never thrown away or summarised** while a job is open.
+- **Every fix is general.** It works for every AI the app offers, and for every app and site. If it cannot, say which ones are left out in the same message, before anyone has to ask.
+- **Say what you will build before you build it.**
 - **Answer on the thing itself**, next to it, or in the notch, in that order.
 - Never cover text, buttons or the user's pointer. The user's own mouse and keyboard always win.
 - Always ask before sending, posting, paying, deleting or signing in. Never type a password.
