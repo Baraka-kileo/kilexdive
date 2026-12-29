@@ -20,3 +20,5 @@ A short request that does not name the button exactly is pressed faster than in 
 ## Learned
 - Starting Claude's program costs 1.3 seconds: the first answer took 2.5 to 2.9 seconds cold and 1.4 to 1.5 with a spare.
 - With "Full control" on, the spare had other instructions than the job, so all of them were sent again.
+- Google Decision 2, 40 made-up requests in English and Swahili: the right control in 24 of 24, 0.54 seconds in the middle, 1.03 at most. The first wording of "is one press enough" let 18 of 40 end right, the new one 36 of 40, both without a wrong press.
+- The small Claude: 20 of 20 on the first half, 0.96 seconds. The main AI needs 1.4 for its press.
