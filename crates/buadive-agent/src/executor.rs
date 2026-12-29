@@ -10,7 +10,7 @@ use buadive_cursor::{
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_notes, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
-    wait_for_note_click, Note, Shape, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
+    Note, Shape, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
@@ -168,6 +168,7 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
 
 impl ToolExecutor {
     pub fn new(uia: UiaEngine, cursor: Option<CursorAnimator>, apps: AppCatalog) -> Self {
+        buadive_cursor::marks_follow_voice(buadive_voice::is_speaking);
         Self {
             uia,
             cursor,
@@ -201,8 +202,8 @@ impl ToolExecutor {
         let look = look.into();
         let observe_after = look != Look::No;
         let mut proven = false;
-        // A drawing gives a whole box, which it reads itself.
-        let placed = if tool == "draw" { None } else { self.numbers.with_screen_position(args)? };
+        // Drawings and notes give a whole box, which they read themselves.
+        let placed = if matches!(tool, "draw" | "note") { None } else { self.numbers.with_screen_position(args)? };
         let args = placed.as_ref().unwrap_or(args);
         let undoing = crate::undo::is_meant(tool, args);
         if !undoing { crate::undo::will_run(tool, args, last_snap); }
@@ -1716,43 +1717,24 @@ impl ToolExecutor {
             "note" | "annotate_screen" | "highlight"
                 if tool == "note" || is_only_notes(args, last_snap) =>
             {
-                let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
-                let (notes, missing) = parse_notes(args, last_snap)?;
+                let (notes, missing) = parse_notes(args, last_snap, &self.numbers)?;
                 crate::about::mark(notes.iter().map(|n| n.target));
+                // New marks take the place of the old ones. Only a long translation may come in parts.
+                let append = args.get("append").and_then(|v| v.as_bool()) == Some(true) && notes.iter().all(|n| n.over);
                 let count = show_notes(notes, append)?;
-                let mut result = format!("Wrote {count} note(s) on screen");
-                output = format!("Wrote {count} note(s) beside their items. They stay until Esc or the item moves.");
+                let result = format!("Wrote {count} note(s) on screen");
+                output = format!("Wrote {count} note(s) beside their items. They leave by themselves once they are read.");
                 if !missing.is_empty() {
                     output += &format!(" Not on screen, so not noted: {}. Do not claim to have shown these.", missing.join(", "));
-                }
-                if waits_for_click(tool, args) {
-                    // Dropping this future, as new speech does, also ends the waiting thread.
-                    let guard = StopOnDrop::default();
-                    let (stop, hub) = (Arc::clone(&guard.0), cancel_hub.clone());
-                    let clicked = tokio::task::spawn_blocking(move || {
-                        wait_for_note_click(Duration::from_secs(60), || {
-                            stop.load(Ordering::Relaxed) || hub.as_ref().is_some_and(|h| h.is_cancelled())
-                        })
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !clicked {
-                        // The later steps of a lesson would point at things that are not there yet.
-                        return Err(anyhow!("The user did not click. Ask whether to go on."));
-                    }
-                    result = "The user clicked it".into();
-                    output += " The user clicked it.";
-                    need_dom_refresh = true;
-                    settle_ms = 120;
                 }
                 summary = result;
             }
 
             "annotate_screen" | "highlight" => {
+                // Nothing stays for good: a highlight cannot follow its item.
                 let stay = args.get("stay").and_then(|v| v.as_bool()) == Some(true);
-                let duration_ms = if stay { 0 } else {
-                    args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(9000)
-                };
+                let duration_ms = args.get("duration_ms").and_then(|v| v.as_u64()).filter(|ms| *ms > 0)
+                    .unwrap_or(if stay { 20_000 } else { 9000 }).min(20_000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
                 let anchor = items.first().and_then(|item| match item {
@@ -1774,15 +1756,7 @@ impl ToolExecutor {
                 }));
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
-                output = if duration_ms == 0 {
-                    format!("Drew {} click-through annotation(s) on screen. They stay until Esc or the next drawing.", count)
-                } else {
-                    format!(
-                        "Drew {} click-through annotation(s) on screen (auto-fades in {}s).",
-                        count,
-                        (duration_ms + 500) / 1000
-                    )
-                };
+                output = format!("Drew {count} click-through annotation(s) on screen (auto-fades in {}s).", (duration_ms + 500) / 1000);
             }
 
             "draw" => {
@@ -3531,11 +3505,6 @@ fn edges(rect: &buadive_uia::Rect) -> (i32, i32, i32, i32) {
     (rect.left, rect.top, rect.right, rect.bottom)
 }
 
-/// A note that stays until the user has clicked its item: "let me do it, guide me".
-pub(crate) fn waits_for_click(tool: &str, args: &Value) -> bool {
-    tool == "note" && args.get("wait_click").and_then(|v| v.as_bool()) == Some(true)
-}
-
 #[derive(Default)]
 pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
 
@@ -3790,18 +3759,18 @@ fn is_over(item: &Value) -> bool {
 }
 
 /// The items of a note request, or the request itself when it is a single note.
-fn note_items(args: &Value) -> Vec<&Value> {
+pub(crate) fn note_items(args: &Value) -> Vec<&Value> {
     match args.get("items").and_then(|v| v.as_array()) {
         Some(items) => items.iter().collect(),
         None => vec![args],
     }
 }
 
-fn first_text<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn first_text<'a>(item: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| item.get(*k).and_then(|v| v.as_str())).map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn note_target<'a>(item: &Value, snap: Option<&'a UiSnapshot>) -> Option<&'a UiNode> {
+pub(crate) fn note_target<'a>(item: &Value, snap: Option<&'a UiSnapshot>) -> Option<&'a UiNode> {
     let snap = snap?;
     let node = match first_text(item, &["at"]) {
         // `at` is an id, or else the item's name.
@@ -3829,7 +3798,7 @@ fn is_only_notes(args: &Value, snap: Option<&UiSnapshot>) -> bool {
 }
 
 /// Finds each item and its words. Also returns the items that are not on the screen.
-fn parse_notes(args: &Value, snap: Option<&UiSnapshot>) -> Result<(Vec<Note>, Vec<String>)> {
+fn parse_notes(args: &Value, snap: Option<&UiSnapshot>, numbers: &crate::numbers::NumberOverlayStore) -> Result<(Vec<Note>, Vec<String>)> {
     let items = note_items(args);
     // "over" beside the list counts for all its items.
     let all_over = is_over(args);
@@ -3851,12 +3820,12 @@ fn parse_notes(args: &Value, snap: Option<&UiSnapshot>) -> Result<(Vec<Note>, Ve
         if !over && say.split_whitespace().count() > MAX_NOTE_WORDS {
             return Err(anyhow!("The note for {at} is too long. Use at most 8 words, or answer with done."));
         }
-        match note_target(item, snap) {
-            Some(node) => notes.push(Note {
-                target: edges(&node.rect),
-                text: say.to_owned(),
-                over,
-            }),
+        let place = match note_target(item, snap) {
+            Some(node) => Some(edges(&node.rect)),
+            None => item.get("px").filter(|v| v.is_array()).map(|px| numbers.box_on_screen(px)).transpose()?,
+        };
+        match place {
+            Some(target) => notes.push(Note { target, text: say.to_owned(), over }),
             None => missing.push(format!("'{at}'")),
         }
     }
@@ -4650,11 +4619,13 @@ mod tests {
         assert!(matches!(circle[0], AnnotationItem::Circle { cx: 430, cy: 500, rx: 130, ry: Some(100), .. }));
 
         // Notes: found by id or name, and honest about what is not there.
+        let none = crate::numbers::NumberOverlayStore::new();
         let (notes, missing) = parse_notes(
             &serde_json::json!({"items": [
                 {"at": "e18", "say": "Run this"}, {"at": "setup.exe", "say": "Same one"}, {"at": "e99", "say": "Gone"}
             ]}),
             Some(&snap),
+            &none,
         )
         .unwrap();
         assert_eq!(notes.len(), 2);
@@ -4665,22 +4636,21 @@ mod tests {
             let item = serde_json::json!({"at": "e18", "say": "word ".repeat(MAX_NOTE_WORDS + 1), "over": over});
             serde_json::json!({"items": vec![item; n]})
         };
-        let (covering, _) = parse_notes(&many(MAX_OVER, true), Some(&snap)).unwrap();
+        let (covering, _) = parse_notes(&many(MAX_OVER, true), Some(&snap), &none).unwrap();
         assert!(covering.len() == MAX_OVER && covering.iter().all(|n| n.over));
-        assert!(parse_notes(&many(MAX_OVER + 1, true), Some(&snap)).is_err());
-        assert!(parse_notes(&many(1, false), Some(&snap)).is_err());
+        assert!(parse_notes(&many(MAX_OVER + 1, true), Some(&snap), &none).is_err());
+        assert!(parse_notes(&many(1, false), Some(&snap), &none).is_err());
         let whole = serde_json::json!({"over": true, "items": [{"at": "e18", "say": "x"}]});
-        assert!(parse_notes(&whole, Some(&snap)).unwrap().0[0].over);
-        assert!(waits_for_click("note", &serde_json::json!({"at": "e18", "say": "Click", "wait_click": true})));
-        assert!(!waits_for_click("note", &whole));
+        assert!(parse_notes(&whole, Some(&snap), &none).unwrap().0[0].over);
         let long = "word ".repeat(MAX_NOTE_WORDS + 1);
         for bad in [
             serde_json::json!({"at": "e99", "say": "Gone"}),
             serde_json::json!({"at": "e18"}),
+            serde_json::json!({"px": [1, 2, 30, 40], "say": "No picture yet"}),
             serde_json::json!({"at": "e18", "say": long}),
             serde_json::json!({"items": vec![serde_json::json!({"at": "e18", "say": "x"}); MAX_NOTES + 1]}),
         ] {
-            assert!(parse_notes(&bad, Some(&snap)).is_err(), "{bad}");
+            assert!(parse_notes(&bad, Some(&snap), &none).is_err(), "{bad}");
         }
         assert!(is_only_notes(&serde_json::json!({"id": "e18", "label": "Here", "arrow": false}), Some(&snap)));
         assert!(!is_only_notes(&serde_json::json!({"type": "circle", "id": "e18", "label": "Here"}), Some(&snap)));

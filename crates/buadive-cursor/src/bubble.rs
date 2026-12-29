@@ -402,6 +402,8 @@ struct Open {
     /// What it is about: where, how that looked, when it was last seen, and whether it was missing then.
     thing: Option<(Bounds, crate::notes::Look, Instant, bool)>,
     drawn: bool,
+    /// Its lines mark the places they come from.
+    sourced: bool,
 }
 
 impl Open {
@@ -429,7 +431,7 @@ impl Open {
             .and_then(|at| Some((at, crate::notes::Look::at(at)?, now, false)));
         let mut open = Self {
             id, look, labels, thing, body, keys, picture, at: (x, y, x + size.0, y + size.1), unit, scale, density,
-            left: bubble.stay, since: now, ticked: now, over: None, guarded, leaving: None, drawn: false,
+            left: bubble.stay, since: now, ticked: now, over: None, guarded, leaving: None, drawn: false, sourced: false,
         };
         open.present();
         open.body.set_visible(true);
@@ -467,6 +469,14 @@ impl Open {
         self.look.button_at((x - self.at.0) as f32 / self.unit, (y - self.at.1) as f32 / self.unit)
     }
 
+    /// The area of each item of its list on the screen, for the places they come from.
+    fn items(&self) -> Vec<Bounds> {
+        crate::caption::items(&self.look.lines).into_iter().map(|(from, to)| {
+            let row = |v: f32| self.at.1 + ((PAD.1 + v) * self.unit) as i32;
+            (self.at.0, row(from), self.at.2, row(to))
+        }).collect()
+    }
+
     /// How long to wait before looking again.
     fn wait(&self) -> Duration {
         Duration::from_millis(if self.leaving.is_some() || !self.drawn { 12 } else if self.over.is_some() { 16 } else { 40 })
@@ -475,6 +485,7 @@ impl Open {
     fn leave(&mut self) {
         if self.leaving.is_none() {
             self.leaving = Some((Instant::now(), self.opacity()));
+            if std::mem::take(&mut self.sourced) { crate::sources::forget(); }
             STATE.lock().area = None;
         }
     }
@@ -522,6 +533,10 @@ impl Open {
             if left.is_zero() {
                 return Some(None);
             }
+        }
+        if !self.guarded && self.keys.is_none() && crate::sources::any() {
+            self.sourced = true;
+            crate::sources::hover(&self.items());
         }
         if over != self.over || !self.drawn {
             self.over = over;

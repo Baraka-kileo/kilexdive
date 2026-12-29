@@ -351,6 +351,15 @@ impl Shown {
         (self.stay, self.end) = (stay, None);
     }
 
+    /// The area of each item of a list on the screen, or of the whole answer if it has none.
+    fn items(&self) -> Vec<Bounds> {
+        let top = self.y.min(self.lowest - (self.height * self.unit) as i32);
+        items(&self.ink.lines).into_iter().map(|(from, to)| {
+            let row = |v: f32| top + ((PAD.1 + v) * self.unit) as i32;
+            (self.x, row(from), self.x + (self.width * self.unit) as i32, row(to))
+        }).collect()
+    }
+
     /// Whether another frame would look different.
     fn moving(&self) -> bool {
         self.since.elapsed().as_secs_f32() < ENTER || self.ink.busy()
@@ -391,6 +400,25 @@ impl Shown {
         let shift = ((1. - come) * RISE * self.unit) as i32;
         panel.present_scaled(self.x - edge, y - edge + shift, &pixmap, scale / self.grow, (come * go).clamp(0.02, 1.));
     }
+}
+
+/// Top and bottom of each item of a list, or of everything if there is no list.
+pub(crate) fn items(lines: &[Line]) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let mut inside = false;
+    for line in lines {
+        // The next lines of an item are moved in like its first one.
+        inside = line.mark.is_some() || inside && line.words.first().is_some_and(|w| w.x >= INDENT);
+        match out.last_mut() {
+            Some(item) if inside && line.mark.is_none() => item.1 = line.top + LINE,
+            _ if inside => out.push((line.top, line.top + LINE)),
+            _ => {}
+        }
+    }
+    if out.is_empty() && let Some(last) = lines.last() {
+        out.push((0., last.top + LINE));
+    }
+    out
 }
 
 /// The screen in use, screen positions per unit of size, and how many lines a card there can hold.
@@ -530,6 +558,7 @@ fn run(rx: mpsc::Receiver<Message>) {
                 panel.set_visible(false);
                 visible = false;
                 *AREA.lock() = None;
+                crate::sources::forget();
             }
             continue;
         };
@@ -540,6 +569,9 @@ fn run(rx: mpsc::Receiver<Message>) {
             panel.raise();
             panel.set_visible(true);
             visible = true;
+        }
+        if s.stay.is_some() && crate::sources::any() {
+            crate::sources::hover(&s.items());
         }
     }
 }
@@ -774,6 +806,16 @@ mod tests {
             }
         }
         assert!(!ink.busy());
+    }
+
+    #[test]
+    fn each_item_of_a_list_has_its_own_area() {
+        let lines = wrap("**Buses work**\n- Quieter, in two cities, and riders like that very much indeed today\n- Tickets cost the same\nThat is all.", WIDTH);
+        let areas = items(&lines);
+        assert_eq!(areas.len(), 2);
+        assert!(areas[0].1 - areas[0].0 > LINE && areas[1].1 - areas[1].0 == LINE && areas[0].1 <= areas[1].0);
+        assert_eq!(items(&wrap("Only words.", WIDTH)).len(), 1);
+        assert!(items(&[]).is_empty());
     }
 
     #[test]

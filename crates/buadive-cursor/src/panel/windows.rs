@@ -13,11 +13,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageExtraInfo,
-    GetWindowRect, LoadCursorW, PeekMessageW, SetCursor, IDC_HAND, MA_NOACTIVATE, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageExtraInfo,
+    GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, PeekMessageW, SetCursor, IDC_HAND, MA_NOACTIVATE, WINDOW_EX_STYLE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR,
     RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    TranslateMessage, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -230,6 +230,27 @@ pub(crate) fn animations_on() -> bool {
 /// Whether the left button is down, or was pressed since the last call.
 pub(crate) fn left_pressed() -> bool {
     (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8001) != 0
+}
+
+/// The window at a point, and the main window it belongs to. Our own see-through panels do not count.
+pub(crate) fn window_at(x: i32, y: i32) -> Option<(isize, isize)> {
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return None;
+        }
+        Some((GetAncestor(hit, GA_ROOT).0 as isize, GetAncestor(hit, GA_ROOTOWNER).0 as isize))
+    }
+}
+
+/// Where a window is now. `None` once it is closed, hidden or minimised.
+pub(crate) fn window_place(window: isize) -> Option<(i32, i32, i32, i32)> {
+    let hwnd = HWND(window as *mut core::ffi::c_void);
+    let mut r = RECT::default();
+    unsafe {
+        let there = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok();
+        there.then_some((r.left, r.top, r.right, r.bottom))
+    }
 }
 
 pub(crate) fn escape_down() -> bool {

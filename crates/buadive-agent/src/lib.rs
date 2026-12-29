@@ -10,6 +10,8 @@ mod commands;
 mod draw_tool;
 mod eyes;
 mod ideas;
+mod lesson;
+mod spoken;
 mod links;
 mod local;
 mod pointing;

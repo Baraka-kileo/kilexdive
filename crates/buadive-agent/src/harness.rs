@@ -575,8 +575,10 @@ impl AgentHarness {
         };
         // Notes about the last job would only be in the way of another one.
         if new_job {
-            buadive_cursor::clear_notes();
+            buadive_cursor::clear_marks();
         }
+        // Stopped, failed or crashed: no mark of this job stays.
+        let mut marks = crate::lesson::Marks::default();
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
             .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
@@ -661,6 +663,7 @@ impl AgentHarness {
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
         let mut last_action_report = String::new();
+        let mut lesson_lost = false;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = mouse_note;
@@ -933,7 +936,7 @@ impl AgentHarness {
                         log("Dropped a request without anything to do", &input.text);
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_notes();
+                        buadive_cursor::clear_marks();
                     }
                     Change::Interrupt(next) => {
                         log("Paused task", &input.text);
@@ -955,7 +958,7 @@ impl AgentHarness {
                         }
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_notes();
+                        buadive_cursor::clear_marks();
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
@@ -965,7 +968,7 @@ impl AgentHarness {
                             task_record.remember_words(&input);
                         } else {
                             task_record.start_job(&input);
-                            buadive_cursor::clear_notes();
+                            buadive_cursor::clear_marks();
                         }
                     }
                 }
@@ -1893,7 +1896,7 @@ impl AgentHarness {
                 answered = answered.max(agenda::finished_requests(&input.text).len());
             }
             if std::mem::take(&mut question_goes_on) {
-                buadive_cursor::clear_notes();
+                buadive_cursor::clear_marks();
                 recovery_note = "The user went on with their question. Notes written for its first half were removed. Give one answer to the whole question.".into();
             }
 
@@ -2438,7 +2441,7 @@ impl AgentHarness {
                         if stream_answer && answer.len() <= 16_384 {
                             answer.push_str(&t);
                             if let Some(text) = partial_answer(&answer) {
-                                status_arc.write().draft_text = text;
+                                status_arc.write().draft_text = crate::lesson::draft(&text);
                             }
                         }
                         if json.len() <= 4096 {
@@ -3300,6 +3303,7 @@ impl AgentHarness {
                             }
                         }
                     }
+                    steps = crate::lesson::tidy(steps);
                     // The rest was planned for a screen that never came.
                     if stream_failed {
                         task_record.reopen(&ticked);
@@ -3474,6 +3478,8 @@ impl AgentHarness {
                             }
                         }
                     }
+                    // A lesson showed everything already, so its last words need only the notch.
+                    let mut taught = false;
                     for (idx, mut planned) in batch_steps.into_iter().enumerate() {
                         let next_step = later_steps.pop_front();
                         // Never replay an action that already executed incrementally during streaming!
@@ -3794,7 +3800,7 @@ impl AgentHarness {
                                 break;
                             }
                             final_success = need == Need::Nothing && !is_clarification_or_incomplete(&final_summary);
-                            final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true)
+                            final_quiet = (taught || planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true))
                                 && task_record.open_items().is_empty();
                             if need == Need::Nothing && !is_placeholder_done(&final_summary) {
                                 final_summary = with_open_items(final_summary, &task_record);
@@ -3918,7 +3924,7 @@ impl AgentHarness {
                             _ => Look::Settled,
                         };
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom")
-                            || crate::executor::waits_for_click(&planned.tool, &planned.args);
+                            || crate::lesson::way(&planned.tool, &planned.args).is_some();
                         let awaited = if idx > 0 {
                             crate::ahead::waits_for(&planned, plan_snap.as_ref(), last_snap.as_ref())
                         } else {
@@ -3938,6 +3944,9 @@ impl AgentHarness {
                                     there?;
                                 }
                                 let last_snap = if awaited.is_some() { &shown } else { &last_snap };
+                                if crate::lesson::way(&planned.tool, &planned.args).is_some() {
+                                    return self.executor.teach(&planned.args, last_snap.as_ref(), &cfg, hub, &self.live_status).await;
+                                }
                                 match consent {
                                     Some(given) => self.executor.execute_asked(
                                         &planned.tool, &planned.args, last_snap.as_ref(), &cfg, hub, given).await,
@@ -3960,6 +3969,15 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx) => {
+                                        if crate::lesson::listens() {
+                                            if !ev.is_final {
+                                                // "Next" alone is clear sooner than the start of a question.
+                                                let known = crate::lesson::word(&ev.text).is_some();
+                                                self.send_when_over(&ev, if known { Duration::from_millis(600) } else { SENTENCE_END });
+                                                continue;
+                                            }
+                                            if crate::lesson::heard(&ev) { continue; }
+                                        }
                                         if self.set_aside(&input, &task_record, &ev) { continue; }
                                         if is_watch_tool {
                                             transition = agenda::route(&input, &ev);
@@ -4026,9 +4044,7 @@ impl AgentHarness {
                                     &exec.summary,
                                     VerificationState::Executed,
                                 );
-                                // A guided click is one step of a longer job, not the whole answer.
-                                let guided = crate::executor::waits_for_click(&exec.tool, &planned.args);
-                                plan_log.worked(&planned_for.text, if guided { "guided_click" } else { exec.tool.as_str() });
+                                plan_log.worked(&planned_for.text, exec.tool.as_str());
                                 // Track exact canvas shape geometry & labels across turns (100% general
                                 // across Excalidraw, Figma, Paint, Slides, Miro, etc.)!
                                 if last_snap.as_ref().is_some_and(is_canvas_app_snap) {
@@ -4158,6 +4174,16 @@ impl AgentHarness {
                                     recent_actions.remove(0);
                                 }
 
+                                if let Some(way) = crate::lesson::way(&exec.tool, &planned.args) {
+                                    // The user has clicked since, so nothing is where it was.
+                                    if pinned_hwnd.is_none() { last_snap = None; }
+                                    if way == crate::lesson::Way::Choose {
+                                        // What comes next depends on the choice.
+                                        plan_log.failed(&planned_for.text);
+                                        break;
+                                    }
+                                    taught = true;
+                                }
                                 if let Some(img) = exec.attached_image {
                                     pending_images.push(img);
                                     if needs_visual_verify
@@ -4269,6 +4295,16 @@ impl AgentHarness {
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
+                                if crate::lesson::way(&planned.tool, &planned.args).is_some() {
+                                    if pinned_hwnd.is_none() { last_snap = None; }
+                                    // The AI is asked once for the rest of a lesson, not again and again.
+                                    if std::mem::replace(&mut lesson_lost, true) {
+                                        final_summary = "I can't find the next step on this screen.".into();
+                                        final_success = false;
+                                        aborted = true;
+                                    }
+                                    break;
+                                }
                                 // Only the user can go on here, and asking the AI would not change that.
                                 if emsg.contains(crate::executor::ADMIN_WINDOW) {
                                     let title = last_snap.as_ref().map_or("", |s| s.window.title.trim());
@@ -4306,6 +4342,10 @@ impl AgentHarness {
             final_summary = with_open_items(format!("Reached max steps ({}).", cfg.max_steps), &task_record);
         }
 
+        let (text, sources) = crate::lesson::split_sources(&final_summary);
+        buadive_cursor::set_sources(crate::lesson::source_places(&sources, last_snap.as_ref()));
+        final_summary = text;
+
         // The action cue fades independently, even for tasks shorter than one frame.
         if let Some(ref flag) = self.dom_watch_flag {
             flag.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4332,6 +4372,9 @@ impl AgentHarness {
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
         let about = crate::about::find(&final_summary, last_snap.as_ref(), started);
+        // They leave by themselves once they are read. A drawing the user asked for outlives a failure.
+        marks.may_stay = !self.hub.is_cancelled();
+        if !final_success { buadive_cursor::clear_marks(); }
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -4496,18 +4539,23 @@ impl AgentHarness {
         if !agenda::waits_for_ending(input, ev) {
             return false;
         }
+        self.send_when_over(ev, SENTENCE_END);
+        true
+    }
+
+    /// Sends these words again as a whole sentence, if no others come.
+    fn send_when_over(&self, ev: &SteerEvent, silence: Duration) {
         let mut whole = ev.clone();
         whole.is_final = true;
         let hub = self.hub.clone();
         let epoch = hub.cancel_epoch();
         let mut later = hub.subscribe();
         tokio::spawn(async move {
-            let silent = tokio::time::timeout(SENTENCE_END, next_user_intent(&mut later)).await.is_err();
+            let silent = tokio::time::timeout(silence, next_user_intent(&mut later)).await.is_err();
             if silent && hub.cancel_epoch() == epoch {
                 hub.send(whole);
             }
         });
-        true
     }
 
     /// Waits for the user to speak, or to do their part on the screen. Watching asks no AI.
@@ -4586,7 +4634,7 @@ impl AgentHarness {
                 }
                 if agenda::is_discard(&ev.text) {
                     task.start_job(ev);
-                    buadive_cursor::clear_notes();
+                    buadive_cursor::clear_marks();
                 } else {
                     task.remember_words(ev);
                 }
@@ -4727,7 +4775,7 @@ fn needs_a_look(steps: &[PlannedStep], parts: usize) -> bool {
 
 /// Sends, pays or deletes, by the first word of the button, also in Swahili and a few other languages.
 /// Only for looking at the result: "Submit" on every page of a form is fine to press.
-fn cannot_be_undone(step: &PlannedStep) -> bool {
+pub(crate) fn cannot_be_undone(step: &PlannedStep) -> bool {
     const FIRST_WORDS: &[&str] = &["send", "submit", "post", "publish", "pay", "checkout", "buy", "order", "delete", "remove",
         "tuma", "lipa", "futa", "nunua", "chapisha", "enviar", "pagar", "eliminar", "envoyer", "payer", "supprimer", "senden",
         "bezahlen", "löschen"];

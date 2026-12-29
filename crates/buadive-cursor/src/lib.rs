@@ -26,7 +26,7 @@ pub mod som;
 pub mod style;
 pub mod typography;
 
-pub use annotate::{clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{clear_marks, clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{
     bubble_answer, bubble_area, bubble_open, bubble_time, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
@@ -54,9 +54,11 @@ pub use input::{
 pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
-pub use notes::{clear_notes, show_notes, wait_for_note_click, Note, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
+pub use notes::{clear_notes, marks_follow_voice, show_guide, show_notes, Guiding, Note, Touch, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
 pub use overlay::{pointer_position, show_pointer_sample, CursorAnimator, CursorState, Shape};
 mod recycle;
+mod sources;
+pub use sources::set_sources;
 pub use recycle::{find_binned, put_back, recycle_files, Binned};
 pub use record::{record_layer, record_layer_gone};
 pub use panel::active_monitor;
