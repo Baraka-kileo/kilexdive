@@ -6,7 +6,7 @@ use buadive_agent::ask::Ask;
 use buadive_core::SteeringHub;
 use buadive_voice::VoiceEngine;
 
-const FULL_CONTROL: &str = "Full control";
+const FULL_CONTROL: &str = "Stop asking";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmOutcome {
@@ -116,7 +116,7 @@ fn spoken(heard: &str, ask: &Ask) -> Option<ConfirmOutcome> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn choices(ask: &Ask) -> Vec<(String, ConfirmOutcome)> {
     // The first label comes from the screen, so it may not look like one of the others.
-    let clash = ["no", "full control"].iter().any(|l| ask.yes.trim().eq_ignore_ascii_case(l));
+    let clash = ["no", "stop asking"].iter().any(|l| ask.yes.trim().eq_ignore_ascii_case(l));
     let yes = if clash || ask.yes.trim().is_empty() { "Yes".to_string() } else { ask.yes.clone() };
     let mut list = vec![(yes, ConfirmOutcome::Approved), ("No".into(), ConfirmOutcome::Denied)];
     if !ask.always {
@@ -215,9 +215,9 @@ mod tests {
     #[test]
     fn a_confirm_button_from_the_screen_cannot_pose_as_another_one() {
         let labels = |a: &Ask| choices(a).into_iter().map(|c| c.0).collect::<Vec<_>>();
-        assert_eq!(labels(&ask("Send", false)), ["Send", "No", "Full control"]);
+        assert_eq!(labels(&ask("Send", false)), ["Send", "No", "Stop asking"]);
         assert_eq!(labels(&ask("Pay now", true)), ["Pay now", "No"]);
-        assert_eq!(labels(&ask("full control", false))[0], "Yes");
+        assert_eq!(labels(&ask("stop asking", false))[0], "Yes");
         assert_eq!(labels(&ask("No", false))[0], "Yes");
     }
 

@@ -660,7 +660,7 @@ mod tests {
             ("list", LIST, vec![]),
             ("undo", "3 photos are in Trip.", labels(&["Undo"])),
             ("two", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Send", "No"])),
-            ("three", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Send", "No", "Full control"])),
+            ("three", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Send", "No", "Stop asking"])),
             ("choice", "I found three trains that arrive before noon. Which one do you want?", labels(&["The 08:10", "The 09:25", "The 10:40 with one change"])),
         ]
     }
