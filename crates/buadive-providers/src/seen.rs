@@ -1,7 +1,7 @@
 //! Leaves out of a request what the same conversation already holds: an unchanged picture, and the
 //! lines of the screen list that are still the same. Belongs to one live process, because a new one
 //! has seen nothing.
-use crate::types::ChatImage;
+use crate::types::{ChatImage, TurnRequest};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const SCREEN: &str = "\nCURRENT SCREEN UIA DOM:\n";
@@ -96,6 +96,25 @@ impl Seen {
     }
 }
 
+/// What the conversation of any AI holds. Empty while a turn runs, so that one which fails or is stopped
+/// is followed by the whole screen again.
+#[derive(Default)]
+pub(crate) struct Held(tokio::sync::Mutex<Seen>);
+
+impl Held {
+    /// The request without what is already held. Hand the second part to `keep` once it is answered.
+    pub async fn shorten(&self, req: &TurnRequest, new_conversation: bool) -> (TurnRequest, Seen) {
+        let held = std::mem::take(&mut *self.0.lock().await);
+        let mut seen = if new_conversation { Seen::default() } else { held };
+        let (prompt, images) = seen.shorten(&req.prompt, &req.images);
+        (TurnRequest { prompt, images, ..req.clone() }, seen)
+    }
+
+    pub async fn keep(&self, seen: Seen) {
+        *self.0.lock().await = seen;
+    }
+}
+
 /// An old request without its screen list, for a process that takes over.
 pub(crate) fn without_screen(prompt: &str) -> String {
     parts(prompt).map_or_else(|| prompt.to_owned(), |(before, ..)| before.to_owned())
@@ -144,6 +163,21 @@ mod tests {
             seen.shorten(&request(4, "Maps", &next), &[]).0.contains("number 7")
         }).count();
         assert_eq!(whole, 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_an_answer_is_followed_by_the_whole_screen() {
+        let held = Held::default();
+        let req = TurnRequest { prompt: request(1, "Mail", &list(40)), images: vec![], model: String::new(),
+            effort: buadive_core::ReasoningEffort::Low, new_session: false, system_prompt: String::new() };
+        let (_, seen) = held.shorten(&req, true).await;
+        held.keep(seen).await;
+        assert!(held.shorten(&req, false).await.0.prompt.contains("exactly the list"));
+        // That one was never answered.
+        let (whole, seen) = held.shorten(&req, false).await;
+        assert_eq!(whole.prompt, req.prompt);
+        held.keep(seen).await;
+        assert_eq!(held.shorten(&req, true).await.0.prompt, req.prompt, "a new conversation");
     }
 
     #[test]

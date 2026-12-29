@@ -24,8 +24,8 @@ pub struct ProviderEngine {
     warm_claude: Arc<Mutex<HashMap<Option<uuid::Uuid>, Arc<WarmClaudeClient>>>>,
     warm_byok: Arc<WarmByokClient>,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
-    /// What the conversations of these two sorts of command line sessions already hold.
-    cli_seen: Arc<Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), crate::seen::Seen>>>,
+    /// What the command line sessions above and below already hold.
+    cli_held: Arc<Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<crate::seen::Held>>>>,
     opencode_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     cli_cancel: Arc<Notify>,
     readiness: ReadinessCache,
@@ -47,7 +47,7 @@ impl Default for ProviderEngine {
             warm_claude: Arc::new(Mutex::new(HashMap::new())),
             warm_byok: Arc::new(WarmByokClient::new()),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
-            cli_seen: Default::default(),
+            cli_held: Default::default(),
             opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
             cli_cancel: Arc::new(Notify::new()),
             readiness: ReadinessCache::new(),
@@ -84,7 +84,7 @@ impl ProviderEngine {
             warm_claude: self.warm_claude.clone(),
             warm_byok: self.warm_byok.clone(),
             grok_sessions: self.grok_sessions.clone(),
-            cli_seen: self.cli_seen.clone(),
+            cli_held: self.cli_held.clone(),
             opencode_sessions: self.opencode_sessions.clone(),
             cli_cancel: self.cli_cancel.clone(),
             readiness: self.readiness.clone(),
@@ -547,7 +547,8 @@ impl ProviderEngine {
             } else {
                 self.opencode_sessions.lock().await.get(&self.account).cloned()
             };
-            let (short, seen) = self.shorten_for_cli(kind, req, existing.is_some()).await;
+            let held = self.cli_held.lock().await.entry((kind.clone(), self.account)).or_default().clone();
+            let (short, seen) = held.shorten(req, existing.is_none()).await;
             let captured = Arc::new(parking_lot::Mutex::new(None));
             let res = run_cli_turn_with_opts(
                 kind,
@@ -562,7 +563,7 @@ impl ProviderEngine {
             )
             .await;
             if let Ok(resp) = res {
-                self.cli_seen.lock().await.insert((kind.clone(), self.account), seen);
+                held.keep(seen).await;
                 let new_sid = captured.lock().take();
                 if let Some(sid) = new_sid {
                     self.opencode_sessions.lock().await.insert(self.account, sid);
@@ -608,7 +609,8 @@ impl ProviderEngine {
                     (guard.get(&self.account).cloned().unwrap(), true)
                 }
             };
-            let (short, seen) = self.shorten_for_cli(kind, req, is_resume).await;
+            let held = self.cli_held.lock().await.entry((kind.clone(), self.account)).or_default().clone();
+            let (short, seen) = held.shorten(req, !is_resume).await;
             let res = run_cli_turn_with_opts(
                 kind,
                 self.account,
@@ -622,7 +624,7 @@ impl ProviderEngine {
             )
             .await;
             if res.is_ok() {
-                self.cli_seen.lock().await.insert((kind.clone(), self.account), seen);
+                held.keep(seen).await;
             }
             if res.is_err() && is_resume {
                 // If resume failed (e.g. session pruned), start a fresh Grok session cleanly
@@ -659,16 +661,6 @@ impl ProviderEngine {
             },
         )
         .await
-    }
-
-    /// The request as a resumed command line session needs it, and what that session holds afterwards.
-    /// Until the answer is there nothing counts as held, so a turn that fails or is stopped is followed
-    /// by the whole screen.
-    async fn shorten_for_cli(&self, kind: &ProviderKind, req: &TurnRequest, resumed: bool) -> (TurnRequest, crate::seen::Seen) {
-        let held = self.cli_seen.lock().await.remove(&(kind.clone(), self.account));
-        let mut seen = held.filter(|_| resumed).unwrap_or_default().without_picture();
-        let (prompt, images) = seen.shorten(&req.prompt, &req.images);
-        (TurnRequest { prompt, images, ..req.clone() }, seen)
     }
 
     pub async fn cancel_inflight(&self, kind: &ProviderKind) {
