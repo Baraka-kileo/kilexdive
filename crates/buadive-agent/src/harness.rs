@@ -4229,7 +4229,8 @@ impl AgentHarness {
                                     )
                                     .with_duration(exec.duration_ms),
                                 );
-                                if takes_the_desktop(&planned) || guided { hands.rest(); }
+                                // In a lesson the user's own clicks are part of it, and no reason to wait.
+                                if takes_the_desktop(&planned) || crate::lesson::way(&planned.tool, &planned.args).is_some() { hands.rest(); }
                                 proof.observe(proof_step(&planned, &exec, last_snap.as_ref()));
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
