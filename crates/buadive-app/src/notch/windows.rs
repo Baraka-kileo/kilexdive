@@ -390,6 +390,11 @@ unsafe extern "system" fn notch_wnd_proc(
                             let _ = TrackMouseEvent(&mut tme);
                         }
                         st.tracking_mouse = true;
+                        // It opens to say what is watched.
+                        if !buadive_core::heard::watching().is_empty() {
+                            st.last_tick = Instant::now();
+                            ensure_timer(hwnd, st, true);
+                        }
                     }
                     let before = st.hovered;
                     update_hover(st, x, y);
@@ -524,7 +529,7 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
 }
 
 pub(super) fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
-    if run && !st.timer_running {
+    if run && (!st.timer_running || std::mem::take(&mut st.slow)) {
         unsafe {
             let _ = SetTimer(hwnd, TIMER_ANIM_ID, 16, None);
         }
@@ -533,7 +538,17 @@ pub(super) fn ensure_timer(hwnd: HWND, st: &mut NotchWindowState, run: bool) {
         unsafe {
             let _ = KillTimer(hwnd, TIMER_ANIM_ID);
         }
-        st.timer_running = false;
+        (st.timer_running, st.slow) = (false, false);
+    }
+}
+
+/// Enough for the loader, and nearly free. The next `ensure_timer` makes it quick again.
+pub(super) fn slow_timer(hwnd: HWND, st: &mut NotchWindowState) {
+    if !st.slow {
+        unsafe {
+            let _ = SetTimer(hwnd, TIMER_ANIM_ID, 60, None);
+        }
+        (st.timer_running, st.slow) = (true, true);
     }
 }
 

@@ -220,28 +220,35 @@ struct Watch {
     id: u64,
     window: isize,
     place: Rect,
+    name: String,
 }
 
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 const MOST: usize = 5;
 
-fn drop_watch(uia: &UiaEngine, id: u64) -> bool {
+/// Changes the list and tells the notch.
+fn change<T>(how: impl FnOnce(&mut Vec<Watch>) -> T) -> T {
     let mut all = WATCHES.lock();
-    let before = all.len();
-    all.retain(|w| w.id != id);
-    set_watching(all.len());
-    uia.watch_end(id);
-    all.len() < before
+    let out = how(&mut all);
+    set_watching(all.iter().map(|w| lower(&w.name)).collect());
+    out
+}
+
+fn drop_watch(id: u64) -> bool {
+    change(|all| {
+        let before = all.len();
+        all.retain(|w| w.id != id);
+        all.len() < before
+    })
 }
 
 pub(crate) fn is_watching() -> bool {
     !WATCHES.lock().is_empty()
 }
 
-/// Ends all of them. Returns how many there were.
-pub(crate) fn stop_watching(uia: &UiaEngine) -> usize {
-    let ids: Vec<u64> = WATCHES.lock().iter().map(|w| w.id).collect();
-    ids.iter().filter(|id| drop_watch(uia, **id)).count()
+/// Ends all of them. Returns how many there were. Each one notices by itself at its next look.
+pub fn stop_watching() -> usize {
+    change(|all| std::mem::take(all).len())
 }
 
 fn unfinished_file(path: &Path) -> bool {
@@ -294,15 +301,11 @@ pub(crate) async fn start(uia: &UiaEngine, at: (i32, i32), file: Option<PathBuf>
         uia.watch_end(id);
         return Ok("I am already watching this.".into());
     }
-    {
-        let mut all = WATCHES.lock();
-        all.push(Watch { id, window: first.window, place });
-        set_watching(all.len());
-    }
+    change(|all| all.push(Watch { id, window: first.window, place, name: name.clone() }));
     tokio::spawn(follow(uia.clone(), id, by, growing, seen, place, name));
     Ok(match by {
-        By::Picture => "I will. I see no progress there, so I tell you when it stops moving. Keep it in view.".into(),
-        _ => "I will.".into(),
+        By::Picture => "I will. I see no progress there, so I tell you when it stops moving.".into(),
+        _ => "I will tell you.".into(),
     })
 }
 
@@ -316,6 +319,7 @@ async fn follow(uia: UiaEngine, id: u64, by: By, file: Option<PathBuf>, first: S
         let long = start.elapsed().as_secs();
         tokio::time::sleep(EVERY * if long < 120 { 1 } else if long < 900 { 2 } else { 4 }).await;
         if !WATCHES.lock().iter().any(|w| w.id == id) {
+            uia.watch_end(id);
             return;
         }
         if start.elapsed() > LONGEST {
@@ -346,7 +350,8 @@ async fn follow(uia: UiaEngine, id: u64, by: By, file: Option<PathBuf>, first: S
             verdict => break verdict,
         }
     };
-    if drop_watch(&uia, id) {
+    uia.watch_end(id);
+    if drop_watch(id) {
         tell(ending(&verdict, by, &name), if verdict == Verdict::Closed { None } else { Some(window) }).await;
     }
 }
@@ -501,6 +506,14 @@ mod tests {
         assert_eq!(percent_in("Render 45 percent"), Some(45.));
         assert_eq!(percent_in("ä 7%"), Some(7.));
         assert_eq!(percent_in("%"), None);
+    }
+
+    #[test]
+    fn the_notch_knows_what_is_watched_until_it_is_stopped() {
+        change(|all| all.push(Watch { id: 7, window: 1, place: Rect::default(), name: "Your export".into() }));
+        assert_eq!(buadive_core::heard::watching(), ["your export"]);
+        assert!(is_watching() && stop_watching() == 1 && !drop_watch(7), "so it tells nothing any more");
+        assert!(buadive_core::heard::watching().is_empty());
     }
 
     #[test]

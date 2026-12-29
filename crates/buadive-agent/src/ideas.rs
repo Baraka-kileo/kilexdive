@@ -189,6 +189,7 @@ pub(crate) async fn facts(uia: &UiaEngine, cfg: &AppConfig, input: &SteerEvent, 
     let words = spoken_words(&input.text);
     let start = &words[..words.len().min(2)];
     if !told.start.is_empty() && told.start != start {
+        pointing::unmark();
         *told = Told::default();
     }
     told.start = start.to_vec();
@@ -290,7 +291,7 @@ impl ToolExecutor {
         let started = Instant::now();
         let at = point(args);
         let output = match tool {
-            "stop_watching" => match watch::stop_watching(&self.uia) {
+            "stop_watching" => match watch::stop_watching() {
                 0 => "Nothing was watched.".into(),
                 _ => "I stopped watching.".to_string(),
             },
@@ -538,6 +539,7 @@ async fn do_rest(uia: &UiaEngine, args: &Value, hub: Option<SteeringHub>) -> Res
 }
 
 async fn apply(uia: UiaEngine, changes: Vec<rest::Change>, mut done: rest::Done, hub: Option<SteeringHub>) -> Result<String> {
+    let _names = NoNamesLeft;
     let mut hand = Hand::new(hub);
     let shown: Vec<usize> = (0..changes.len()).filter(|i| changes[*i].item.at.is_some()).collect();
     let names = shown.iter().filter_map(|i| {
@@ -594,7 +596,6 @@ async fn apply(uia: UiaEngine, changes: Vec<rest::Change>, mut done: rest::Done,
             ended = hand.wait(Duration::from_millis(60)).await;
         }
     }
-    hide_new_names();
     let all = finished.len();
     let left: Vec<rest::Change> = changes.into_iter().enumerate().filter(|(i, _)| !finished.contains(i)).map(|(_, c)| c).collect();
     if ended.is_some() && !left.is_empty() && failed.is_empty() {
@@ -621,6 +622,15 @@ async fn apply(uia: UiaEngine, changes: Vec<rest::Change>, mut done: rest::Done,
         }));
     }
     Ok(text)
+}
+
+/// The new names go with the job, however it ends.
+struct NoNamesLeft;
+
+impl Drop for NoNamesLeft {
+    fn drop(&mut self) {
+        hide_new_names();
+    }
 }
 
 fn is_between(path: &Path) -> bool {

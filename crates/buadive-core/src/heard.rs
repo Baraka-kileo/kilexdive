@@ -1,6 +1,6 @@
 //! Tells a listener what the microphone hears while it hears it, so that "this" can be tied to the place
 //! the mouse was at. Without a listener it costs nothing.
-use std::sync::atomic::{AtomicUsize, Ordering};
+use parking_lot::Mutex;
 use std::sync::OnceLock;
 
 pub enum Heard<'a> {
@@ -24,16 +24,17 @@ pub fn heard(what: Heard<'_>) {
     }
 }
 
-static WATCHING: AtomicUsize = AtomicUsize::new(0);
+static WATCHING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static WATCHING_CHANGED: OnceLock<fn()> = OnceLock::new();
 
-/// How many things are watched until they are finished. The notch shows a small ring for them.
-pub fn watching() -> usize {
-    WATCHING.load(Ordering::Relaxed)
+/// The names of what is watched until it is finished. The notch shows a small loader for them.
+pub fn watching() -> Vec<String> {
+    WATCHING.lock().clone()
 }
 
-pub fn set_watching(count: usize) {
-    if WATCHING.swap(count, Ordering::Relaxed) != count && let Some(changed) = WATCHING_CHANGED.get() {
+pub fn set_watching(names: Vec<String>) {
+    let before = std::mem::replace(&mut *WATCHING.lock(), names.clone());
+    if before != names && let Some(changed) = WATCHING_CHANGED.get() {
         changed();
     }
 }

@@ -427,6 +427,7 @@ impl AgentHarness {
                 }
             }
         }
+        let _marks = crate::pointing::NoMarksLeft;
         let _run_guard = RunActiveGuard {
             live_status: Arc::clone(&self.live_status),
             dom_watch_flag: self.dom_watch_flag.clone(),

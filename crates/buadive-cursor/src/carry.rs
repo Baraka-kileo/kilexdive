@@ -56,17 +56,35 @@ pub fn carry(load: Load, told: mpsc::Sender<Carried>, keep: mpsc::Receiver<bool>
         _ => None,
     };
     let look = Look::of(&load, picture.as_ref());
-    *TAKEN.lock() = Some(Taken { load, picture });
     let own = NEXT.fetch_add(1, Ordering::SeqCst);
-    CARRYING.store(own, Ordering::SeqCst);
+    {
+        let mut taken = TAKEN.lock();
+        *taken = Some(Taken { load, picture });
+        CARRYING.store(own, Ordering::SeqCst);
+    }
     std::thread::Builder::new().name("buadive-carry".into()).spawn(move || {
+        let hands = Hands(own);
         if let Err(e) = follow(own, &look, &told, &keep) {
             tracing::warn!("Carrying ended: {e:#}");
         }
-        let _ = CARRYING.compare_exchange(own, 0, Ordering::SeqCst, Ordering::SeqCst);
+        drop(hands);
         let _ = told.send(Carried::LetGo);
     })?;
     Ok(())
+}
+
+/// Empties the hands when carrying ends, also after an error.
+struct Hands(u64);
+
+impl Drop for Hands {
+    fn drop(&mut self) {
+        let mut taken = TAKEN.lock();
+        // Unless something newer was picked up.
+        if [0, self.0].contains(&CARRYING.load(Ordering::SeqCst)) {
+            *taken = None;
+            CARRYING.store(0, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Puts what was picked up on the clipboard.
@@ -120,10 +138,22 @@ fn follow(own: u64, look: &Look, told: &mpsc::Sender<Carried>, keep: &mpsc::Rece
     let start = Instant::now();
     let mut clicks = Clicks::default();
     let (mut unit, mut picture, mut at, mut shown) = (0., None, None, false);
+    // It fades where it is. The panel itself goes with this function, whatever happens.
+    let leave = |picture: &Option<Pixmap>, at: Option<(i32, i32)>, unit: f32| {
+        if let (Some(picture), Some((x, y))) = (picture, at) {
+            for step in (0..6).rev() {
+                panel.present(x + (16. * unit) as i32, y + (14. * unit) as i32, picture, step as f32 / 6.);
+                std::thread::sleep(Duration::from_millis(14));
+            }
+        }
+        panel.set_visible(false);
+    };
     while CARRYING.load(Ordering::SeqCst) == own && start.elapsed() < LONGEST {
         pump_messages();
-        if escape_down() && !crate::is_synthetic_escape_active() {
-            return Ok(());
+        // Without anybody who listens it can never be dropped.
+        let alone = matches!(keep.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        if alone || escape_down() && !crate::is_synthetic_escape_active() {
+            break;
         }
         if let Some((x, y)) = crate::cursor_pos() {
             if unit_at(x, y) != unit {
@@ -148,12 +178,14 @@ fn follow(own: u64, look: &Look, told: &mpsc::Sender<Carried>, keep: &mpsc::Rece
                 while keep.try_recv().is_ok() {}
                 told.send(Carried::Clicked(x, y))?;
                 if keep.recv_timeout(Duration::from_secs(3)).unwrap_or(false) {
+                    leave(&picture, at, unit);
                     return Ok(());
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    leave(&picture, at, unit);
     Ok(())
 }
 
@@ -280,6 +312,24 @@ mod tests {
         assert!(!clicks.see(true));
         assert!(clicks.see(false));
         assert!(!clicks.see(false));
+    }
+
+    #[test]
+    fn nothing_stays_at_the_mouse() {
+        let pick = || {
+            let ((tell, told), (answer, keep)) = (mpsc::channel(), mpsc::channel());
+            carry(Load::Text("a".into()), tell, keep).unwrap();
+            (told, answer)
+        };
+        let ends = |told: &mpsc::Receiver<Carried>| told.recv_timeout(Duration::from_secs(5)) == Ok(Carried::LetGo);
+        let (first, _keep) = pick();
+        let (second, _keep_too) = pick();
+        assert!(ends(&first), "a new one takes the place of the old one");
+        assert!(is_carrying() && let_go() && ends(&second));
+        assert!(!is_carrying() && TAKEN.lock().is_none() && !let_go());
+        let (third, answer) = pick();
+        drop(answer);
+        assert!(ends(&third) && !is_carrying(), "whoever listened is gone");
     }
 
     #[test]

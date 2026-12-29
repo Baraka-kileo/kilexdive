@@ -26,12 +26,12 @@ pub mod som;
 pub mod style;
 pub mod typography;
 
-pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{bubble_answer, hide_bubble, show_bubble, Bubble, Near};
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{
-    clipboard_give_back, clipboard_keep, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
+    clipboard_count, clipboard_give_back, clipboard_keep, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,
 };
 pub use cv_watch::{

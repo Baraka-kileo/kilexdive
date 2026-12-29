@@ -36,6 +36,8 @@ const REST: i64 = 120;
 const MOST_THINGS: usize = 6;
 
 static TRACKS: Mutex<VecDeque<Track>> = Mutex::new(VecDeque::new());
+/// The marks that are on the screen now.
+static MARKS: Mutex<Vec<AnnotationItem>> = Mutex::new(Vec::new());
 static POINTED: Mutex<Option<(Instant, Rect)>> = Mutex::new(None);
 
 /// Starts to notice where the mouse is while the user speaks.
@@ -389,9 +391,27 @@ fn role(role: &str) -> &str {
     }
 }
 
+/// Takes the numbers away, with the answer, the next request, Stop or an error.
+pub(crate) fn unmark() {
+    let marks = std::mem::take(&mut *MARKS.lock());
+    if !marks.is_empty() {
+        buadive_cursor::remove_screen_annotations(marks);
+    }
+}
+
+/// Lives as long as a job, so that no way out of it can leave a mark behind.
+pub(crate) struct NoMarksLeft;
+
+impl Drop for NoMarksLeft {
+    fn drop(&mut self) {
+        unmark();
+    }
+}
+
 fn mark(seen: &[(Point, SeenAt)]) {
+    unmark();
     let several = seen.len() > 1;
-    let items = seen.iter().enumerate().map(|(i, (at, s))| {
+    let items: Vec<AnnotationItem> = seen.iter().enumerate().map(|(i, (at, s))| {
         let r = area_or_near(s, *at);
         let air = if several { 0 } else { 4 };
         AnnotationItem::Box {
@@ -403,9 +423,10 @@ fn mark(seen: &[(Point, SeenAt)]) {
             label: several.then(|| format!("#{}", i + 1)),
             fill_alpha: Some(0),
         }
-    });
-    // Numbers stay long enough for an answer that names them.
-    let _ = buadive_cursor::show_screen_annotations(items.collect(), if several { 20_000 } else { 2_600 }, false);
+    }).collect();
+    MARKS.lock().clone_from(&items);
+    // They go with the answer. The time is only for an answer that never comes.
+    let _ = buadive_cursor::show_screen_annotations(items, if several { 15_000 } else { 2_600 }, false);
 }
 
 fn picture(r: Rect) -> Option<ChatImage> {
@@ -511,6 +532,19 @@ mod tests {
         let track = track_for(&tracks, &words("what does this mean"), Some(2));
         assert_eq!(track.mouse, [(0, (5, 5))]);
         assert_eq!(track_for(&tracks, &words("what does this mean"), None).mouse.len(), 1);
+    }
+
+    #[test]
+    fn marks_go_whatever_ends_the_job() {
+        let item = AnnotationItem::Label { x: 1, y: 1, text: "#1".into(), color: None };
+        for crash in [false, true] {
+            MARKS.lock().push(item.clone());
+            let job = std::panic::catch_unwind(|| {
+                let _marks = NoMarksLeft;
+                assert!(!crash, "a job that fails");
+            });
+            assert!(job.is_err() == crash && MARKS.lock().is_empty());
+        }
     }
 
     #[test]
