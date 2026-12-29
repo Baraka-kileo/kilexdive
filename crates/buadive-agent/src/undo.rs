@@ -17,6 +17,8 @@ const REDO: &str = if cfg!(target_os = "macos") { "cmd+shift+z" } else { "ctrl+y
 #[derive(Debug, Clone)]
 enum Step {
     Files(Vec<Binned>),
+    /// Files with a new name.
+    Renamed(crate::rest::Done),
     /// A text box and what it read before and after.
     Typed { window: isize, name: String, before: String, after: String },
 }
@@ -65,7 +67,7 @@ impl Kit {
     /// Whether "undo" now means these steps and not the app in front.
     fn ready(&self, front: isize) -> bool {
         self.kept.last().is_some_and(|k| k.at.elapsed() < FRESH && match &k.step {
-            Step::Files(_) => true,
+            Step::Files(_) | Step::Renamed(_) => true,
             Step::Typed { window, .. } => *window == front,
         })
     }
@@ -105,7 +107,7 @@ fn changes_something(tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> boo
         "open_app" | "open_url" | "open_path" | "switch_tab" | "focus_window" | "list_apps" | "list_files" | "list_windows" | "read_file"
         | "scroll" | "note" | "draw" | "annotate_screen" | "highlight" | "clear_annotations" | "show_numbers" | "hide_numbers" | "inspect"
         | "screenshot" | "snippet" | "wait" | "watch_dom" | "clipboard_read" | "memory_search" | "memory_read" | "memory_save"
-        | "app_control" | "done" => false,
+        | "app_control" | "done" | "tell_when" | "stop_watching" | "carry" | "let_go" => false,
         // Only puts the cursor in a box.
         "click" => {
             let text = |key: &str| args.get(key).and_then(Value::as_str);
@@ -122,7 +124,7 @@ pub(crate) fn is_meant(tool: &str, args: &Value) -> bool {
     }
     let kit = KIT.lock();
     let said = args.get("last").and_then(Value::as_bool) == Some(true);
-    (said || matches!(kit.kept.last(), Some(Kept { step: Step::Files(_), .. }))) && kit.ready(front())
+    (said || matches!(kit.kept.last(), Some(Kept { step: Step::Files(_) | Step::Renamed(_), .. }))) && kit.ready(front())
 }
 
 /// Files that went to the Recycle Bin after `since`. Looks for them there, so that only what can come back
@@ -131,6 +133,11 @@ pub(crate) fn binned(paths: &[String], since: SystemTime) {
     if let Some(files) = buadive_cursor::find_binned(paths, since) {
         KIT.lock().add(Step::Files(files));
     }
+}
+
+/// Files that have their new names now.
+pub(crate) fn renamed(done: crate::rest::Done) {
+    KIT.lock().add(Step::Renamed(done));
 }
 
 /// Text that is known to have arrived in this box.
@@ -147,18 +154,28 @@ pub(crate) fn typed(window: isize, field: &UiNode, before: Option<&str>, after: 
 pub(crate) async fn run(uia: &UiaEngine) -> String {
     let steps = KIT.lock().take();
     let (mut files, mut wanted, mut texts, mut lost) = (0, 0, 0, 0);
+    let mut names = None;
     for step in steps {
         match step {
             Step::Files(list) => {
                 wanted += list.len();
                 files += tokio::task::spawn_blocking(move || buadive_cursor::put_back(&list)).await.unwrap_or(0);
             }
+            Step::Renamed(done) => {
+                let stuck = tokio::task::spawn_blocking(move || done.undo()).await.unwrap_or(1);
+                names = Some(names.unwrap_or(0) + stuck);
+            }
             Step::Typed { window, name, before, after } => {
                 if restore_text(uia, window, &name, &before, &after).await { texts += 1 } else { lost += 1 }
             }
         }
     }
-    said(files, wanted, texts, lost)
+    match names {
+        Some(0) if (wanted, texts, lost) == (0, 0, 0) => "The old names are back.".into(),
+        Some(0) => format!("The old names are back. {}", said(files, wanted, texts, lost)),
+        Some(n) => format!("{n} could not get their old names back."),
+        None => said(files, wanted, texts, lost),
+    }
 }
 
 fn said(files: usize, wanted: usize, texts: usize, lost: usize) -> String {
@@ -244,6 +261,25 @@ mod tests {
         assert!(!kit.offer() && kit.ready(5));
         kit.will_change();
         assert!(!kit.ready(5), "the last action was another one");
+    }
+
+    #[test]
+    fn new_names_of_files_can_be_taken_back() {
+        let folder = std::env::temp_dir().join(format!("buadive-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (old, new) = (folder.join("old.txt"), folder.join("new.txt"));
+        std::fs::write(&new, "text").unwrap();
+        let mut kit = Kit::new();
+        kit.job = 1;
+        kit.will_change();
+        kit.add(Step::Renamed(crate::rest::Done(vec![(old.clone(), new.clone())])));
+        assert!(kit.offer() && kit.ready(0), "in any window");
+        for step in kit.take() {
+            let Step::Renamed(done) = step else { panic!("another step") };
+            assert_eq!(done.undo(), 0);
+        }
+        assert!(old.exists() && !new.exists());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

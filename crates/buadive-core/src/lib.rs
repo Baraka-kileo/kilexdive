@@ -1,6 +1,7 @@
 pub mod app_command;
 pub mod app_notes;
 pub mod config;
+pub mod heard;
 pub mod indonesian;
 pub mod later;
 pub mod memory;

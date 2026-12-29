@@ -16,8 +16,8 @@ pub use helper::{
     UIA_HELPER_TIMEOUT,
 };
 pub use types::{
-    page_area, verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
-    UiSnapshot, WindowInfo,
+    page_area, verify_live_target, BrowserTab, Rect, SeenAt, TargetVerification, UiAction, UiLayer, UiNode,
+    UiSnapshot, WatchSample, WindowInfo,
 };
 pub use watcher::{UiaChangeSignal, UiaEventWatcher};
 #[cfg(target_os = "macos")]

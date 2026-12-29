@@ -215,6 +215,10 @@ pub(super) fn ensure_timer(_: Window, st: &mut NotchWindowState, run: bool) {
     st.timer_running = run;
 }
 
+pub(super) fn slow_timer(_: Window, st: &mut NotchWindowState) {
+    st.timer_running = true;
+}
+
 /// The notch stays on the main display, where the camera housing is.
 pub(super) fn follow_display(_: &mut NotchWindowState, _active: bool) {}
 

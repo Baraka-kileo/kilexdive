@@ -9,7 +9,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum AnnotationItem {
     #[serde(alias = "rect", alias = "highlight")]
@@ -78,6 +78,7 @@ enum AnnotateCmd {
         duration_ms: u64,
         append: bool,
     },
+    Remove(Vec<AnnotationItem>),
     Clear,
 }
 
@@ -122,6 +123,13 @@ pub fn show_screen_annotations(
         })
         .map_err(|_| anyhow!("screen annotation overlay channel closed"))?;
     Ok(count)
+}
+
+/// Takes only these marks away. What others drew stays.
+pub fn remove_screen_annotations(items: Vec<AnnotationItem>) {
+    if let Some(tx) = OVERLAY.get() {
+        let _ = tx.send(AnnotateCmd::Remove(items));
+    }
 }
 
 /// Immediately hides and clears all active on-screen annotations and notes.
@@ -171,6 +179,26 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                     Some(Instant::now() + Duration::from_millis(duration_ms.clamp(500, 120_000)))
                 };
                 dirty = true;
+            }
+            Ok(AnnotateCmd::Remove(items)) => {
+                let shown = render_annotations(&active_items, font, 1., 0);
+                let before = active_items.len();
+                active_items.retain(|own| !items.contains(own));
+                if active_items.len() < before {
+                    drawing = None;
+                    dirty = true;
+                }
+                if active_items.is_empty() && visible {
+                    if let Some((ox, oy, pixmap)) = shown {
+                        for step in (0..7).rev() {
+                            panel.present(ox, oy, &pixmap, step as f32 / 7.);
+                            std::thread::sleep(Duration::from_millis(14));
+                        }
+                    }
+                    expires_at = None;
+                    panel.set_visible(false);
+                    visible = false;
+                }
             }
             Ok(AnnotateCmd::Clear) => {
                 active_items.clear();

@@ -3,12 +3,14 @@ pub mod annotate;
 pub mod apps;
 pub mod bubble;
 mod caption;
+pub mod carry;
 pub mod camera;
 pub mod clipboard;
 pub mod cv_watch;
 pub mod face;
 pub mod input;
 pub mod lens;
+pub mod new_names;
 pub mod notes;
 pub mod overlay;
 #[cfg(windows)]
@@ -24,7 +26,7 @@ pub mod som;
 pub mod style;
 pub mod typography;
 
-pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{
     bubble_answer, bubble_area, bubble_open, bubble_time, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
@@ -32,7 +34,7 @@ pub use bubble::{
 };
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{
-    clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
+    clipboard_count, clipboard_give_back, clipboard_keep, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,
 };
 pub use cv_watch::{

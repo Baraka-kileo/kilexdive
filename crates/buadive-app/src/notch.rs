@@ -25,7 +25,7 @@ mod answers;
 #[cfg(target_os = "macos")]
 pub use platform::attach;
 pub use platform::{rebind, registered, release_shortcut, wake};
-use platform::{ensure_timer, escape_down, follow_display, hide, home, present, run_notch_window, Window};
+use platform::{ensure_timer, escape_down, follow_display, hide, home, present, run_notch_window, slow_timer, Window};
 
 /// How long the end of a job is shown.
 const ENDING: Duration = Duration::from_secs(5);
@@ -105,6 +105,10 @@ struct NotchRows<'a> {
     stopped: bool,
     /// Where the pink pointer is, seen from the notch, from -1 to 1.
     look: (f32, f32),
+    /// Where the loader is in its round, from 0 to 1, while something is watched until it is finished.
+    loader: Option<f32>,
+    /// What is watched, only while the user looks at the notch.
+    watched: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,6 +148,10 @@ struct NotchWindowState {
     spoken: Option<Instant>,
     wave: [f32; 16],
     timer_running: bool,
+    /// Only the loader moves, which needs few pictures.
+    slow: bool,
+    /// A click on the resting notch shows for a moment what is watched.
+    peek_until: Option<Instant>,
     stop_flash_until: Option<Instant>,
     /// The replies on the screen.
     answers: answers::Answers,
@@ -198,6 +206,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         spoken: None,
         wave: [0.0; 16],
         timer_running: false,
+        slow: false,
+        peek_until: None,
         stop_flash_until: None,
         answers: Default::default(),
         list_open: false,
@@ -323,6 +333,13 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
     let Some(st) = guard.as_mut() else { return };
     if st.expanded {
         match hit_test_expanded(st, x, y) {
+            NotchHit::Stop if View::new(st).watched.is_some() => {
+                buadive_agent::stop_watching();
+                st.peek_until = None;
+                st.clear_hover();
+                st.last_tick = Instant::now();
+                ensure_timer(hwnd, st, true);
+            }
             NotchHit::Stop => {
                 let live = st.shared.harness.status();
                 let _ = buadive_cursor::emergency_release_all_inputs();
@@ -364,7 +381,7 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                     ensure_timer(hwnd, st, true);
                 }
                 let view = View::new(st);
-                let nothing = !running && !view.asking && !view.drawer && !view.ending && !view.listening;
+                let nothing = !running && !view.asking && !view.drawer && !view.ending && !view.listening && view.watched.is_none();
                 if nothing {
                     drop(guard);
                     toggle_mic(hwnd);
@@ -372,6 +389,10 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
             }
             NotchHit::None => {}
         }
+    } else if !buadive_core::heard::watching().is_empty() {
+        st.peek_until = Some(Instant::now() + Duration::from_secs(4));
+        st.last_tick = Instant::now();
+        ensure_timer(hwnd, st, true);
     } else {
         drop(guard);
         toggle_mic(hwnd);
@@ -405,6 +426,8 @@ struct View {
     stopped: bool,
     list_open: bool,
     look: (f32, f32),
+    watching: bool,
+    watched: Option<String>,
 }
 
 impl View {
@@ -435,8 +458,18 @@ impl View {
             let far = dx.hypot(dy).max(1.);
             (dx / far, dy / far)
         });
+        let names = buadive_core::heard::watching();
+        let drawer = !on_screen && unread && !asking;
+        let looking = st.tracking_mouse || st.peek_until.is_some_and(|until| Instant::now() < until);
+        let free = !live.running && !speaking && !asking && !drawer && !ending && !stopped;
+        let watched = (looking && free && !names.is_empty()).then(|| match names.as_slice() {
+            [one] => one.clone(),
+            many => format!("{} things", many.len()),
+        });
         Self {
-            drawer: !on_screen && unread && !asking,
+            watching: !names.is_empty(),
+            watched,
+            drawer,
             voice, live, cli_startup, booting, listening, speaking, asking, ending, on_card, stopped, look,
             list_open: st.list_open,
         }
@@ -465,6 +498,11 @@ impl View {
             on_card: self.on_card && !live.undo,
             stopped: self.stopped,
             look: self.look,
+            loader: self.watching.then(|| {
+                static START: OnceLock<Instant> = OnceLock::new();
+                (START.get_or_init(Instant::now).elapsed().as_secs_f32() / 1.8).fract()
+            }),
+            watched: self.watched.as_deref(),
         }
     }
 }
@@ -496,7 +534,7 @@ fn tick_notch_animation(hwnd: Window) {
 
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         let busy = mic_feedback || view.listening || live.running || view.booting || view.ending || view.stopped;
-        st.expanded = busy || view.asking || view.drawer;
+        st.expanded = busy || view.asking || view.drawer || view.watched.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
         spring(&mut st.anim_progress, &mut st.velocity, target, 24.0, dt);
         for (bar, level) in st.wave.iter_mut().zip(view.voice.waveform.iter()) {
@@ -528,6 +566,9 @@ fn tick_notch_animation(hwnd: Window) {
                 resting = false;
             }
         }
+        if st.slow && !resting {
+            ensure_timer(hwnd, st, true);
+        }
         if resting && (target - st.anim_progress).abs() < 0.001 && st.velocity.abs() < 0.04 {
             st.anim_progress = target;
             st.velocity = 0.0;
@@ -540,7 +581,7 @@ fn tick_notch_animation(hwnd: Window) {
                 idle > DOZE + Duration::from_secs(3)
             };
             if quiet && !buadive_voice::is_speaking() && !st.answers.is_aloud() {
-                ensure_timer(hwnd, st, false);
+                if view.watching && !st.shared.config.read().hide_notch { slow_timer(hwnd, st) } else { ensure_timer(hwnd, st, false) }
             }
         }
     }

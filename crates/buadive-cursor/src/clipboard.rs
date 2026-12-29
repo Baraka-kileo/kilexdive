@@ -10,6 +10,23 @@ mod platform;
 #[path = "clipboard/macos.rs"]
 mod platform;
 
+/// Everything the user had on the clipboard, in all its forms.
+pub struct Kept(platform::Kept);
+
+/// Takes a copy of the clipboard, to give it back after a paste of our own.
+pub fn clipboard_keep() -> Option<Kept> {
+    platform::keep().map(Kept)
+}
+
+pub fn clipboard_give_back(kept: Kept) -> Result<()> {
+    platform::give_back(kept.0)
+}
+
+/// Goes up with every change of the clipboard.
+pub fn clipboard_count() -> u32 {
+    platform::count()
+}
+
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
     Text(String),

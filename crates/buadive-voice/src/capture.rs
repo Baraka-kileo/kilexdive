@@ -10,6 +10,7 @@ use crate::speaker::{SpeakerProfile, SpeakerVerifier};
 use crate::speech_out::SpeechFeedbackGuard;
 use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
+use buadive_core::heard::Heard;
 use buadive_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::RwLock;
@@ -823,6 +824,7 @@ fn run_continuous_listening(
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
+                    buadive_core::heard::heard(Heard::Begin(utterance));
                     utterance_onset_ms = Some(now_ms);
                     utterance_pcm.clear();
                     sent_partial.clear();
@@ -857,6 +859,7 @@ fn run_continuous_listening(
             }
 
             speech_frames += 1;
+            buadive_core::heard::heard(Heard::Tick(voiced));
             #[cfg(windows)]
             let frame: Vec<f32> = {
                 echo_gate.note(&heard_now, voiced);
@@ -903,6 +906,7 @@ fn run_continuous_listening(
                 if !heard.is_empty() && heard != last_partial {
                     crate::speak::stop_speaking();
                     last_partial = heard.to_string();
+                    buadive_core::heard::heard(Heard::Words(&last_partial));
                     ui.write().partial_transcript = last_partial.clone();
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
@@ -1031,6 +1035,7 @@ fn run_continuous_listening(
                     chosen_raw
                 };
                 if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
+                    buadive_core::heard::heard(Heard::Words(&chosen_raw));
                     crate::speak::stop_speaking();
                 } else {
                     crate::speak::release();

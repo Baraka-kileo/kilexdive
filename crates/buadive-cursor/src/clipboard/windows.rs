@@ -22,6 +22,9 @@ unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
     fn CloseClipboard() -> i32;
+    fn EnumClipboardFormats(format: u32) -> u32;
+    fn GetClipboardData(u_format: u32) -> *mut c_void;
+    fn GetClipboardSequenceNumber() -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -30,6 +33,87 @@ unsafe extern "system" {
     fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
     fn GlobalUnlock(h_mem: *mut c_void) -> i32;
     fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalSize(h_mem: *mut c_void) -> usize;
+}
+
+/// The number of each form and its bytes.
+pub(super) type Kept = Vec<(u32, Vec<u8>)>;
+
+/// More than this is not copied, since it would take too long.
+const MOST_KEPT: usize = 64 << 20;
+
+/// Forms that hold a drawing object instead of memory. Windows makes the usual ones again from the others.
+fn is_memory(format: u32) -> bool {
+    !matches!(format, 2 | 3 | 9 | 14 | 0x80..=0x8F | 0x200..=0x3FF)
+}
+
+/// Another program may have it open for a moment.
+fn open() -> bool {
+    (0..12).any(|i| {
+        if i > 0 { std::thread::sleep(std::time::Duration::from_millis(12)); }
+        unsafe { OpenClipboard(std::ptr::null_mut()) != 0 }
+    })
+}
+
+pub(super) fn keep() -> Option<Kept> {
+    if !open() {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let (mut format, mut total) = (0, 0);
+    unsafe {
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 {
+                break;
+            }
+            if !is_memory(format) {
+                continue;
+            }
+            let data = GetClipboardData(format);
+            let size = if data.is_null() { 0 } else { GlobalSize(data) };
+            if size == 0 || total + size > MOST_KEPT {
+                continue;
+            }
+            let from = GlobalLock(data) as *const u8;
+            if !from.is_null() {
+                kept.push((format, std::slice::from_raw_parts(from, size).to_vec()));
+                total += size;
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+    }
+    Some(kept)
+}
+
+pub(super) fn give_back(kept: Kept) -> Result<()> {
+    if !open() {
+        return Err(anyhow!("OpenClipboard failed"));
+    }
+    unsafe {
+        EmptyClipboard();
+        for (format, bytes) in kept {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if memory.is_null() {
+                continue;
+            }
+            let to = GlobalLock(memory) as *mut u8;
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+                GlobalUnlock(memory);
+            }
+            if to.is_null() || SetClipboardData(format, memory).is_null() {
+                GlobalFree(memory);
+            }
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+pub(super) fn count() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 pub(super) fn write_files(resolved: &[PathBuf]) -> Result<()> {
@@ -92,6 +176,29 @@ fn build_cf_hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clipboard_comes_back_in_all_its_forms() {
+        // Two texts, an own format, and what a paste of ours does in between.
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        }
+        let name: Vec<u16> = "BUADive test\0".encode_utf16().collect();
+        let own = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+        let wide: Vec<u8> = "before\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        give_back(vec![(13, wide.clone()), (own, vec![1, 2, 3, 4])]).unwrap();
+        let kept = keep().unwrap();
+        let at = count();
+        give_back(vec![(13, "ours\0".encode_utf16().flat_map(u16::to_le_bytes).collect())]).unwrap();
+        assert_ne!(count(), at);
+        give_back(kept).unwrap();
+        let now = keep().unwrap();
+        let bytes = |format| now.iter().find(|(f, _)| *f == format).map(|(_, b)| b.clone()).unwrap();
+        assert!(bytes(13).starts_with(&wide));
+        assert!(bytes(own).starts_with(&[1, 2, 3, 4]));
+        assert!(!is_memory(2) && is_memory(8) && is_memory(15));
+    }
 
     #[test]
     fn builds_valid_utf16_cf_hdrop_buffer() {

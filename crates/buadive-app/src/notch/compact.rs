@@ -48,6 +48,8 @@ pub(super) struct Layout {
     progress: Option<(f32, f32, f32, usize)>,
     stop: bool,
     listening: bool,
+    /// Where the small loader is in its round, while something is watched.
+    loader: Option<f32>,
     /// The parts of the job, and whether each is done.
     list: (f32, Vec<(String, bool)>),
     output: (f32, Vec<String>),
@@ -81,6 +83,9 @@ fn say(rows: &NotchRows<'_>) -> (Mood, String, bool) {
     }
     if let Some(net) = rows.network_badge.filter(|s| rows.running && s.starts_with(RETRYING)) {
         return (Mood::Thinking, net.into(), false);
+    }
+    if let Some(what) = rows.watched.filter(|_| !rows.running) {
+        return (Mood::Working, format!("Watching {what}"), false);
     }
     if rows.running {
         let first = |text: &'_ str| text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
@@ -129,10 +134,10 @@ fn say(rows: &NotchRows<'_>) -> (Mood, String, bool) {
 
 pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<&Font>) -> Layout {
     let (mood, mut kind, full) = line(rows);
-    let stop = rows.running || rows.listening || rows.speaking;
+    let stop = rows.running || rows.listening || rows.speaking || rows.watched.is_some();
     let (done, total) = rows.steps;
     let shown = total.min(12);
-    let right = MIC_W + if stop { STOP_W } else { 0. } + 10.;
+    let right = MIC_W + if stop { STOP_W } else { 0. } + 10. + if rows.loader.is_some() { 18. } else { 0. };
     let room = MAX_W - TEXT_X - right - 8.;
     // Small dots under the words. A click opens the list they stand for.
     let progress = (rows.running && total > 1).then(|| (MAX_W - TEXT_X, DOT, done.min(total) as f32 * shown as f32 / total as f32, shown));
@@ -159,7 +164,7 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
             h += output.1.len() as f32 * LINE + 14.;
         }
     }
-    Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, list, output }
+    Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, loader: rows.loader, list, output }
 }
 
 impl Layout {
@@ -287,6 +292,12 @@ pub(super) fn paint(
     motion.face.draw(&mut frame, mix(w * 0.5, 27.) * scale, mix(h * 0.5, ROW * 0.5 + 1.) * scale, mix(10., 14.5) * scale);
 
     let show = ((open - 0.55) / 0.45).clamp(0., 1.);
+    if let Some(turn) = layout.loader {
+        let x = if open < 0.5 { w - 12. } else { layout.mic_x(w) - MIC_W * 0.5 - 9. };
+        // It fades while the notch opens, and is drawn at its other place then.
+        let seen = ((open - 0.5).abs() * 4. - 1.).clamp(0., 1.);
+        loader(&mut frame, x * scale, (if open < 0.5 { h * 0.5 } else { ROW * 0.5 }) * scale, turn, scale, seen);
+    }
     if show <= 0. {
         return Some(frame);
     }
@@ -359,6 +370,26 @@ pub(super) fn paint(
     Some(frame)
 }
 
+/// Something is watched until it is finished. `turn` goes from 0 to 1 for one round.
+fn loader(frame: &mut Pixmap, x: f32, y: f32, turn: f32, scale: f32, seen: f32) {
+    let (r, g, b) = buadive_cursor::style::accent().light;
+    let mut ink = Paint { anti_alias: true, ..Paint::default() };
+    let start = turn * std::f32::consts::TAU;
+    for (from, to, alpha) in [(0., std::f32::consts::TAU, 70.), (start, start + 1.9, 255.)] {
+        ink.set_color(Color::from_rgba8(r, g, b, (alpha * seen) as u8));
+        let mut path = tiny_skia::PathBuilder::new();
+        for i in 0..=24 {
+            let angle: f32 = from + (to - from) * i as f32 / 24.;
+            let (px, py) = (x + angle.cos() * 3.6 * scale, y + angle.sin() * 3.6 * scale);
+            if i == 0 { path.move_to(px, py) } else { path.line_to(px, py) }
+        }
+        if let Some(path) = path.finish() {
+            let stroke = tiny_skia::Stroke { width: 1.7 * scale, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+            frame.stroke_path(&path, &ink, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
 /// The notch in its usual states, for pictures and tests.
 pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
     static PARTS: std::sync::LazyLock<Vec<(String, bool)>> = std::sync::LazyLock::new(|| {
@@ -384,9 +415,14 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         on_card: false,
         stopped: false,
         look: (0.6, 0.7),
+        loader: None,
+        watched: None,
     };
     vec![
         ("resting", false, base),
+        ("watching", false, NotchRows { loader: Some(0.1), ..base }),
+        ("watched", true, NotchRows { loader: Some(0.6), watched: Some("your export"), ..base }),
+        ("watching-too", true, NotchRows { loader: Some(0.3), listening: true, ..base }),
         ("listening", true, NotchRows { listening: true, speaking: true, partial: "Which bag is best for a week away", ..base }),
         ("working", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing three bags", steps: (1, 3), ..base }),
         ("list", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing hotels", steps: (1, 3), list: &PARTS, ..base }),
@@ -437,6 +473,25 @@ mod tests {
                 pixmap.save_png(std::path::Path::new(&dir).join(format!("notch-{name}.png"))).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_small_ring_shows_that_something_is_watched() {
+        let (regular, bold) = (inter(false), inter(true));
+        let draw = |loader| {
+            let mut layout = fitted(&NotchRows { loader, ..sample("resting") });
+            (layout.size, layout.mood) = (REST, Mood::Resting);
+            paint(&layout, REST, 0., 2., &Motion::settled(&layout), NotchHit::None, regular, bold).unwrap()
+        };
+        let (none, one) = (draw(None), draw(Some(0.)));
+        assert!(one != draw(Some(0.5)), "it moves");
+        let changed: Vec<usize> = none.pixels().iter().zip(one.pixels()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i % 132).collect();
+        assert!(!changed.is_empty() && changed.iter().all(|x| *x > 92), "only at the right side, away from the face");
+        // The mouse on it says what is watched, and the button there ends that.
+        let open = fitted(&sample("watched"));
+        assert_eq!(open.text, "Watching your export");
+        assert_eq!(open.hit(open.size, open.size[0] - 25., 21.), NotchHit::Stop);
+        assert_eq!(fitted(&NotchRows { watched: Some("your export"), ..sample("working") }).text, "Comparing three bags", "a job comes first");
     }
 
     #[test]
