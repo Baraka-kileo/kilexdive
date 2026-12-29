@@ -16,6 +16,10 @@ pub use platform::{
     type_unicode_text, window_tap,
 };
 
+/// Marks the mouse events of this app, so that its own buttons can tell them from the user's.
+#[cfg(windows)]
+pub(crate) const OUR_CLICK: usize = 0x0B0A_D17E;
+
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);

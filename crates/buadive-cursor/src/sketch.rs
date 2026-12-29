@@ -240,6 +240,7 @@ fn publish(shown: &[Shown]) {
 fn taken(shown: &[Shown], own: usize) -> Vec<Edges> {
     let mut taken: Vec<Edges> = shown.iter().enumerate().filter(|(i, s)| *i != own && s.seen).flat_map(|(_, s)| s.boxes()).collect();
     taken.extend(crate::caption::area());
+    taken.extend(crate::bubble::bubble_area());
     taken.extend(crate::notes::areas());
     taken
 }

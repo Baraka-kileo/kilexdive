@@ -19,6 +19,8 @@ mod platform;
 mod platform;
 #[path = "notch/compact.rs"]
 mod compact;
+#[path = "notch/answers.rs"]
+mod answers;
 
 #[cfg(target_os = "macos")]
 pub use platform::attach;
@@ -93,8 +95,8 @@ struct NotchRows<'a> {
     steps: (usize, usize),
     /// Those parts in words, only while the user wants to see them.
     list: &'a [(String, bool)],
-    /// Labels of the answers to the question in `output`. Empty when nothing is asked.
-    question: &'a [String],
+    /// A question waits for its answer. It is in a bubble at the mouse.
+    asking: bool,
     /// A job just ended, well or not. `output` says how.
     finished: bool,
     failed: bool,
@@ -112,7 +114,6 @@ enum NotchHit {
     HideOutput,
     Body,
     Mic,
-    Button(usize),
 }
 
 struct NotchWindowState {
@@ -144,10 +145,8 @@ struct NotchWindowState {
     wave: [f32; 16],
     timer_running: bool,
     stop_flash_until: Option<Instant>,
-    /// When the reply last written on the screen was published.
-    caption: Option<Instant>,
-    /// How much of an unfinished answer has been sent to the screen.
-    drafted: usize,
+    /// The replies on the screen.
+    answers: answers::Answers,
     /// The user opened the list with the parts of the job.
     list_open: bool,
 }
@@ -198,11 +197,11 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         wave: [0.0; 16],
         timer_running: false,
         stop_flash_until: None,
-        caption: None,
-        drafted: 0,
+        answers: Default::default(),
         list_open: false,
     });
 
+    buadive_cursor::on_bubble_change(wake);
     std::thread::Builder::new()
         .name("buadive-dynamic-notch".into())
         .spawn(move || {
@@ -247,38 +246,6 @@ fn trigger_dive_lens_point(hwnd: Window) {
         }
         st.last_tick = Instant::now();
         ensure_timer(hwnd, st, true);
-    }
-}
-
-/// Writes each reply on the screen as it arrives, and clears it when the next task starts. Questions
-/// go in the notch, and "Opened YouTube" is not worth covering the screen for.
-fn update_caption(st: &mut NotchWindowState) {
-    let live = st.shared.harness.status();
-    let on = st.shared.config.read().shows_answers_on_screen();
-    let draft = live.draft_text.trim();
-    if on && !draft.is_empty() {
-        if buadive_agent::is_receipt(draft) {
-            return;
-        }
-        if draft.len() != st.drafted {
-            st.drafted = draft.len();
-            buadive_cursor::stream_caption(draft);
-        }
-        return;
-    }
-    let text = live.output_text.trim();
-    let latest = live.output_updated_at.filter(|_| {
-        on && !text.is_empty() && !live.output_quiet && live.question.is_empty() && !buadive_agent::is_receipt(text)
-    });
-    if latest == st.caption && st.drafted == 0 {
-        return;
-    }
-    // A draft that ends without a new reply was withdrawn, so it is cleared.
-    let new = latest.filter(|_| latest != st.caption);
-    (st.caption, st.drafted) = (latest, 0);
-    match new {
-        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
-        None => buadive_cursor::clear_caption(),
     }
 }
 
@@ -360,18 +327,6 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 drop(guard);
                 toggle_mic(hwnd);
             }
-            NotchHit::Button(i) => {
-                let live = st.shared.harness.status();
-                let Some(label) = live.question.get(i).cloned() else { return };
-                st.dismissed_output_at = live.output_updated_at;
-                st.clear_hover();
-                let words = label.split_whitespace().count();
-                st.shared.hub.send(
-                    buadive_core::SteerEvent::text_final(label, words).in_session(buadive_voice::next_session()),
-                );
-                st.last_tick = Instant::now();
-                ensure_timer(hwnd, st, true);
-            }
             NotchHit::Body => {
                 // While something is shown, a click on the words must not start or change anything.
                 let live = st.shared.harness.status();
@@ -446,7 +401,7 @@ impl View {
         let stopped = st.stop_flash_until.is_some_and(|until| Instant::now() < until)
             || (!live.running && live.output_text.trim().eq_ignore_ascii_case("Cancelled by user.")
                 && live.output_updated_at.is_some_and(|at| at.elapsed() < STOPPED));
-        let on_card = on_screen && !live.output_quiet && !buadive_agent::is_receipt(&live.output_text);
+        let on_card = on_screen && answers::belongs_on_screen(&live);
         let look = buadive_cursor::pointer_position().map_or((0., 0.4), |(x, y)| {
             let (hx, hy) = home();
             let (dx, dy) = ((x - hx) as f32, (y - hy) as f32);
@@ -467,7 +422,8 @@ impl View {
             partial: self.voice.partial_transcript.trim(),
             thinking: &live.thinking_text,
             tools: &live.tool_text,
-            output: &live.output_text,
+            // The bubble with "Undo" says what was done.
+            output: if live.undo && !self.drawer { "Done" } else { &live.output_text },
             show_compact_output: self.drawer,
             network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
             cli_startup: self.cli_startup,
@@ -476,10 +432,10 @@ impl View {
             listening: self.listening,
             steps: live.steps,
             list: if self.list_open && live.running { &live.parts } else { &[] },
-            question: if self.asking { &live.question } else { &[] },
+            asking: self.asking,
             finished: self.ending && live.succeeded,
             failed: self.ending && !live.succeeded,
-            on_card: self.on_card,
+            on_card: self.on_card && !live.undo,
             stopped: self.stopped,
             look: self.look,
         }
@@ -492,7 +448,7 @@ fn tick_notch_animation(hwnd: Window) {
         let Some(st) = guard.as_mut() else { return };
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
-        update_caption(st);
+        answers::update(st);
         let view = View::new(st);
         let live = &view.live;
         if !live.running {

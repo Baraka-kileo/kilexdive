@@ -18,7 +18,6 @@ const LINE: f32 = 19.;
 const SIDE: f32 = 16.;
 const STOP_W: f32 = 30.;
 const MIC_W: f32 = 26.;
-const BUTTON_H: f32 = 30.;
 /// How long a line stays before the next one may take its place during a job.
 const HOLD: f32 = 1.1;
 /// One part of the job, as a dot.
@@ -49,12 +48,17 @@ pub(super) struct Layout {
     progress: Option<(f32, f32, f32, usize)>,
     stop: bool,
     listening: bool,
-    /// A question or result that is too long for the first row.
-    question: (f32, Vec<String>),
     /// The parts of the job, and whether each is done.
     list: (f32, Vec<(String, bool)>),
-    buttons: Vec<(Area, String)>,
     output: (f32, Vec<String>),
+}
+
+/// What it says instead of a text that is too long for the one line.
+const SHORT: [(Mood, &str); 2] = [(Mood::Sorry, "That did not work"), (Mood::Happy, "Done")];
+
+/// Whether a text can be read whole in the notch.
+pub(super) fn one_line(text: &str) -> bool {
+    !text.contains('\n') && measure_text(text, TEXT, inter(true)) <= MAX_W - TEXT_X - MIC_W - STOP_W - 18.
 }
 
 /// How the label begins while it waits for the internet.
@@ -72,8 +76,8 @@ fn say(rows: &NotchRows<'_>) -> (Mood, String, bool) {
     if rows.stopped {
         return (Mood::Surprised, "Stopped".into(), false);
     }
-    if !rows.question.is_empty() {
-        return (Mood::Asking, rows.output.trim().replace('\n', " "), false);
+    if rows.asking {
+        return (Mood::Asking, "I have a question".into(), false);
     }
     if let Some(net) = rows.network_badge.filter(|s| rows.running && s.starts_with(RETRYING)) {
         return (Mood::Thinking, net.into(), false);
@@ -98,7 +102,7 @@ fn say(rows: &NotchRows<'_>) -> (Mood, String, bool) {
     // Room noise must not hide how a job ended.
     let said = rows.output.trim().replace('\n', " ");
     if rows.failed {
-        return (Mood::Sorry, said, false);
+        return (Mood::Sorry, if rows.on_card || rows.show_compact_output { SHORT[0].1.into() } else { said }, false);
     }
     if rows.finished {
         let short = if rows.show_compact_output { "Done".into() } else if rows.on_card { "Here is your answer".into() } else { said };
@@ -125,7 +129,6 @@ fn say(rows: &NotchRows<'_>) -> (Mood, String, bool) {
 
 pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<&Font>) -> Layout {
     let (mood, mut kind, full) = line(rows);
-    let asking = !rows.question.is_empty();
     let stop = rows.running || rows.listening || rows.speaking;
     let (done, total) = rows.steps;
     let shown = total.min(12);
@@ -134,56 +137,29 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
     // Small dots under the words. A click opens the list they stand for.
     let progress = (rows.running && total > 1).then(|| (MAX_W - TEXT_X, DOT, done.min(total) as f32 * shown as f32 / total as f32, shown));
 
-    let mut question = (ROW, Vec::new());
-    // Most lines below, and what the first row says then.
-    let below = match mood {
-        Mood::Asking => Some((4, "I have a question")),
-        Mood::Sorry => Some((3, "That did not work")),
-        Mood::Happy => Some((3, "Done")),
-        _ => None,
-    };
     let heard = rows.partial.trim();
-    let text = if rows.listening && !asking && !rows.stopped && !heard.is_empty() && let Some(font) = bold {
+    let text = if rows.listening && !rows.asking && !rows.stopped && !heard.is_empty() && let Some(font) = bold {
         kind = Kind::Heard;
         truncate_tail(heard, font, TEXT, room - 12.)
-    } else if let Some((most, title)) = below.filter(|_| measure_text(&full, TEXT, bold) > room) {
-        question.1 = wrap_text_lines(&full, bold, TEXT, MAX_W - SIDE * 2. - 14., most);
-        title.to_string()
+    } else if let Some(title) = SHORT.iter().find(|s| s.0 == mood).filter(|_| measure_text(&full, TEXT, bold) > room) {
+        // The whole text is on the screen, or can be seen anyway.
+        title.1.to_string()
     } else {
         fit(&full, TEXT, bold, room)
     };
     let mut h = ROW;
-    if !question.1.is_empty() {
-        question.0 = h;
-        h += question.1.len() as f32 * LINE + 8.;
-    }
     let list = (h, rows.list.iter().map(|(text, done)| (fit(text, SMALL, bold, MAX_W - TEXT_X - SIDE), *done)).collect::<Vec<_>>());
     if !list.1.is_empty() {
         h += list.1.len() as f32 * PART + 9.;
     }
-    let mut buttons: Vec<(Area, String)> = Vec::new();
-    if asking {
-        let mut x = SIDE;
-        for label in rows.question {
-            let label = fit(label, SMALL, bold, MAX_W - SIDE * 2. - 30.);
-            let wide = measure_text(&label, SMALL, bold) + 30.;
-            if x > SIDE && x + wide > MAX_W - SIDE {
-                x = SIDE;
-                h += BUTTON_H + 8.;
-            }
-            buttons.push(((x, h, x + wide, h + BUTTON_H), label));
-            x += wide + 8.;
-        }
-        h += BUTTON_H + 13.;
-    }
     let mut output = (h, Vec::new());
-    if rows.show_compact_output && !asking {
+    if rows.show_compact_output && !rows.asking {
         output.1 = wrap_text_lines(rows.output.trim(), regular, SMALL, MAX_W - SIDE * 2. - 52., 5);
         if !output.1.is_empty() {
             h += output.1.len() as f32 * LINE + 14.;
         }
     }
-    Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, question, list, buttons, output }
+    Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, list, output }
 }
 
 impl Layout {
@@ -209,9 +185,6 @@ impl Layout {
             }
         }
         let inside = |a: &Area| x >= a.0 - 3. && x <= a.2 + 3. && y >= a.1 - 3. && y <= a.3 + 3.;
-        if let Some(i) = self.buttons.iter().position(|(area, _)| inside(area)) {
-            return NotchHit::Button(i);
-        }
         if !self.output.1.is_empty() && inside(&self.hide_area(w)) {
             return NotchHit::HideOutput;
         }
@@ -358,9 +331,6 @@ pub(super) fn paint(
         fill(&mut frame, (x - 11., y - 11., x + 11., y + 11.), 11., Color::from_rgba8(shade, shade, shade, fade(255.)));
         fill(&mut frame, (x - 4., y - 4., x + 4., y + 4.), 2., Color::from_rgba8(16, 24, 26, fade(255.)));
     }
-    for (i, line) in layout.question.1.iter().enumerate() {
-        write(&mut frame, bold, line, TEXT, SIDE, layout.question.0 + i as f32 * LINE + 14., (255, 255, 255), 1.);
-    }
     let now = layout.list.1.iter().position(|(_, done)| !done);
     for (i, (text, done)) in layout.list.1.iter().enumerate() {
         let y = layout.list.0 + (i as f32 + 0.5) * PART;
@@ -375,16 +345,6 @@ pub(super) fn paint(
         }
         let shade = if current { 1. } else { 0.7 };
         write(&mut frame, if current { bold } else { regular }, text, SMALL, TEXT_X, y + 4.5, (255, 255, 255), shade);
-    }
-    for (i, (area, label)) in layout.buttons.iter().enumerate() {
-        let over = hovered == NotchHit::Button(i);
-        let (back, text) = if i == 0 {
-            (Color::from_rgba8(255, 255, 255, fade(if over { 255. } else { 236. })), (16, 24, 26))
-        } else {
-            (Color::from_rgba8(255, 255, 255, fade(if over { 80. } else { 48. })), (255, 255, 255))
-        };
-        fill(&mut frame, *area, 9., back);
-        write(&mut frame, bold, label, SMALL, area.0 + 15., area.1 + 19.5, text, 1.);
     }
     if !layout.output.1.is_empty() {
         let hide = layout.hide_area(w);
@@ -401,7 +361,6 @@ pub(super) fn paint(
 
 /// The notch in its usual states, for pictures and tests.
 pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
-    static LABELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["Send".into(), "Not yet".into()]);
     static PARTS: std::sync::LazyLock<Vec<(String, bool)>> = std::sync::LazyLock::new(|| {
         vec![("Find a ferry".into(), true), ("Find a hotel under $80".into(), false), ("Put it in the calendar".into(), false)]
     });
@@ -419,7 +378,7 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         listening: false,
         steps: (0, 0),
         list: &[],
-        question: &[],
+        asking: false,
         finished: false,
         failed: false,
         on_card: false,
@@ -431,7 +390,7 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         ("listening", true, NotchRows { listening: true, speaking: true, partial: "Which bag is best for a week away", ..base }),
         ("working", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing three bags", steps: (1, 3), ..base }),
         ("list", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing hotels", steps: (1, 3), list: &PARTS, ..base }),
-        ("asking", true, NotchRows { output: "Send this to Sam?", question: &LABELS, ..base }),
+        ("asking", true, NotchRows { output: "Send this to Sam?", asking: true, ..base }),
         ("done", true, NotchRows { finished: true, listening: true, output: "Here it is. YouTube is open and playing.", ..base }),
         ("answer", true, NotchRows { finished: true, on_card: true, output: "The newest video is a live recording.", ..base }),
         ("failed", true, NotchRows { failed: true, output: "I could not open the page because the internet is off.", ..base }),
@@ -468,7 +427,6 @@ mod tests {
         assert_eq!(fitted(&sample("working")).size[1], ROW);
         assert_eq!(fitted(&sample("listening")).size[1], ROW);
         assert!(fitted(&sample("list")).size[1] > ROW + PART * 3., "the list opens below");
-        assert!(fitted(&sample("asking")).size[1] > ROW);
         let long = "Reading every section of this very long page ".repeat(6);
         let rows = NotchRows { thinking: &long, ..sample("working") };
         assert!(fitted(&rows).size[0] <= MAX_W);
@@ -496,7 +454,7 @@ mod tests {
         assert_eq!(said(&boot).1, "Getting ready");
         let step = NotchRows { activity: Activity::Acting, tools: "Opening youtube.com…", ..quiet };
         assert_eq!(said(&step).1, "Opening youtube.com…");
-        assert_eq!(said(&sample("asking")), (Mood::Asking, "Send this to Sam?".into()));
+        assert_eq!(said(&sample("asking")), (Mood::Asking, "I have a question".into()));
         assert_eq!(said(&sample("done")), (Mood::Happy, "Here it is. YouTube is open and playing.".into()));
         assert_eq!(said(&sample("answer")).1, "Here is your answer");
         assert_eq!(said(&sample("failed")).0, Mood::Sorry);
@@ -540,12 +498,6 @@ mod tests {
 
     #[test]
     fn clicks_land_on_what_is_drawn() {
-        let asking = fitted(&sample("asking"));
-        assert_eq!(asking.buttons.len(), 2);
-        for (i, (a, _)) in asking.buttons.iter().enumerate() {
-            assert_eq!(asking.hit(asking.size, (a.0 + a.2) / 2., (a.1 + a.3) / 2.), NotchHit::Button(i));
-            assert!(a.2 < asking.size[0] && a.3 < asking.size[1]);
-        }
         let working = fitted(&sample("working"));
         let [w, h] = working.size;
         assert_eq!(working.hit([w, h], w - 25., 21.), NotchHit::Stop);
@@ -560,13 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn a_long_question_wraps_above_its_buttons() {
-        let long = "I found three trains that arrive before noon. Should I pick the one at 08:10, which is the cheapest?";
-        let asked = fitted(&NotchRows { output: long, ..sample("asking") });
-        assert!(!asked.question.1.is_empty() && asked.text == "I have a question");
-        let long = "Here it is. YouTube is open and the newest live recording of the choir is playing in the first tab.";
-        let done = fitted(&NotchRows { output: long, ..sample("done") });
-        assert!(done.question.1.len() >= 2 && done.text == "Done" && done.buttons.is_empty());
-        assert!(asked.buttons[0].0.1 >= asked.question.0 + asked.question.1.len() as f32 * LINE);
+    fn questions_and_results_never_make_it_taller() {
+        let long = "I found three trains that arrive before noon and are not full. Should I pick the one at 08:10?";
+        for (name, says) in [("asking", "I have a question"), ("done", "Done"), ("failed", "That did not work")] {
+            let shown = fitted(&NotchRows { output: long, ..sample(name) });
+            assert_eq!((shown.text.as_str(), shown.size[1]), (says, ROW));
+        }
+        assert!(one_line("Put back 3 files.") && !one_line(long));
     }
 }

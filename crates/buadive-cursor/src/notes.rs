@@ -242,7 +242,7 @@ impl Screen {
         // Without a picture every place looks free, so a note still appears near its item.
         let mut bgra = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
             .unwrap_or_else(|_| vec![128; (cols * rows * 4) as usize]);
-        let mut busy: Vec<Bounds> = crate::caption::area().into_iter().collect();
+        let mut busy: Vec<Bounds> = crate::caption::area().into_iter().chain(crate::bubble::bubble_area()).collect();
         // The notch, which is left out of captures.
         let (centre, half) = ((left + right) / 2, (260. * unit) as i32);
         busy.push((centre - half, top, centre + half, top + (NOTCH as f32 * unit) as i32));

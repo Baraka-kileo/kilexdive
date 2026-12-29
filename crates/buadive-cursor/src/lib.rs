@@ -26,7 +26,10 @@ pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
-pub use bubble::{bubble_answer, hide_bubble, show_bubble, Bubble, Near};
+pub use bubble::{
+    bubble_answer, bubble_area, bubble_open, bubble_time, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
+    show_guarded_bubble, Bubble, Near,
+};
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
@@ -52,7 +55,7 @@ pub use lens::{
 pub use notes::{clear_notes, show_notes, wait_for_note_click, Note, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
 pub use overlay::{pointer_position, show_pointer_sample, CursorAnimator, CursorState, Shape};
 mod recycle;
-pub use recycle::recycle_files;
+pub use recycle::{find_binned, put_back, recycle_files, Binned};
 pub use record::{record_layer, record_layer_gone};
 pub use panel::active_monitor;
 pub use screenshot::{

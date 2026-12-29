@@ -25,7 +25,7 @@ pub fn spawn(
             };
             let (words, job) = buadive_core::later::carry_out(request);
             if !words.is_empty() {
-                buadive_cursor::show_caption(&words, buadive_cursor::reading_time(&words));
+                buadive_cursor::show_answer(&words, buadive_cursor::Near::Mouse);
             }
             if let Some(job) = job {
                 let job = format!("New task: {job}");

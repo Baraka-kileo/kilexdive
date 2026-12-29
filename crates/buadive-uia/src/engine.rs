@@ -360,6 +360,11 @@ impl UiaEngine {
         self.capture_foreground(max_nodes, false).await
     }
 
+    /// Only looks: the ids of the last snapshot stay valid, and those of this one cannot be used.
+    pub async fn look_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        self.capture_foreground(max_nodes, true).await
+    }
+
     // Watcher snapshots must never replace the agent's ID -> element bindings.
     pub(crate) async fn capture_foreground(&self, max_nodes: usize, observe_only: bool) -> Result<UiSnapshot> {
         let (tx, rx) = oneshot::channel();

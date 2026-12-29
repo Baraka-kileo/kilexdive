@@ -388,17 +388,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
-        .with_confirm_handler(move |action, target, detail, always| {
+        .with_confirm_handler(move |ask| {
             // Full control may have been switched on during the job.
-            if !always && !confirm_cfg.read().confirm_dialog_enabled {
+            if !ask.always && !confirm_cfg.read().confirm_dialog_enabled {
                 return buadive_agent::Consent::Yes;
             }
             match confirm::request_human_confirmation_live(
-                &confirm::ConfirmRequest {
-                    action: action.to_string(),
-                    target: target.to_string(),
-                    detail: detail.to_string(),
-                },
+                ask,
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
             ) {
@@ -522,7 +518,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(9)).await;
                             if !idle.status().running {
-                                buadive_cursor::show_caption(&words, buadive_cursor::reading_time(&words));
+                                buadive_cursor::show_answer(&words, buadive_cursor::Near::Mouse);
                             }
                         });
                     }

@@ -10,7 +10,7 @@ use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
 
 const TITLE: &str = "BUA Dive Answer";
 const SIZE: f32 = 16.;
-const LINE: f32 = 24.;
+pub(crate) const LINE: f32 = 24.;
 /// Widest line of text. Short answers get a narrower card.
 const WIDTH: f32 = 330.;
 const MAX_LINES: usize = 18;
@@ -21,21 +21,21 @@ const INDENT: f32 = 20.;
 /// Space between the words and the edge of the card.
 const PAD: (f32, f32) = (20., 15.);
 /// Room for the shadow around the card.
-const SHADOW: f32 = 18.;
+pub(crate) const SHADOW: f32 = 18.;
 /// Distance from the edge of the screen.
 const MARGIN: f32 = 28.;
 /// Browser tabs and toolbars reach this far down.
 const TOP: f32 = 118.;
 /// Lines set aside while the length of an answer is still unknown.
 const ROOM: usize = 6;
-const WHITE: (u8, u8, u8) = (248, 250, 250);
-const ENTER: f32 = 0.26;
-const LEAVE: f32 = 0.2;
+pub(crate) const WHITE: (u8, u8, u8) = (248, 250, 250);
+const ENTER: f32 = 0.14;
+const LEAVE: f32 = 0.14;
 /// How far the card rises while it appears.
-const RISE: f32 = 14.;
-/// Time between words, and for one word to appear.
-const PACE: f32 = 0.032;
-const WORD: f32 = 0.3;
+const RISE: f32 = 6.;
+/// Time between words that are still arriving, and for one word to appear.
+const PACE: f32 = 0.008;
+const WORD: f32 = 0.12;
 
 /// Where the answer is now, so that notes keep clear of it.
 static AREA: parking_lot::Mutex<Option<Bounds>> = parking_lot::Mutex::new(None);
@@ -86,7 +86,7 @@ fn send(message: Message) {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Word {
+pub(crate) struct Word {
     text: String,
     bold: bool,
     x: f32,
@@ -100,17 +100,17 @@ impl Word {
 
 /// What stands in front of a list item.
 #[derive(Debug, Clone, PartialEq)]
-enum Mark {
+pub(crate) enum Mark {
     Dot,
     Number(String),
 }
 
 /// One line of the card. Positions are in units, from the first line's corner.
 #[derive(Debug, Clone, PartialEq)]
-struct Line {
+pub(crate) struct Line {
     words: Vec<Word>,
     mark: Option<Mark>,
-    top: f32,
+    pub(crate) top: f32,
 }
 
 impl Line {
@@ -119,12 +119,12 @@ impl Line {
     }
 }
 
-fn widest(lines: &[Line]) -> f32 {
+pub(crate) fn widest(lines: &[Line]) -> f32 {
     lines.iter().map(Line::right).fold(0., f32::max)
 }
 
 /// The words of a card, drawn once and kept.
-struct Ink {
+pub(crate) struct Ink {
     lines: Vec<Line>,
     /// Finished words.
     page: Pixmap,
@@ -136,7 +136,7 @@ struct Ink {
 }
 
 impl Ink {
-    fn new(scale: f32) -> Option<Self> {
+    pub(crate) fn new(scale: f32) -> Option<Self> {
         let page = Pixmap::new((WIDTH * scale).ceil() as u32 + 2, (MAX_LINES as f32 * (LINE + GAPS.0) * scale).ceil() as u32)?;
         Some(Self { lines: Vec::new(), page, settled: 0, starts: Vec::new(), scale })
     }
@@ -146,7 +146,7 @@ impl Ink {
     }
 
     /// Returns whether the words already written could stay.
-    fn set(&mut self, lines: Vec<Line>) -> bool {
+    pub(crate) fn set(&mut self, lines: Vec<Line>) -> bool {
         let same = continues(&self.lines, &lines);
         self.lines = lines;
         if !same {
@@ -172,12 +172,17 @@ impl Ink {
         }
     }
 
+    /// Everything that is still missing appears together, at this time.
+    pub(crate) fn start_all(&mut self, now: f32) {
+        self.starts.resize(self.total(), now);
+    }
+
     fn busy(&self) -> bool {
         self.settled < self.total()
     }
 
     /// Draws what is visible at `now` onto `to`, with the first line at `x`, `y`, down to `bottom`.
-    fn draw(&mut self, to: &mut Pixmap, x: f32, y: f32, bottom: f32, now: f32) {
+    pub(crate) fn draw(&mut self, to: &mut Pixmap, x: f32, y: f32, bottom: f32, now: f32) {
         let mut arriving = Vec::new();
         let mut marks = Vec::new();
         let mut index = 0;
@@ -248,8 +253,19 @@ impl Ink {
     }
 }
 
-/// The card itself: shadow, dark body, thin edge and a pink line at its side. Sizes are in units.
+/// The card itself, with a pink line at its side. Sizes are in units.
 fn draw_card(width: f32, height: f32, scale: f32) -> Option<Pixmap> {
+    let mut pixmap = draw_body(width, height, 16., scale)?;
+    let (x, y) = ((SHADOW + 8.) * scale, (SHADOW + 15.) * scale);
+    let line = crate::annotate::rounded_rect(x, y, 3. * scale, ((height - 30.) * scale).max(6.), 1.5 * scale)?;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    paint.set_color(crate::style::color(255));
+    pixmap.fill_path(&line, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(pixmap)
+}
+
+/// Shadow, dark body and thin edge, for the card and for the bubble.
+pub(crate) fn draw_body(width: f32, height: f32, round: f32, scale: f32) -> Option<Pixmap> {
     let full = ((width + SHADOW * 2.) * scale, (height + SHADOW * 2.) * scale);
     let mut pixmap = Pixmap::new(full.0.ceil() as u32, full.1.ceil() as u32)?;
     let (x, y, w, h) = (SHADOW * scale, SHADOW * scale, width * scale, height * scale);
@@ -263,11 +279,10 @@ fn draw_card(width: f32, height: f32, scale: f32) -> Option<Pixmap> {
     // Many faint layers, so that no edge shows.
     for step in (1..=14).rev() {
         let spread = step as f32 * scale;
-        fill(x - spread, y - spread + 4. * scale, w + spread * 2., h + spread * 2., 16. * scale + spread, Color::from_rgba8(0, 0, 0, 3));
+        fill(x - spread, y - spread + 4. * scale, w + spread * 2., h + spread * 2., round * scale + spread, Color::from_rgba8(0, 0, 0, 3));
     }
-    fill(x, y, w, h, 16. * scale, Color::from_rgba8(16, 24, 26, 250));
-    fill(x + 8. * scale, y + 15. * scale, 3. * scale, (h - 30. * scale).max(6.), 1.5 * scale, crate::style::color(255));
-    if let Some(path) = crate::annotate::rounded_rect(x, y, w, h, 16. * scale) {
+    fill(x, y, w, h, round * scale, Color::from_rgba8(16, 24, 26, 255));
+    if let Some(path) = crate::annotate::rounded_rect(x, y, w, h, round * scale) {
         paint.set_color(Color::from_rgba8(255, 255, 255, 34));
         pixmap.stroke_path(&path, &paint, &Stroke { width: scale, ..Stroke::default() }, Transform::identity(), None);
     }
@@ -321,11 +336,18 @@ impl Shown {
         let now = Instant::now();
         let mut ink = Ink::new(density_at(x, y) * grow)?;
         ink.set(lines);
+        if stay.is_some() {
+            // A whole answer is there at once.
+            ink.start_all(-9.);
+        }
         Some(Self { ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, frame: now, end: None })
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
         self.ink.set(layout(text, self.width - PAD.0 * 2., self.limit));
+        if stay.is_some() {
+            self.ink.start_all(self.since.elapsed().as_secs_f32());
+        }
         (self.stay, self.end) = (stay, None);
     }
 
@@ -342,7 +364,7 @@ impl Shown {
         let passed = self.frame.elapsed().as_secs_f32().min(0.1);
         self.frame = Instant::now();
         let target = height_for(&self.ink.lines);
-        self.height += (target - self.height) * if still { 1. } else { 1. - (-14. * passed).exp() };
+        self.height += (target - self.height) * if still { 1. } else { 1. - (-32. * passed).exp() };
         if (target - self.height).abs() <= 0.5 {
             self.height = target;
         }
@@ -423,6 +445,7 @@ fn place(screen: Bounds, (w, h): (i32, i32), unit: f32) -> (i32, i32) {
         return fallback;
     };
     let mut busy = crate::notes::areas();
+    busy.extend(crate::bubble::bubble_area());
     if let Some((x, y)) = crate::input::cursor_pos() {
         busy.push((x - 16, y - 16, x + 40, y + 40));
     }
@@ -556,7 +579,7 @@ fn only_signs(line: &str) -> bool {
 
 /// Lays out an answer. Titles, lists, bold words and simple tables get their own look, all other signs
 /// are dropped.
-fn layout(text: &str, width: f32, limit: usize) -> Vec<Line> {
+pub(crate) fn layout(text: &str, width: f32, limit: usize) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let space = measure_text(" ", SIZE, inter(false));
     let mut top = 0.;
@@ -679,7 +702,7 @@ mod tests {
         let mut ink = Ink::new(1.5).unwrap();
         ink.set(wrap(ANSWER, WIDTH));
         let mut last = 0;
-        for (frame, name) in [(0.22, "start"), (0.5, "middle"), (3., "end")] {
+        for (frame, name) in [(0.08, "start"), (0.14, "middle"), (3., "end")] {
             for step in 0..=10 {
                 ink.advance(frame * step as f32 / 10.);
             }
@@ -743,7 +766,7 @@ mod tests {
 
         let mut ink = Ink::new(1.5).unwrap();
         ink.set(lines);
-        for (seconds, name) in [(0.6, "list-middle"), (9., "list-end")] {
+        for (seconds, name) in [(0.1, "list-middle"), (9., "list-end")] {
             for step in 0..=100 { ink.advance(seconds * step as f32 / 100.); }
             let pixmap = card(&mut ink, seconds);
             if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {

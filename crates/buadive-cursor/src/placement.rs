@@ -75,7 +75,7 @@ fn misaligned(own: Bounds, target: Bounds) -> i64 {
     })
 }
 
-fn touches(a: Bounds, b: Bounds, gap: i32) -> bool {
+pub(crate) fn touches(a: Bounds, b: Bounds, gap: i32) -> bool {
     a.0 < b.2 + gap && b.0 < a.2 + gap && a.1 < b.3 + gap && b.1 < a.3 + gap
 }
 

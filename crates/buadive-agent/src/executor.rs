@@ -142,7 +142,7 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
     if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
 }
 
-fn file_list(args: &Value) -> Vec<String> {
+pub(crate) fn file_list(args: &Value) -> Vec<String> {
     let texts = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
     args.get("paths").and_then(texts)
         .or_else(|| args.get("path").and_then(Value::as_str).map(|p| vec![p.to_owned()]))
@@ -200,6 +200,8 @@ impl ToolExecutor {
         // A drawing gives a whole box, which it reads itself.
         let placed = if tool == "draw" { None } else { self.numbers.with_screen_position(args)? };
         let args = placed.as_ref().unwrap_or(args);
+        let undoing = crate::undo::is_meant(tool, args);
+        if !undoing { crate::undo::will_run(tool, args, last_snap); }
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
@@ -654,7 +656,10 @@ impl ToolExecutor {
             "recycle_files" => {
                 let files = file_list(args);
                 let count = files.len();
-                let size = tokio::task::spawn_blocking(move || buadive_cursor::recycle_files(&files)).await??;
+                let since = std::time::SystemTime::now();
+                let size = tokio::task::spawn_blocking(move || {
+                    buadive_cursor::recycle_files(&files).inspect(|_| crate::undo::binned(&files, since))
+                }).await??;
                 summary = format!("Moved {count} files to the Recycle Bin");
                 output = format!("{summary} ({} MB). The space is free only after the bin is emptied.", size / 1_048_576);
             }
@@ -967,6 +972,7 @@ impl ToolExecutor {
                     if !aborted_by_user {
                         if clear && node.role == "edit" && !press_enter {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
+                            if value_set { crate::undo::typed(window, node, node.value.as_deref(), text); }
                         }
                         if !value_set {
                             if window != 0 {
@@ -1021,6 +1027,9 @@ impl ToolExecutor {
                         send_hotkey("enter")?;
                     }
                     proven = landed == Some(true) && !press_enter;
+                    if proven && let (Some(before), Some(now)) = (&before, &now) {
+                        crate::undo::typed(window, now, before.value.as_deref(), now.value.as_deref().unwrap_or(""));
+                    }
                     // Typing goes wherever the cursor is, so say where that was.
                     let mut place = now.as_ref().filter(|_| !press_enter).map(typed_place).unwrap_or_default();
                     if landed == Some(false) {
@@ -1110,6 +1119,12 @@ impl ToolExecutor {
                 }
                 need_dom_refresh = true;
                 settle_ms = 24;
+            }
+
+            "hotkey" if undoing => {
+                summary = "Undoing it".into();
+                output = crate::undo::run(&self.uia).await;
+                need_dom_refresh = true;
             }
 
             "hotkey" | "escape" | "press" | "press_key" | "keypress" | "key" => {
@@ -1696,6 +1711,7 @@ impl ToolExecutor {
             {
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let (notes, missing) = parse_notes(args, last_snap)?;
+                crate::about::mark(notes.iter().map(|n| n.target));
                 let count = show_notes(notes, append)?;
                 let mut result = format!("Wrote {count} note(s) on screen");
                 output = format!("Wrote {count} note(s) beside their items. They stay until Esc or the item moves.");
@@ -1740,6 +1756,15 @@ impl ToolExecutor {
                     AnnotationItem::Line { points, .. } => points.first().copied(),
                 });
                 cue(anchor, "", false)?;
+                crate::about::mark(items.iter().filter_map(|item| match item {
+                    AnnotationItem::Box { x, y, width, height, .. } => Some((*x, *y, x + width, y + height)),
+                    AnnotationItem::Circle { cx, cy, rx, ry, .. } => {
+                        let ry = ry.unwrap_or(*rx);
+                        Some((cx - rx, cy - ry, cx + rx, cy + ry))
+                    }
+                    AnnotationItem::Arrow { to_x, to_y, .. } => Some((to_x - 12, to_y - 12, to_x + 12, to_y + 12)),
+                    _ => None,
+                }));
                 let count = show_screen_annotations(items, duration_ms, append)?;
                 summary = format!("Highlighted {} item(s) on screen", count);
                 output = if duration_ms == 0 {
@@ -1760,6 +1785,7 @@ impl ToolExecutor {
                 let sketches = crate::draw_tool::parse(args, last_snap, &self.numbers)?;
                 let follows = sketches.iter().any(|s| s.follow);
                 let names = sketches.iter().map(|s| format!("'{}'", s.name)).collect::<Vec<_>>().join(", ");
+                crate::about::mark(sketches.iter().map(|s| s.at));
                 let count = buadive_cursor::sketch::show_sketches(sketches)?;
                 summary = format!("Drew {count} thing(s) on the screen");
                 output = format!("Drawing {names}.{} Draw the same name again to change it.",

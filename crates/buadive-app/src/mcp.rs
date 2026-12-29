@@ -216,16 +216,10 @@ async fn dispatch_tool_call(
                 }
             }
             if buadive_providers::needs_a_yes(tool, &tool_args, !cfg.confirm_dialog_enabled) {
-                let req = crate::confirm::ConfirmRequest {
-                    action: format!("Another app asks for: {}", tool.replace('_', " ")),
-                    target: snap
-                        .as_ref()
-                        .map(|s| s.window.title.clone())
-                        .unwrap_or_else(|| "Active window".into()),
-                    detail: tool_args.to_string(),
-                };
+                let mut ask = buadive_agent::ask::Ask::new(tool, &tool_args, snap.as_ref(), None);
+                ask.question = format!("Another app asks:\n{}", ask.question);
                 let outcome = tokio::task::spawn_blocking(move || {
-                    crate::confirm::request_human_confirmation(&req)
+                    crate::confirm::request_human_confirmation(&ask)
                 })
                 .await
                 .unwrap_or(crate::confirm::ConfirmOutcome::Denied);

@@ -39,8 +39,7 @@ pub enum Activity {
     Verifying,
 }
 
-/// Gets the action, the window, the details, and whether even full control has to ask.
-pub type ConfirmHandler = dyn Fn(&str, &str, &str, bool) -> Consent + Send + Sync;
+pub type ConfirmHandler = dyn Fn(&crate::ask::Ask) -> Consent + Send + Sync;
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
@@ -79,6 +78,10 @@ pub struct LiveStatus {
     pub question: Vec<String>,
     /// The last job really did what was asked. False while it runs, and after a stop, question or problem.
     pub succeeded: bool,
+    /// The one thing on the screen that `output_text` is about: left, top, right, bottom.
+    pub about: Option<(i32, i32, i32, i32)>,
+    /// Everything the last job did can be taken back now, by saying "undo".
+    pub undo: bool,
 }
 
 impl LiveStatus {
@@ -95,6 +98,7 @@ impl LiveStatus {
         self.output_quiet = false;
         self.question.clear();
         self.succeeded = false;
+        (self.about, self.undo) = (None, false);
     }
 
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
@@ -267,7 +271,7 @@ impl AgentHarness {
 
     pub fn with_confirm_handler<F>(mut self, f: F) -> Self
     where
-        F: Fn(&str, &str, &str, bool) -> Consent + Send + Sync + 'static,
+        F: Fn(&crate::ask::Ask) -> Consent + Send + Sync + 'static,
     {
         self.confirm_handler = Some(Arc::new(f));
         self
@@ -404,6 +408,8 @@ impl AgentHarness {
             status.parts.clear();
             status.question.clear();
             status.succeeded = false;
+            (status.about, status.undo) = (None, false);
+            crate::undo::new_job();
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` on ANY early return,
         // error, cancel, or unwind — the Notch Stop button and runner can NEVER get stuck!
@@ -3503,16 +3509,11 @@ impl AgentHarness {
                                     {
                                         if let Some(ref handler) = self.confirm_handler {
                                             let h = Arc::clone(handler);
-                                            let action_lbl = crate::executor::action_caption(&planned.tool, &planned.args);
-                                            let win_title = last_snap
-                                                .as_ref()
-                                                .map(|s| s.window.title.clone())
-                                                .unwrap_or_default();
-                                            let detail = planned.args.to_string();
-                                            let always = buadive_providers::always_needs_a_yes(&planned.tool, &planned.args);
-                                            let consent = tokio::task::spawn_blocking(move || {
-                                                h(&action_lbl, &win_title, &detail, always)
-                                            })
+                                            // The steps before this one may have changed what will be sent.
+                                            let now = crate::ask::look(&self.executor.uia).await
+                                                .filter(|n| last_snap.as_ref().is_none_or(|l| l.window.hwnd == n.window.hwnd));
+                                            let ask = crate::ask::Ask::new(&planned.tool, &planned.args, last_snap.as_ref(), now.as_ref());
+                                            let consent = tokio::task::spawn_blocking(move || h(&ask))
                                             .await
                                             .unwrap_or(Consent::No);
                                             if consent == Consent::Talking {
@@ -3526,10 +3527,7 @@ impl AgentHarness {
                                             if consent == Consent::No {
                                                 verification_state = VerificationState::Blocked;
                                                 final_success = false;
-                                                final_summary = format!(
-                                                    "Blocked consequential action '{}' — denied in Confirm dialog.",
-                                                    planned.tool
-                                                );
+                                                final_summary = "I did not do it.".into();
                                                 self.traces.push_event(
                                                     &run_id,
                                                     TraceEvent::new(
@@ -4322,6 +4320,7 @@ impl AgentHarness {
             m.verification_state = verification_state;
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
+        let about = crate::about::find(&final_summary, last_snap.as_ref(), started);
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -4333,6 +4332,8 @@ impl AgentHarness {
             st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
             if !stopped { st.question = crate::reply::question_labels(&final_summary); }
             st.succeeded = final_success && !stopped && really_done(&final_summary, &task_record);
+            st.about = about;
+            st.undo = st.succeeded && crate::undo::offer();
             st.status_text = if final_success {
                 format!("Done ({}ms): {}", total_ms, final_summary)
             } else {

@@ -193,6 +193,7 @@ pub(crate) fn local_ending(tool: &str, args: &Value, opened: Option<&str>, outpu
         },
         "note" | "draw" | "annotate_screen" | "highlight" => "Here it is.".into(),
         "show_numbers" if output.starts_with("Displayed") => "The numbers are on the screen.".into(),
+        "hotkey" if args["last"] == true && !output.starts_with("Sent hotkey") => output,
         "hotkey" | "scroll" | "click" | "click_number" | "window_control" | "hide_numbers" | "clear_annotations" => {
             "Done.".into()
         }

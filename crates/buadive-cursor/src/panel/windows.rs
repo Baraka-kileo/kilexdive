@@ -1,5 +1,6 @@
 //! Click-through layered window.
 use anyhow::{anyhow, Result};
+use std::cell::Cell;
 use tiny_skia::Pixmap;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -12,7 +13,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetWindowRect, PeekMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageExtraInfo,
+    GetWindowRect, LoadCursorW, PeekMessageW, SetCursor, IDC_HAND, MA_NOACTIVATE, WINDOW_EX_STYLE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR,
     RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
     TranslateMessage, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE,
@@ -30,17 +33,80 @@ unsafe extern "system" fn panel_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+thread_local! {
+    /// Where the left button went down on a clickable panel of this thread, and the last whole click.
+    static DOWN: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static CLICK: Cell<Option<Press>> = const { Cell::new(None) };
+}
+
+/// Where the button went down and where it came up, on the screen.
+type Press = ((i32, i32), (i32, i32));
+
+/// The user's last click on a clickable panel of this thread, once.
+pub(crate) fn take_click() -> Option<Press> {
+    CLICK.take()
+}
+
+/// Where the mouse is, if this click message comes from the user: not from our own input, and not a
+/// message that was only posted to the window.
+fn users_mouse(hwnd: HWND) -> Option<(i32, i32)> {
+    if unsafe { GetMessageExtraInfo() }.0 as usize == crate::input::OUR_CLICK {
+        return None;
+    }
+    let (x, y) = crate::input::cursor_pos()?;
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some((x, y))
+}
+
+/// Buttons take clicks, but never the focus.
+unsafe extern "system" fn clickable_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if let Ok(hand) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                unsafe { SetCursor(hand) };
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONDOWN => {
+            DOWN.set(users_mouse(hwnd));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let (Some(down), Some(up)) = (DOWN.take(), users_mouse(hwnd)) {
+                CLICK.set(Some((down, up)));
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 /// Must be used only on the thread that created it.
 pub(crate) struct Panel(HWND);
 
 impl Panel {
     pub fn new(class: &str, title: &str) -> Result<Self> {
+        Self::create(class, title, false)
+    }
+
+    /// A panel whose visible parts take clicks, see `take_click`. Clear parts let them through.
+    pub fn clickable(class: &str, title: &str) -> Result<Self> {
+        Self::create(class, title, true)
+    }
+
+    pub fn id(&self) -> isize {
+        self.0.0 as isize
+    }
+
+    fn create(class: &str, title: &str, clickable: bool) -> Result<Self> {
         let (class, title) = (HSTRING::from(class), HSTRING::from(title));
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(panel_wnd_proc),
+                lpfnWndProc: Some(if clickable { clickable_wnd_proc } else { panel_wnd_proc }),
                 hInstance: hinstance.into(),
                 lpszClassName: PCWSTR(class.as_ptr()),
                 ..Default::default()
@@ -48,7 +114,8 @@ impl Panel {
             let _ = RegisterClassW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                    | if clickable { WINDOW_EX_STYLE(0) } else { WS_EX_TRANSPARENT },
                 &class,
                 &title,
                 WS_POPUP,

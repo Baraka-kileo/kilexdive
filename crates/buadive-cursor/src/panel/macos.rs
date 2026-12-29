@@ -123,6 +123,15 @@ impl Panel {
         Ok(Self { id, next: Arc::default() })
     }
 
+    /// macOS has no clickable panels yet: clicks are only noticed, and also reach the app below.
+    pub fn clickable(class: &str, title: &str) -> Result<Self> {
+        Self::new(class, title)
+    }
+
+    pub fn id(&self) -> isize {
+        0
+    }
+
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {
         self.present_scaled(x, y, pixmap, 1., opacity);
     }
@@ -197,6 +206,22 @@ pub(crate) fn density_at(_x: i32, _y: i32) -> f32 {
 /// The user's own clicks are not followed on macOS yet.
 pub(crate) fn left_pressed() -> bool {
     false
+}
+
+thread_local! {
+    static DOWN: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the left button went down and came up again since the last calls.
+pub(crate) fn take_click() -> Option<((i32, i32), (i32, i32))> {
+    let state = CGEventSourceStateID::HIDSystemState;
+    let down = CGEventSource::button_state(state, objc2_core_graphics::CGMouseButton::Left);
+    let at = crate::input::cursor_pos();
+    if down {
+        DOWN.set(DOWN.get().or(at));
+        return None;
+    }
+    Some((DOWN.take()?, at?))
 }
 
 pub fn escape_down() -> bool {

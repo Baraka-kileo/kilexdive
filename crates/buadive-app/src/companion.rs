@@ -2719,7 +2719,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(toggle_row(
                 "Answers on the screen",
-                "Answers appear on a card at the side of the screen. Turned off, they stay in the notch at the top.",
+                "Short answers appear beside what they are about, long ones at the side. Turned off, they stay in the notch at the top.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {

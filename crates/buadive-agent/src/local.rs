@@ -583,7 +583,10 @@ fn instant_nav_hotkey(cmd: &str) -> Option<(&'static str, Value)> {
         "reopen tab" | "reopen closed tab" | "reopen last tab" => {
             Some(("hotkey", json!({"keys": key("shift+t")})))
         }
-        "undo" | "undo that" | "undo last" | "undo it" => Some(("hotkey", json!({"keys": key("z")}))),
+        "undo" | "undo that" | "undo last" | "undo it" => {
+            // First what this app did last, and only then what the app in front can take back.
+            Some(("hotkey", json!({"keys": key("z"), "last": true})))
+        }
         "redo" | "redo that" | "redo it" => Some(("hotkey", json!({"keys": REDO}))),
         "copy" | "copy that" | "copy this" | "copy it" => Some(("hotkey", json!({"keys": key("c")}))),
         "paste" | "paste it" | "paste that" | "paste here" => Some(("hotkey", json!({"keys": key("v")}))),

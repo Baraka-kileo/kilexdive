@@ -292,7 +292,7 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extra_flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::OUR_CLICK,
             },
         },
     }
@@ -380,7 +380,7 @@ fn mouse_button_input(
                 mouseData: 0,
                 dwFlags: flag,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::OUR_CLICK,
             },
         },
     }
@@ -396,7 +396,7 @@ fn mouse_rel_move_input(dx: i32, dy: i32) -> INPUT {
                 mouseData: 0,
                 dwFlags: MOUSEEVENTF_MOVE,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::OUR_CLICK,
             },
         },
     }
@@ -867,7 +867,7 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
                 mouseData: delta,
                 dwFlags: wheel_flag,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: super::OUR_CLICK,
             },
         },
     };
