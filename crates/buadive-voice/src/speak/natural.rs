@@ -55,8 +55,9 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// Measured in `natural_voice_speed`: spinning and more threads only cost more, and are not faster.
     pub fn usual() -> Self {
-        Self { threads: std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6), spin: true, fine: false }
+        Self { threads: std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 4), spin: false, fine: true }
     }
 }
 

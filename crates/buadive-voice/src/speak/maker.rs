@@ -133,6 +133,9 @@ impl Maker {
         let setup = NATURAL.lock().clone().filter(|s| !s.voice.is_empty() && s.beside_runtime.is_file());
         let Some(setup) = setup else {
             (self.load, self.samples) = (false, false);
+            if self.basic.is_none() {
+                let _ = self.basic("Ready.");
+            }
             return;
         };
         if std::mem::take(&mut self.load) {
