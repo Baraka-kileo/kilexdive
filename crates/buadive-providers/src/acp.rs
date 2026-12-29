@@ -40,6 +40,9 @@ pub struct WarmAcpClient {
     standby_session: Arc<Mutex<Option<StandbySession>>>,
     current_model: Arc<Mutex<String>>,
     current_effort: Arc<Mutex<ReasoningEffort>>,
+    /// What the active session already holds. Empty while a turn runs, so that one which fails or is
+    /// stopped is followed by the whole screen again.
+    seen: Mutex<crate::seen::Seen>,
     supports_sys_prompt_append: bool,
 }
 
@@ -214,6 +217,7 @@ impl WarmAcpClient {
             standby_session: Arc::new(Mutex::new(None)),
             current_model: Arc::new(Mutex::new(String::new())),
             current_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
+            seen: Default::default(),
             supports_sys_prompt_append: false,
         };
 
@@ -571,15 +575,20 @@ impl WarmAcpClient {
                 sid
             };
 
+            let mut seen = std::mem::take(&mut *self.seen.lock().await);
+            if need_new {
+                seen = Default::default();
+            }
+            let (prompt, images) = seen.shorten(&req.prompt, &req.images);
             let mut content_blocks = Vec::new();
             let prompt_text = if need_new && !self.supports_sys_prompt_append && !req.system_prompt.is_empty() {
-                format!("{}\n\n{}", req.system_prompt, req.prompt)
+                format!("{}\n\n{prompt}", req.system_prompt)
             } else {
-                req.prompt.clone()
+                prompt
             };
             content_blocks.push(json!({ "type": "text", "text": prompt_text }));
 
-            for img in &req.images {
+            for img in &images {
                 content_blocks.push(json!({
                     "type": "image",
                     "mimeType": img.mime_type,
@@ -635,6 +644,7 @@ impl WarmAcpClient {
                             text = fallback.to_string();
                         }
                     }
+                    *self.seen.lock().await = seen;
                     return Ok(TurnResponse {
                         raw_text: text,
                         thoughts,

@@ -9,7 +9,7 @@ const END: &str = "\nReply with ONE JSON object";
 /// After this many lists of changes in a row the whole list is sent again.
 const MOST_CHANGES: usize = 3;
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Seen {
     screen: Vec<String>,
     changes: usize,
@@ -87,6 +87,12 @@ impl Seen {
             self.picture = Some(now);
         }
         (text, images)
+    }
+
+    /// For a conversation that keeps only the words of earlier requests.
+    pub fn without_picture(mut self) -> Self {
+        self.picture = None;
+        self
     }
 }
 

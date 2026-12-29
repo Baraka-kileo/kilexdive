@@ -52,6 +52,9 @@ pub struct WarmCodexClient {
     active_model: Arc<Mutex<String>>,
     active_effort: Arc<Mutex<ReasoningEffort>>,
     active_system_prompt: Arc<Mutex<String>>,
+    /// What the active thread already holds. Empty while a turn runs, so that one which fails or is
+    /// stopped is followed by the whole screen again.
+    seen: Mutex<crate::seen::Seen>,
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
 }
 
@@ -313,6 +316,7 @@ impl WarmCodexClient {
             active_model: Arc::new(Mutex::new(String::new())),
             active_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
             active_system_prompt: Arc::new(Mutex::new(String::new())),
+            seen: Default::default(),
             standby_thread: Arc::new(Mutex::new(None)),
         };
 
@@ -545,12 +549,17 @@ impl WarmCodexClient {
                 (tid, sys_changed && !req.system_prompt.is_empty())
             };
 
+            let mut seen = std::mem::take(&mut *self.seen.lock().await);
+            if need_new {
+                seen = Default::default();
+            }
+            let (prompt, images) = seen.shorten(&req.prompt, &req.images);
             let prompt_text = if inline_sys_override {
-                format!("{}\n\n{}", req.system_prompt, req.prompt)
+                format!("{}\n\n{prompt}", req.system_prompt)
             } else {
-                req.prompt.clone()
+                prompt
             };
-            let input_items = build_turn_inputs(&prompt_text, &req.images);
+            let input_items = build_turn_inputs(&prompt_text, &images);
 
             let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let (done_tx, done_rx) = oneshot::channel::<TurnDone>();
@@ -655,6 +664,7 @@ impl WarmCodexClient {
                 return Err(anyhow!("Codex turn failed: {emsg}"));
             }
 
+            *self.seen.lock().await = seen;
             return Ok(TurnResponse {
                 raw_text: text,
                 thoughts,

@@ -2079,8 +2079,9 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
-            // A running Claude conversation already holds the notes and the earlier answers.
-            let already_told = !needs_session && matches!(cfg.provider, buadive_core::ProviderKind::Claude);
+            // These conversations survive an interruption, so they already hold the notes and the earlier answers.
+            let already_told = !needs_session
+                && (matches!(cfg.provider, buadive_core::ProviderKind::Claude) || cfg.provider.is_byok());
             if pinned_hwnd.is_none() && (round == 1 || needs_session) && !already_told {
                 let mem_ctx = self.executor.memory.compact_prompt_context(1400);
                 if !mem_ctx.is_empty() {

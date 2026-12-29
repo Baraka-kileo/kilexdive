@@ -16,6 +16,8 @@ struct ByokSession {
     /// Multi-turn `(user_text, assistant_text)` history (prior images omitted to keep payloads fast
     /// while preserving full step memory and prompt prefix KV-cache!).
     turns: Vec<(String, String)>,
+    /// What those turns already hold.
+    seen: crate::seen::Seen,
 }
 
 /// Persistent HTTP/2 keep-alive BYOK client with multi-turn session history, Anthropic prompt
@@ -103,7 +105,7 @@ impl WarmByokClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
-        let history = {
+        let (history, mut seen) = {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
             if req.new_session
@@ -113,9 +115,12 @@ impl WarmByokClient {
                 entry.model = req.model.clone();
                 entry.system_prompt = req.system_prompt.clone();
                 entry.turns.clear();
+                entry.seen = Default::default();
             }
-            entry.turns.clone()
+            (entry.turns.clone(), entry.seen.clone().without_picture())
         };
+        let (prompt, images) = seen.shorten(&req.prompt, &req.images);
+        let req = &TurnRequest { prompt, images, ..req.clone() };
 
         let fut = async {
             match kind {
@@ -152,7 +157,10 @@ impl WarmByokClient {
             if entry.turns.len() > MAX_BYOK_HISTORY_TURNS {
                 let drop_n = entry.turns.len() - MAX_BYOK_HISTORY_TURNS;
                 entry.turns.drain(0..drop_n);
+                // The whole list may have been in there.
+                seen = Default::default();
             }
+            entry.seen = seen;
         }
 
         Ok(TurnResponse {
@@ -786,6 +794,8 @@ mod tests {
         ])
         .await;
 
+        let rows: String = (1..40).map(|i| format!("e{i} btn \"Row {i}\"\n")).collect();
+        let screen = format!("\nCURRENT SCREEN UIA DOM:\nWIN: \"Mail\"\n{rows}\nReply with ONE JSON object");
         let client = WarmByokClient::new();
         let cfg = ByokConfig {
             openai_api_key: "sk-test".into(),
@@ -798,7 +808,7 @@ mod tests {
                 &cfg,
                 &TurnRequest {
                     system_prompt: "SYS".into(),
-                    prompt: "First turn".into(),
+                    prompt: format!("First turn{screen}"),
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
@@ -816,7 +826,7 @@ mod tests {
                 &cfg,
                 &TurnRequest {
                     system_prompt: "SYS".into(),
-                    prompt: "Second turn".into(),
+                    prompt: format!("Second turn{screen}"),
                     images: vec![],
                     model: "gpt-5.4-mini".into(),
                     effort: ReasoningEffort::Low,
@@ -835,6 +845,8 @@ mod tests {
         assert!(reqs[1].contains("First turn"));
         assert!(reqs[1].contains("step1"));
         assert!(reqs[1].contains("Second turn"));
+        // The first turn is in the history, so an unchanged screen is not sent twice.
+        assert!(reqs[1].matches("Row 7").count() == 1 && reqs[1].contains("exactly the list"));
     }
 
     #[tokio::test]
