@@ -216,12 +216,14 @@ type Stopping = Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Option<LiveC
 /// else, only the answer is stopped.
 struct Answering {
     proc: Option<LiveClaudeProcess>,
+    /// A request that was handed over only in part would spoil the next one, so that process ends.
+    sent: bool,
     stopping: Stopping,
 }
 
 impl Drop for Answering {
     fn drop(&mut self) {
-        if let (Some(proc), Ok(runtime)) = (self.proc.take(), tokio::runtime::Handle::try_current()) {
+        if let (Some(proc), true, Ok(runtime)) = (self.proc.take(), self.sent, tokio::runtime::Handle::try_current()) {
             let task = runtime.spawn(proc.interrupted());
             *self.stopping.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         }
@@ -385,12 +387,23 @@ impl WarmClaudeClient {
             (text, thoughts)
         });
 
+        // The conversation will hold this request, whether or not it is answered.
+        proc.turns_sent += 1;
+        if include_sys {
+            proc.last_system_prompt = req.system_prompt.clone();
+        }
+        let input = proc.stdin.clone();
+        let mut answering = Answering { proc: Some(proc), sent: false, stopping: self.stopping.clone() };
+
         // Write NDJSON message line to warm Claude stdin
         let write_res = {
-            let mut stdin = proc.stdin.lock().await;
+            let mut stdin = input.lock().await;
+            let sent = &mut answering.sent;
             let line = format!("{}\n", payload);
             tokio::time::timeout(Duration::from_secs(10), async {
                 stdin.write_all(line.as_bytes()).await?;
+                // All of it is on its way now, even if the user interrupts during the flush.
+                *sent = true;
                 stdin.flush().await?;
                 Ok::<_, std::io::Error>(())
             })
@@ -398,18 +411,13 @@ impl WarmClaudeClient {
         };
 
         if let Err(err) = write_res.map_err(|_| anyhow!("Claude stdin write timed out")).and_then(|r| r.map_err(anyhow::Error::from)) {
+            let proc = answering.proc.take().expect("only taken here");
             proc.active_turn.lock().await.take();
             let _ = collector.await;
             proc.shutdown().await;
             return Err(err);
         }
 
-        // From here on the conversation holds this request, whether or not it is answered.
-        proc.turns_sent += 1;
-        if include_sys {
-            proc.last_system_prompt = req.system_prompt.clone();
-        }
-        let mut answering = Answering { proc: Some(proc), stopping: self.stopping.clone() };
         let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
         let proc = answering.proc.take().expect("only taken here");
         let done = match wait_res {
