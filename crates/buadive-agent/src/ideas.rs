@@ -760,7 +760,8 @@ mod tests {
         let text = Load::Text("a".into());
         let file = Load::Files(vec!["a".into()]);
         assert_eq!(takes(&text, Some(&node("edit")), "chrome.exe"), Some(true));
-        assert_eq!(takes(&text, Some(&node("doc")), "chrome.exe"), Some(false));
+        let browser = if cfg!(target_os = "macos") { "Google Chrome" } else { "chrome.exe" };
+        assert_eq!(takes(&text, Some(&node("doc")), browser), Some(false));
         assert_eq!(takes(&text, Some(&node("doc")), "WINWORD.EXE"), Some(true));
         assert_eq!(takes(&text, Some(&node("btn")), "explorer.exe"), Some(false), "the taskbar, on the way to the email");
         assert_eq!(takes(&file, Some(&node("list")), "explorer.exe"), Some(true));

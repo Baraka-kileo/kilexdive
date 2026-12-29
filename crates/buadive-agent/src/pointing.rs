@@ -460,7 +460,7 @@ mod tests {
             ("Mana yang lebih murah, yang ini atau yang itu?", 2),
             ("Taruh ini di sana", 2),
             ("Hii inamaanisha nini", 1),
-            ("Weka hii hapa", 1),
+            ("Weka hii hapa", 2),
             // No pointing
             ("Open YouTube and play jazz", 0),
             ("What is the weather this week", 0),
