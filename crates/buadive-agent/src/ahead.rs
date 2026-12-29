@@ -1,15 +1,20 @@
 //! Steps planned for a page that was not open yet. The app waits for the control itself, so the AI is
 //! asked again only when something else than expected comes up.
 
-use crate::executor::ToolExecutor;
+use crate::executor::{ExecutedAction, Look, ToolExecutor};
 use anyhow::{anyhow, Result};
-use buadive_providers::{is_consequential_step, PlannedStep};
+use buadive_core::AppConfig;
+use buadive_providers::{is_consequential_step, Followed, PlanAsk, PlannedStep, QuickClient};
 use buadive_uia::{Rect, UiLayer, UiNode, UiSnapshot};
 use std::time::{Duration, Instant};
 
 const MOST_WAIT: Duration = Duration::from_secs(6);
 /// A page that stands still this long will not bring the control any more.
 const STANDS_STILL: Duration = Duration::from_millis(2200);
+/// The quick brain is asked this soon, since a name that is not there often just has other words here.
+const ASK_SOON: Duration = Duration::from_millis(500);
+/// Presses found by meaning for one planned step: the way to it and the step itself.
+const MOST_LED: usize = 4;
 /// Before this, only the exact name counts: "Add to liked songs" may show up before "Liked Songs".
 const EXACT_ONLY: Duration = Duration::from_millis(1200);
 /// Two of the same name may be the old page leaving while the new one comes in.
@@ -100,6 +105,20 @@ pub(crate) fn names_its_target(step: &PlannedStep) -> bool {
     has_target(step) && arg(step, "name").is_some() && arg(step, "id").is_none() && step.args.get("x").is_none()
 }
 
+/// What the quick brain needs to carry out a planned click that has another name here.
+pub(crate) struct Guide<'a> {
+    pub quick: &'a QuickClient,
+    pub cfg: &'a AppConfig,
+    pub goal: &'a str,
+    pub pressed: &'a [String],
+}
+
+/// Only a plain click is found by meaning. Typing into a wrong box is worse than asking the main AI.
+pub(crate) fn may_be_led(step: &PlannedStep) -> bool {
+    step.tool == "click" && ["right", "double", "button", "one_of", "x"].iter().all(|k| step.args.get(k).is_none())
+        && !is_consequential_step("click", &step.args)
+}
+
 /// A step that may run while the AI still writes the later ones, after `settle_target`. Clicks only on what
 /// leads somewhere: a button can send or delete, and its name does not tell that in every language. Typing
 /// only into one certain box, without Enter, once the user has `finished` speaking.
@@ -160,6 +179,90 @@ impl ToolExecutor {
         shown: &mut Option<UiSnapshot>,
         pinned: Option<isize>,
     ) -> Result<()> {
+        self.wait_until_still(name, shown, pinned, STANDS_STILL).await
+    }
+
+    async fn look_again(&self, pinned: Option<isize>) -> Result<UiSnapshot> {
+        match pinned {
+            Some(hwnd) => self.uia.snapshot_window(hwnd, 90).await,
+            None => self.uia.snapshot_foreground(90).await,
+        }
+    }
+
+    /// Waits for the named control. If the quick brain may help and the name is not there, it finds the control
+    /// by meaning. A press found that way keeps the step open until nothing is left to press for it: going by
+    /// the first press alone would skip the real one behind it. Returns the last press
+    /// and the names of all of them if the step is over.
+    pub(crate) async fn wait_or_lead(
+        &self, name: &str, shown: &mut Option<UiSnapshot>, pinned: Option<isize>, guide: Option<Guide<'_>>,
+    ) -> Result<Option<(ExecutedAction, Vec<String>)>> {
+        let Some(guide) = guide.filter(|g| g.quick.can_follow(g.cfg)) else {
+            return self.wait_for_control(name, shown, pinned).await.map(|_| None);
+        };
+        if self.wait_until_still(name, shown, pinned, ASK_SOON).await.is_ok() {
+            return Ok(None);
+        }
+        let mut pressed = guide.pressed.to_vec();
+        let mut last: Option<ExecutedAction> = None;
+        let mut led: Vec<String> = Vec::new();
+        let mut waited = false;
+        loop {
+            let snap = shown.clone().ok_or_else(|| anyhow!("the screen could not be read"))?;
+            let ask = PlanAsk {
+                goal: guide.goal.into(), pressed: pressed.clone(), step: name.into(), controls: crate::quick::controls(&snap),
+            };
+            let followed = guide.quick.follow(guide.cfg, &ask).await;
+            let node = match &followed {
+                Followed::Press(id) => snap.nodes.iter().find(|n| &n.id == id),
+                _ => None,
+            };
+            let again = node.is_some_and(|n| pressed.last().is_some_and(|p| p == n.name.trim()));
+            if followed == Followed::Done || again {
+                if let Some(mut over) = last.take() {
+                    over.new_snapshot = Some(snap);
+                    return Ok(Some((over, led)));
+                }
+            }
+            let press = node.filter(|_| !again && led.len() < MOST_LED).and_then(|n| Some((n, crate::quick::press(&n.id, &snap)?)));
+            let Some((node, press)) = press else {
+                if last.is_none() && !waited {
+                    // The old page may still be in front.
+                    waited = true;
+                    if self.wait_for_control(name, shown, pinned).await.is_ok() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let way = if led.is_empty() { String::new() } else { format!(" Pressed on the way to it: {}.", led.join(", ")) };
+                return Err(anyhow!(
+                    "\"{name}\" did not appear.{way} The steps after it were not run. Plan the rest from the current screen"
+                ));
+            };
+            let stays = matches!(node.role.as_str(), "chk" | "rad");
+            let called = node.name.trim().to_string();
+            last = Some(self.execute_observed(press.tool, &press.args, Some(&snap), guide.cfg, Look::Settled, None).await?);
+            pressed.push(called.clone());
+            led.push(called);
+            // Asking about the old page would sound as if the step were over.
+            let since = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let now = self.look_again(pinned).await?;
+                let same = at_rest(&snap, &now);
+                *shown = Some(now);
+                if !same || stays || since.elapsed() >= STANDS_STILL {
+                    break;
+                }
+            }
+            if pinned.is_none() {
+                self.settle_page(shown).await;
+            }
+        }
+    }
+
+    async fn wait_until_still(
+        &self, name: &str, shown: &mut Option<UiSnapshot>, pinned: Option<isize>, still: Duration,
+    ) -> Result<()> {
         let started = Instant::now();
         let mut several_since: Option<Instant> = None;
         let mut moved = Instant::now();
@@ -191,17 +294,13 @@ impl ToolExecutor {
                     Seen::Nowhere => several_since = None,
                 }
             }
-            if started.elapsed() >= MOST_WAIT || moved.elapsed() >= STANDS_STILL {
+            if started.elapsed() >= MOST_WAIT || moved.elapsed() >= still {
                 return Err(anyhow!(
                     "\"{name}\" did not appear. The steps after it were not run. Plan the rest from the current screen"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(90)).await;
-            let fresh = match pinned {
-                Some(hwnd) => self.uia.snapshot_window(hwnd, 90).await,
-                None => self.uia.snapshot_foreground(90).await,
-            };
-            if let Ok(fresh) = fresh {
+            if let Ok(fresh) = self.look_again(pinned).await {
                 // A page without content yet is still loading.
                 if !shown.as_ref().is_some_and(|before| at_rest(before, &fresh)) {
                     moved = Instant::now();
@@ -215,6 +314,15 @@ impl ToolExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_harmless_click_is_found_by_meaning() {
+        let step = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
+        assert!(may_be_led(&step("click", serde_json::json!({"name": "Appearance"}))));
+        assert!(!may_be_led(&step("click", serde_json::json!({"name": "Send"}))));
+        assert!(!may_be_led(&step("click", serde_json::json!({"name": "Row", "right": true}))));
+        assert!(!may_be_led(&step("type_text", serde_json::json!({"name": "Search", "text": "a"}))));
+    }
     use serde_json::{json, Value};
 
     fn node(id: &str, role: &str, name: &str, left: i32) -> UiNode {

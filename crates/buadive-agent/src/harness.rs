@@ -495,6 +495,7 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
+        let mut pressed_names: Vec<String> = Vec::new();
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
                 self.preparer.fresh_snapshot(Duration::from_millis(350))
@@ -4066,14 +4067,22 @@ impl AgentHarness {
                         // short, so that the screen is read again.
                         let mut shown = if awaited.is_some() { last_snap.take() } else { None };
                         let mut waited_ms = 0;
+                        let goal_now = input.text.clone();
+                        let mut led: Vec<String> = Vec::new();
                         let exec_res = {
                             let exec_fut = async {
                                 let hub = self.hub.clone();
                                 if let Some(name) = &awaited {
                                     let wait_started = Instant::now();
-                                    let there = self.executor.wait_for_control(name, &mut shown, pinned_hwnd).await;
+                                    let guide = crate::ahead::may_be_led(&planned).then_some(crate::ahead::Guide {
+                                        quick: &providers.quick, cfg: &cfg, goal: &goal_now, pressed: &pressed_names,
+                                    });
+                                    let there = self.executor.wait_or_lead(name, &mut shown, pinned_hwnd, guide).await;
                                     waited_ms = wait_started.elapsed().as_millis() as u64;
-                                    there?;
+                                    if let Some((over, names)) = there? {
+                                        led = names;
+                                        return Ok(over);
+                                    }
                                 }
                                 let last_snap = if awaited.is_some() { &shown } else { &last_snap };
                                 if crate::lesson::way(&planned.tool, &planned.args).is_some() {
@@ -4156,6 +4165,11 @@ impl AgentHarness {
                         };
                         match exec_res {
                             Ok(exec) => {
+                                if !led.is_empty() {
+                                    pressed_names.append(&mut led);
+                                } else if let Some(name) = planned.args.get("name").and_then(|v| v.as_str()).filter(|_| planned.tool == "click") {
+                                    pressed_names.push(name.trim().to_string());
+                                }
                                 exec_total_ms += exec.duration_ms;
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;

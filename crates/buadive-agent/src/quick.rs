@@ -32,19 +32,24 @@ pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot) -> Option<QuickAsk> {
     {
         return None;
     }
-    let controls: Vec<QuickControl> = snap.nodes.iter()
+    let controls = controls(snap);
+    (controls.len() >= 2).then(|| QuickAsk {
+        request: input.text.trim().to_string(),
+        window: snap.window.title.chars().take(80).collect(),
+        controls,
+    })
+}
+
+/// What can be pressed on this screen.
+pub(crate) fn controls(snap: &UiSnapshot) -> Vec<QuickControl> {
+    snap.nodes.iter()
         .filter(|n| n.is_interactive() && n.is_enabled && !n.is_protected && !n.rect.is_empty())
         .filter_map(|n| {
             let name = Some(n.name.trim()).filter(|s| !s.is_empty()).or(n.help.as_deref())?;
             let name: String = name.chars().take(80).collect();
             Some(QuickControl { id: n.id.clone(), what: format!("{} \"{}\"", n.role, name.replace(['\n', '"'], " ")) })
         })
-        .collect();
-    (controls.len() >= 2).then(|| QuickAsk {
-        request: input.text.trim().to_string(),
-        window: snap.window.title.chars().take(80).collect(),
-        controls,
-    })
+        .collect()
 }
 
 /// The press itself. What our own rules call risky still goes through the main AI and its question.
