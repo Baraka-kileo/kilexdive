@@ -25,7 +25,7 @@ pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};
-pub use speak::{is_speaking, set_speaking_rate, speak, stop_speaking};
+pub use speak::{is_speaking, set_natural_voice, set_speaking_rate, speak, stop_speaking, NaturalSetup, NaturalVoice};
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};
 pub use speech_out::SpeechFeedbackGuard;
 pub use steerer::{

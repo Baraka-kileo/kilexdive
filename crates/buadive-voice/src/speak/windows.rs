@@ -1,11 +1,15 @@
 //! The voices that come with Windows.
 use anyhow::Result;
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
+use windows::Foundation::IAsyncOperation;
 use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory};
 use windows::Media::SpeechSynthesis::{SpeechAppendedSilence, SpeechSynthesizer, VoiceInformation};
+use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+
+pub(super) const PLAYS_SOUND: bool = true;
 
 /// Must be used only on the thread that created it.
 pub(super) struct Voice {
@@ -39,7 +43,22 @@ impl Voice {
         }
         let sound = self.synthesizer.SynthesizeTextToStreamAsync(&HSTRING::from(text))?.get()?;
         let source = MediaSource::CreateFromStream(&sound, &sound.ContentType()?)?;
-        self.player.SetSource(&source)?;
+        self.begin(&source)
+    }
+
+    /// Plays a whole WAV file.
+    pub fn play(&mut self, wav: &[u8]) -> Result<()> {
+        let stream = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::CreateDataWriter(&stream)?;
+        writer.WriteBytes(wav)?;
+        writer.StoreAsync()?.cast::<IAsyncOperation<u32>>()?.get()?;
+        writer.DetachStream()?;
+        stream.Seek(0)?;
+        self.begin(&MediaSource::CreateFromStream(&stream, &HSTRING::from("audio/wav"))?)
+    }
+
+    fn begin(&mut self, source: &MediaSource) -> Result<()> {
+        self.player.SetSource(source)?;
         self.player.Play()?;
         (self.asked, self.playing) = (Instant::now(), false);
         Ok(())

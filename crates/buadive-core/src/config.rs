@@ -243,6 +243,9 @@ pub struct VoiceConfig {
     /// How fast it speaks. 1.0 is the usual speed of the voice
     #[serde(default = "default_speaking_rate")]
     pub speaking_rate: f32,
+    /// The downloaded natural voice, "F1" to "F5" or "M1" to "M5". Empty is the voice of the computer
+    #[serde(default)]
+    pub natural_voice: String,
     /// Opt-in on-device speaker filtering (off by default; Stop always bypasses speaker checks)
     #[serde(default = "default_false")]
     pub speaker_filter_enabled: bool,
@@ -336,6 +339,7 @@ impl Default for VoiceConfig {
             english_only: true,
             speak_answers: true,
             speaking_rate: default_speaking_rate(),
+            natural_voice: String::new(),
             speaker_filter_enabled: false,
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
@@ -889,6 +893,7 @@ mod tests {
         assert!(fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
         assert!(fields.remove("pointer_size").is_some());
         assert!(fields["voice"].as_object_mut().unwrap().remove("speaking_rate").is_some());
+        assert!(fields["voice"].as_object_mut().unwrap().remove("natural_voice").is_some());
         // The old notch had a style of its own, which is gone.
         fields.insert("notch_mode".into(), "detailed".into());
         assert!(fields.remove("launch_at_startup").is_some());

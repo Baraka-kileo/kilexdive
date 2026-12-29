@@ -159,6 +159,12 @@ pub fn apply_look(cfg: &AppConfig) {
     buadive_cursor::style::set_look(&cfg.accent, cfg.large_answers);
     buadive_cursor::style::set_pointer_size(cfg.pointer_size);
     buadive_voice::set_speaking_rate(cfg.voice.speaking_rate);
+    let folder = crate::install::natural_voice_folder().filter(|_| !cfg.voice.natural_voice.is_empty());
+    buadive_voice::set_natural_voice(folder.map(|folder| buadive_voice::NaturalSetup {
+        folder,
+        voice: cfg.voice.natural_voice.clone(),
+        beside_runtime: cfg.voice.vad_model_path.clone().into(),
+    }));
 }
 
 /// Spawns the native MacBook Pro–style Dynamic Notch overlay on a dedicated UI thread.

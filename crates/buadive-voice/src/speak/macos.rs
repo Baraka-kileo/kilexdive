@@ -2,6 +2,9 @@
 use anyhow::Result;
 use std::process::{Child, Command, Stdio};
 
+/// Only the voice of the system for now.
+pub(super) const PLAYS_SOUND: bool = false;
+
 pub(super) struct Voice(Option<Child>);
 
 impl Voice {
@@ -22,6 +25,10 @@ impl Voice {
             .spawn()?;
         self.0 = Some(child);
         Ok(())
+    }
+
+    pub fn play(&mut self, _wav: &[u8]) -> Result<()> {
+        anyhow::bail!("not on a Mac yet")
     }
 
     pub fn busy(&mut self) -> bool {

@@ -7,6 +7,7 @@ pub mod decision;
 pub mod discovery;
 pub mod engine;
 pub mod readiness;
+mod seen;
 pub mod stream_parser;
 pub mod types;
 

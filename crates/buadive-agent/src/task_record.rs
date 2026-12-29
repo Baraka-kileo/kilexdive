@@ -143,6 +143,9 @@ pub enum SendAuthVerdict {
 pub struct TodoItem {
     pub text: String,
     pub done: bool,
+    /// Left over when the user asked for something else. Nothing insists on it any more.
+    #[serde(default)]
+    pub earlier: bool,
 }
 
 const TODO_MAX_ITEMS: usize = 12;
@@ -281,7 +284,7 @@ impl TaskRecord {
                 let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
                 let text: String = words.chars().take(TODO_MAX_CHARS).collect();
                 let done = self.todo.iter().any(|old| old.done && same_words(&old.text, &text));
-                items.push(TodoItem { text, done });
+                items.push(TodoItem { text, done, earlier: false });
             }
             if !items.is_empty() {
                 self.todo = items;
@@ -297,6 +300,13 @@ impl TaskRecord {
             }
         }
         ticked
+    }
+
+    /// The user asked for something else: open items wait until they want to go on.
+    pub(crate) fn set_open_items_aside(&mut self, aside: bool) {
+        for item in self.todo.iter_mut().filter(|item| !item.done) {
+            item.earlier = aside;
+        }
     }
 
     /// The steps that should have finished these items failed.
@@ -318,7 +328,7 @@ impl TaskRecord {
         self.todo
             .iter()
             .enumerate()
-            .filter(|(_, item)| !item.done)
+            .filter(|(_, item)| !item.done && !item.earlier)
             .map(|(i, item)| format!("{}. {}", i + 1, item.text))
             .collect()
     }
@@ -643,6 +653,10 @@ impl TaskRecord {
         }
         if !open.is_empty() {
             out.push_str(&format!("[LEFT]: {}\n", open.join("; ")));
+        }
+        let aside: Vec<&str> = self.todo.iter().filter(|item| !item.done && item.earlier).map(|item| item.text.as_str()).collect();
+        if !aside.is_empty() {
+            out.push_str(&format!("[SET ASIDE, not asked for now, do not bring it up]: {}\n", aside.join("; ")));
         }
         if !self.constraints.is_empty() {
             out.push_str("[TASK CONSTRAINTS — MUST PRESERVE]: ");
@@ -1122,6 +1136,18 @@ mod tests {
         assert!(rec.todo.iter().all(|item| item.text.chars().count() <= TODO_MAX_CHARS));
         rec.start_job(&said(2, "Draw a house"));
         assert!(rec.todo.is_empty());
+    }
+
+    #[test]
+    fn items_left_over_from_before_do_not_hold_up_another_request() {
+        let mut rec = TaskRecord::from_utterance(&said(1, "Show me the features"));
+        rec.apply_checklist(Some(vec!["show the VPN".into(), "show the rest".into()]), &[1]);
+        rec.set_open_items_aside(true);
+        assert!(rec.open_items().is_empty());
+        let block = rec.prompt_block(false);
+        assert!(block.contains("[SET ASIDE") && block.contains("show the rest") && !block.contains("[LEFT]"), "{block}");
+        rec.set_open_items_aside(false);
+        assert_eq!(rec.open_items(), vec!["2. show the rest"]);
     }
 
     #[test]

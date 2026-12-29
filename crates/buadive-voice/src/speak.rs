@@ -1,4 +1,5 @@
-//! Says short results aloud with the voices already on the computer: free, offline, no account.
+//! Says short results aloud, free and offline: with a voice already on the computer, or with the natural
+//! one that the user can download.
 //! It never waits, never reads out more than about two sentences, and goes quiet the moment the user
 //! talks, presses Esc or says stop.
 use buadive_core::SteeringHub;
@@ -13,6 +14,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "speak/macos.rs"]
 mod platform;
+
+mod natural;
+pub use natural::NaturalVoice;
 
 const MOST_SENTENCES: usize = 2;
 const MOST_CHARS: usize = 220;
@@ -34,6 +38,76 @@ static SAID: Mutex<Option<Said>> = Mutex::new(None);
 /// Bits of the speed from Settings.
 static RATE: AtomicU32 = AtomicU32::new(1.12f32.to_bits());
 static HUB: Mutex<Option<SteeringHub>> = Mutex::new(None);
+static NATURAL: Mutex<Option<NaturalSetup>> = Mutex::new(None);
+
+/// The downloaded voice to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalSetup {
+    pub folder: std::path::PathBuf,
+    /// "F1" to "F5" or "M1" to "M5".
+    pub voice: String,
+    /// A file that the speech runtime lies beside.
+    pub beside_runtime: std::path::PathBuf,
+}
+
+/// Used from the next answer on. `None` is the voice that came with the computer.
+pub fn set_natural_voice(setup: Option<NaturalSetup>) {
+    *NATURAL.lock() = setup;
+}
+
+/// Makes sentences on a thread of its own, so that a stop is never late.
+struct Maker(mpsc::Sender<(Vec<String>, NaturalSetup, mpsc::Sender<Vec<u8>>)>);
+
+impl Maker {
+    /// The model takes a few hundred megabytes, so it is let go after this long without a word.
+    const KEPT: Duration = Duration::from_secs(600);
+
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<(Vec<String>, NaturalSetup, mpsc::Sender<Vec<u8>>)>();
+        let started = std::thread::Builder::new().name("buadive-natural-voice".into()).spawn(move || {
+            let mut ready: Option<(NaturalSetup, NaturalVoice)> = None;
+            loop {
+                let (sentences, setup, out) = match rx.recv_timeout(Self::KEPT) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        ready = None;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                };
+                if ready.as_ref().is_none_or(|(now, _)| *now != setup) {
+                    ready = None;
+                    match NaturalVoice::load(&setup.folder, &setup.voice, &setup.beside_runtime) {
+                        Ok(voice) => ready = Some((setup, voice)),
+                        Err(e) => tracing::warn!("The natural voice could not start: {e:#}"),
+                    }
+                }
+                let Some((_, voice)) = &mut ready else { continue };
+                for sentence in sentences {
+                    match voice.say(&sentence, speaking_rate()) {
+                        // Nobody waits for it any more.
+                        Ok(sound) => if out.send(sound).is_err() { break },
+                        Err(e) => {
+                            tracing::warn!("The natural voice could not say an answer: {e:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        if let Err(e) = started {
+            tracing::warn!("The natural voice could not start: {e}");
+        }
+        Self(tx)
+    }
+
+    /// The sounds arrive one by one. The end without any means that it did not work.
+    fn make(&self, text: &str, setup: NaturalSetup) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.0.send((natural::sentences(text), setup, tx));
+        rx
+    }
+}
 
 /// Lets a cancel silence the voice, and gets it ready so that the first answer is not late.
 pub(crate) fn prepare(on: bool, hub: &SteeringHub) {
@@ -98,6 +172,7 @@ fn run(rx: mpsc::Receiver<(u64, String)>) {
             return;
         }
     };
+    let mut maker: Option<Maker> = None;
     while let Ok((turn, text)) = rx.recv() {
         let wanted = || TURN.load(Ordering::SeqCst) == turn;
         if !wanted() {
@@ -107,24 +182,55 @@ fn run(rx: mpsc::Receiver<(u64, String)>) {
         let epoch = hub.as_ref().map(SteeringHub::cancel_epoch);
         *SAID.lock() = Some(Said { text: text.clone(), ended: None });
         SPEAKING.store(true, Ordering::SeqCst);
-        match voice.start(&text) {
-            Ok(()) => {
-                let since = Instant::now();
-                while voice.busy() && since.elapsed() < LONGEST {
-                    if !wanted() || platform::escape_down() || hub.as_ref().map(SteeringHub::cancel_epoch) != epoch {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                voice.stop();
+        let since = Instant::now();
+        let go_on = || since.elapsed() < LONGEST && wanted() && !platform::escape_down()
+            && hub.as_ref().map(SteeringHub::cancel_epoch) == epoch;
+        let setup = NATURAL.lock().clone().filter(|_| platform::PLAYS_SOUND);
+        let natural = setup.is_some_and(|setup| {
+            say_naturally(&mut voice, &maker.get_or_insert_with(Maker::new).make(&text, setup), &go_on)
+        });
+        // Without the natural voice the usual one still answers.
+        if !natural && go_on() {
+            match voice.start(&text) {
+                Ok(()) => wait_for(&mut voice, &go_on),
+                Err(e) => tracing::warn!("Could not say an answer: {e:#}"),
             }
-            Err(e) => tracing::warn!("Could not say an answer: {e:#}"),
         }
+        voice.stop();
         if let Some(said) = SAID.lock().as_mut() {
             said.ended = Some(Instant::now());
         }
         SPEAKING.store(false, Ordering::SeqCst);
     }
+}
+
+fn wait_for(voice: &mut platform::Voice, go_on: &impl Fn() -> bool) {
+    while voice.busy() && go_on() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Plays the sentences as they are made. False when there was no sound at all.
+fn say_naturally(voice: &mut platform::Voice, sounds: &mpsc::Receiver<Vec<u8>>, go_on: &impl Fn() -> bool) -> bool {
+    let mut any = false;
+    while go_on() {
+        match sounds.recv_timeout(Duration::from_millis(15)) {
+            Ok(sound) => match voice.play(&sound) {
+                Ok(()) => {
+                    any = true;
+                    wait_for(voice, go_on);
+                }
+                Err(e) => {
+                    tracing::warn!("Could not play an answer: {e:#}");
+                    return any;
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return any,
+        }
+    }
+    // Stopped by the user, so nothing else should start.
+    true
 }
 
 /// The part of an answer worth hearing, without markdown, addresses and lists.

@@ -3,6 +3,7 @@ use crate::panel::{active_monitor, animations_on, density_at, escape_down, pump_
 use crate::placement::{block, Bounds, CELL, ScreenMap};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_text_at, inter, measure_text};
+use std::collections::VecDeque;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
@@ -292,6 +293,8 @@ struct Shown {
     x: i32,
     y: i32,
     lowest: i32,
+    /// Most lines that fit on this screen.
+    limit: usize,
     /// Screen positions per unit of size.
     unit: f32,
     width: f32,
@@ -303,13 +306,12 @@ struct Shown {
 
 impl Shown {
     fn new(text: &str, stay: Option<Duration>) -> Option<Self> {
-        let lines = wrap(text, WIDTH);
+        let ((left, top, right, bottom), unit, limit) = room();
+        let grow = crate::style::text_scale();
+        let lines = layout(text, WIDTH, limit);
         if lines.is_empty() {
             return None;
         }
-        let (left, top, right, bottom) = active_monitor();
-        let grow = crate::style::text_scale();
-        let unit = unit_at((left + right) / 2, (top + bottom) / 2) * grow;
         // A card that is still filling up keeps its full width, so that it does not jump.
         let width = if stay.is_some() { widest(&lines).max(90.) } else { WIDTH } + PAD.0 * 2.;
         let height = height_for(&lines);
@@ -319,11 +321,11 @@ impl Shown {
         let now = Instant::now();
         let mut ink = Ink::new(density_at(x, y) * grow)?;
         ink.set(lines);
-        Some(Self { ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, unit, width, height, since: now, frame: now, end: None })
+        Some(Self { ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, frame: now, end: None })
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
-        self.ink.set(wrap(text, self.width - PAD.0 * 2.));
+        self.ink.set(layout(text, self.width - PAD.0 * 2., self.limit));
         (self.stay, self.end) = (stay, None);
     }
 
@@ -369,6 +371,45 @@ impl Shown {
     }
 }
 
+/// The screen in use, screen positions per unit of size, and how many lines a card there can hold.
+fn room() -> (Bounds, f32, usize) {
+    let screen = active_monitor();
+    let (left, top, right, bottom) = screen;
+    let unit = unit_at((left + right) / 2, (top + bottom) / 2) * crate::style::text_scale();
+    (screen, unit, lines_in((bottom - top) as f32 / unit))
+}
+
+fn lines_in(height: f32) -> usize {
+    (((height - (MARGIN + PAD.1) * 2.) / (LINE + GAPS.0)) as usize).clamp(6, MAX_LINES)
+}
+
+/// Splits an answer that is too long for one card, between its paragraphs.
+fn pages(text: &str, limit: usize) -> Vec<String> {
+    if layout(text, WIDTH, usize::MAX).len() <= limit {
+        return vec![text.to_owned()];
+    }
+    // One line says which part this is.
+    let limit = limit - 1;
+    let title = |line: &str| line.starts_with('#') || (line.starts_with("**") && line.trim_end().ends_with("**"));
+    let mut pages: Vec<Vec<&str>> = vec![Vec::new()];
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let page = pages.last_mut().expect("never empty");
+        page.push(line);
+        if page.len() > 1 && layout(&page.join("\n"), WIDTH, usize::MAX).len() > limit {
+            page.pop();
+            // A title goes along with what it belongs to.
+            let mut next = Vec::new();
+            if page.len() > 1 && page.last().is_some_and(|l| title(l)) {
+                next.extend(page.pop());
+            }
+            next.push(line);
+            pages.push(next);
+        }
+    }
+    let count = pages.len();
+    pages.iter().enumerate().map(|(i, page)| format!("{}\n({} of {count})", page.join("\n"), i + 1)).collect()
+}
+
 /// The side of the screen where the card covers the least. Never the middle.
 fn place(screen: Bounds, (w, h): (i32, i32), unit: f32) -> (i32, i32) {
     let (left, top, right, bottom) = screen;
@@ -408,6 +449,8 @@ fn run(rx: mpsc::Receiver<Message>) {
     let mut visible = false;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
     let mut dismissed = false;
+    // The next parts of a long answer.
+    let mut rest: VecDeque<String> = VecDeque::new();
     loop {
         pump_messages();
         let wait = match &shown {
@@ -417,9 +460,19 @@ fn run(rx: mpsc::Receiver<Message>) {
         };
         let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
             // The last word may be cut in half.
-            Ok(Message::Part(text)) => (text.rfind(char::is_whitespace).map(|end| text[..end].to_owned()), None),
-            Ok(Message::Whole(text, stay)) => (Some(text), Some(stay)),
+            Ok(Message::Part(text)) => {
+                rest.clear();
+                let whole_words = text.rfind(char::is_whitespace).map(|end| layout_start(&text[..end]));
+                (whole_words, None)
+            }
+            Ok(Message::Whole(text, stay)) => {
+                rest = pages(&text, room().2).into();
+                let first = rest.pop_front().unwrap_or_default();
+                let stay = if rest.is_empty() { stay } else { reading_time(&first) };
+                (Some(first), Some(stay))
+            }
             Ok(Message::Clear) => {
+                rest.clear();
                 dismissed = false;
                 // It fades instead of vanishing.
                 if let Some(s) = &mut shown {
@@ -444,9 +497,10 @@ fn run(rx: mpsc::Receiver<Message>) {
         let escaped = shown.is_some() && !crate::input::is_synthetic_escape_active() && escape_down();
         if escaped {
             dismissed = shown.as_ref().is_some_and(|s| s.stay.is_none());
+            rest.clear();
         }
         if escaped || shown.as_ref().is_some_and(|s| s.end.is_some_and(|end| Instant::now() >= end)) {
-            shown = None;
+            shown = rest.pop_front().and_then(|next| Shown::new(&next, Some(reading_time(&next))));
         }
         let Some(s) = &mut shown else {
             if visible {
@@ -465,6 +519,16 @@ fn run(rx: mpsc::Receiver<Message>) {
             visible = true;
         }
     }
+}
+
+/// The first part of an answer that is still arriving.
+fn layout_start(text: &str) -> String {
+    let limit = room().2;
+    if layout(text, WIDTH, usize::MAX).len() <= limit {
+        return text.to_owned();
+    }
+    let first = pages(text, limit).swap_remove(0);
+    first.rsplit_once('\n').map_or(first.clone(), |(words, _)| words.to_owned())
 }
 
 /// Splits off the sign that makes a line a list item.
@@ -492,7 +556,7 @@ fn only_signs(line: &str) -> bool {
 
 /// Lays out an answer. Titles, lists, bold words and simple tables get their own look, all other signs
 /// are dropped.
-fn wrap(text: &str, width: f32) -> Vec<Line> {
+fn layout(text: &str, width: f32, limit: usize) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let space = measure_text(" ", SIZE, inter(false));
     let mut top = 0.;
@@ -502,6 +566,10 @@ fn wrap(text: &str, width: f32) -> Vec<Line> {
         let paragraph = paragraph.trim();
         if paragraph.is_empty() || only_signs(paragraph) {
             continue;
+        }
+        if lines.len() >= limit {
+            cut = true;
+            break;
         }
         let title = paragraph.starts_with('#');
         let row = paragraph.starts_with('|');
@@ -544,7 +612,7 @@ fn wrap(text: &str, width: f32) -> Vec<Line> {
                     top += LINE;
                     let next = Line { words: Vec::new(), mark: None, top };
                     lines.push(std::mem::replace(&mut line, next));
-                    if lines.len() == MAX_LINES {
+                    if lines.len() >= limit {
                         cut = true;
                         break 'text;
                     }
@@ -553,10 +621,6 @@ fn wrap(text: &str, width: f32) -> Vec<Line> {
             line.words.push(word);
         }
         if !line.words.is_empty() {
-            if lines.len() == MAX_LINES {
-                cut = true;
-                break;
-            }
             lines.push(line);
         }
     }
@@ -575,6 +639,27 @@ fn wrap(text: &str, width: f32) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wrap(text: &str, width: f32) -> Vec<Line> {
+        layout(text, width, MAX_LINES)
+    }
+
+    #[test]
+    fn a_long_answer_never_outgrows_the_screen_and_loses_nothing() {
+        let part = |n: usize| format!("**{n}. Part**\nA sentence that is long enough to need a second line on the card.\n- one thing\n- another");
+        let answer = (1..=9).map(part).collect::<Vec<_>>().join("\n\n");
+        // The limit used to be missed when a paragraph ended right on it.
+        assert!(wrap(&answer, WIDTH).len() <= MAX_LINES);
+        assert_eq!((lines_in(768.), lines_in(2000.)), (18, MAX_LINES));
+        for limit in [8, 13, MAX_LINES] {
+            let pages = pages(&answer, limit);
+            assert!(pages.len() > 1 && pages.iter().all(|p| layout(p, WIDTH, usize::MAX).len() <= limit), "{limit}: {pages:?}");
+            assert!((1..=9).all(|n| pages.iter().any(|p| p.contains(&format!("{n}. Part")))));
+            assert!(pages[0].ends_with(&format!("(1 of {})", pages.len())));
+            assert!(pages.iter().all(|p| !p.lines().rev().nth(1).unwrap().ends_with("**")), "a title is never last");
+        }
+        assert_eq!(pages("Short.", 18), ["Short."]);
+    }
 
     const ANSWER: &str = "This page is a music channel with 19 videos.\nThe newest one is a live recording, and most of the comments thank the singers.";
 

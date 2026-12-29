@@ -151,6 +151,9 @@ impl ContextSpeechCorrector {
         let candidates = build_context_vocabulary(&ctx_snapshot);
         if fuzzy_names && !candidates.is_empty() {
             working = apply_context_vocab(&working, &candidates, &mut applied);
+            if protected_part.trim().is_empty() {
+                working = apply_sound_alikes(&working, &candidates, &mut applied);
+            }
         }
 
         // 3. Surgical unquoted ASR phonetic repairs in diagram/label tails (never inside quotes!)
@@ -448,6 +451,87 @@ fn apply_context_vocab(
     joined
 }
 
+/// How a name sounds, roughly: consonants that are easily confused are written the same, vowels and
+/// silent letters are left out. "alibad" and "Early Bird" give the same.
+fn sound(name: &str) -> String {
+    let letters: Vec<char> = name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+    let vowel = |c: Option<&char>| c.is_some_and(|c| "aeiouy".contains(*c));
+    let mut out = String::new();
+    let mut last = ' ';
+    let mut i = 0;
+    while i < letters.len() {
+        let (c, next) = (letters[i], letters.get(i + 1));
+        let mut used = 1;
+        let code = match c {
+            _ if vowel(Some(&c)) => if i == 0 { 'a' } else { ' ' },
+            'p' if next == Some(&'h') => { used = 2; 'f' }
+            's' | 'c' if next == Some(&'h') => { used = 2; 'x' }
+            't' if next == Some(&'h') => { used = 2; 't' }
+            'c' if matches!(next, Some('e' | 'i' | 'y')) => 's',
+            'c' | 'k' | 'q' | 'g' => 'k',
+            'd' | 't' => 't',
+            'b' | 'p' => 'p',
+            'v' | 'f' => 'f',
+            'z' | 's' => 's',
+            // "bird" sounds like "bad" in many accents.
+            'r' | 'w' | 'h' if !vowel(next) => ' ',
+            'h' => ' ',
+            other => other,
+        };
+        if code != ' ' && code != last {
+            out.push(code);
+        }
+        last = code;
+        i += used;
+    }
+    out
+}
+
+/// "Open the alibad" becomes "Open the Early Bird" when that name was just used or is on the screen, and
+/// is the only one that sounds like it. Only for what follows a verb such as "open", up to the end.
+fn apply_sound_alikes(text: &str, vocab: &[String], applied: &mut Vec<(String, String)>) -> String {
+    const VERBS: &[&str] = &["open", "launch", "start", "close", "click", "press", "show", "to", "is", "does"];
+    let end = text.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for word in text[..end].split_inclusive(char::is_whitespace) {
+        starts.push(at);
+        at += word.len();
+    }
+    let word = |i: usize| text[starts[i]..starts.get(i + 1).copied().unwrap_or(end)].trim();
+    let Some(verb) = (0..starts.len()).rev().find(|&i| VERBS.contains(&word(i).to_lowercase().as_str())) else {
+        return text.to_string();
+    };
+    let mut first = verb + 1;
+    while first < starts.len() && ["the", "my", "a", "an"].contains(&word(first).to_lowercase().as_str()) {
+        first += 1;
+    }
+    if first >= starts.len() || starts.len() - first > 3 {
+        return text.to_string();
+    }
+    let said = &text[starts[first]..end];
+    let low = said.to_lowercase();
+    let heard = sound(said);
+    if !said.is_ascii() || heard.len() < 3 || vocab.iter().any(|v| v.to_lowercase().contains(&low)) {
+        return text.to_string();
+    }
+    let joined = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let close_enough = |name: &str| {
+        let (a, b) = (joined(said), joined(name));
+        let longest = a.len().max(b.len()).max(1);
+        let same = 100 - (levenshtein(&a, &b) * 100 / longest).min(100);
+        same >= if heard.len() >= 4 { 30 } else { 60 }
+    };
+    let mut names = vocab.iter().filter(|v| v.is_ascii() && sound(v) == heard && close_enough(v));
+    match (names.next(), names.next()) {
+        (Some(name), None) => {
+            applied.push((said.to_string(), name.clone()));
+            format!("{}{name}{}", &text[..starts[first]], &text[end..])
+        }
+        _ => text.to_string(),
+    }
+}
+
 fn is_common_english_word(w: &str) -> bool {
     matches!(
         w,
@@ -476,6 +560,27 @@ fn levenshtein(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_misheard_name_becomes_the_one_on_the_screen() {
+        let corrector = ContextSpeechCorrector::new();
+        corrector.set_installed_apps(["Notepad", "Paint", "Photos", "Spotify"].map(String::from).to_vec());
+        corrector.set_visible_labels("Settings", vec!["Early Bird".into(), "Easy setup".into()]);
+        for (heard, meant) in [
+            ("Open the Alibad.", "Open the Early Bird."),
+            ("Open the Alibat", "Open the Early Bird"),
+            ("can you open not pad", "can you open Notepad"),
+            ("Open Notepad", "Open Notepad"),
+            ("open the door", "open the door"),
+            ("close it", "close it"),
+            ("open my photos", "open my photos"),
+            ("Open a new tab", "Open a new tab"),
+            ("I had an alibi", "I had an alibi"),
+        ] {
+            assert_eq!(corrector.correct(heard).corrected, meant, "{heard}");
+        }
+        assert_eq!(corrector.correct_with("Open the Alibad.", false).corrected, "Open the Alibad.");
+    }
 
     #[test]
     fn normalizes_technical_names_and_preserves_raw_transcript() {

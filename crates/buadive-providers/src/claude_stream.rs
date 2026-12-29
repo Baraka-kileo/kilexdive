@@ -44,6 +44,7 @@ struct LiveClaudeProcess {
     child: Arc<Mutex<Option<Child>>>,
     turns_sent: usize,
     last_system_prompt: String,
+    seen: crate::seen::Seen,
 }
 
 impl LiveClaudeProcess {
@@ -160,6 +161,7 @@ impl LiveClaudeProcess {
             child: Arc::new(Mutex::new(Some(child))),
             turns_sent: 0,
             last_system_prompt: system_prompt.to_string(),
+            seen: Default::default(),
         })
     }
 
@@ -301,8 +303,10 @@ impl WarmClaudeClient {
         if proc.turns_sent == 0 {
             prompt_text.push_str(&earlier_turns_block(&earlier));
         }
-        prompt_text.push_str(&req.prompt);
-        let payload = build_claude_user_message(&prompt_text, &req.images);
+        let (prompt, images) = proc.seen.shorten(&req.prompt, &req.images);
+        prompt_text.push_str(&prompt);
+        tracing::debug!("To Claude: {} of {} characters, {} of {} pictures", prompt.len(), req.prompt.len(), images.len(), req.images.len());
+        let payload = build_claude_user_message(&prompt_text, &images);
 
         let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
         let (done_tx, done_rx) = oneshot::channel::<ClaudeTurnDone>();
@@ -468,6 +472,8 @@ fn earlier_turns_block(turns: &[PastTurn]) -> String {
     let mut block = String::from("[EARLIER IN THIS SESSION: context only, do not repeat these actions]\n");
     for (request, reply) in turns {
         let reply = reply.as_deref().unwrap_or("(no reply recorded)");
+        // Their screens are long gone, and would be most of the text.
+        let request = crate::seen::without_screen(request);
         block.push_str(&format!("REQUEST: {request}\nYOUR REPLY: {reply}\n"));
     }
     block.push_str("[CURRENT REQUEST]\n");

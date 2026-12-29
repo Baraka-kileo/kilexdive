@@ -50,6 +50,25 @@ jobs:
           path: pictures
           retention-days: 7
 
+  voice-samples:
+    name: Samples of the natural voice
+    if: contains(github.event.head_commit.message, '[voice]') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: New-Item -ItemType Directory -Force samples
+      - run: cargo test --locked -p buadive-app -- --ignored --nocapture natural_voice_samples
+        env:
+          BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\samples
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: voice-samples
+          path: samples
+          retention-days: 7
+
   build:
     name: Windows app
     runs-on: windows-latest

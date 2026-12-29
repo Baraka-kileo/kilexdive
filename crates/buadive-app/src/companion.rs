@@ -163,6 +163,8 @@ pub struct CompanionState {
     discovery_version: u64,
     connection_note: Option<String>,
     installing: Option<u8>,
+    /// Percent of the natural voice that is here.
+    natural_installing: Option<u8>,
     setup_error: Option<String>,
     setup_page: Option<usize>,
     intro_seconds: f32,
@@ -222,6 +224,7 @@ impl CompanionState {
             discovery_version: 0,
             connection_note: None,
             installing: None,
+            natural_installing: None,
             setup_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
@@ -352,6 +355,7 @@ impl CompanionState {
             discovery_version: 0,
             connection_note: None,
             installing: None,
+            natural_installing: None,
             setup_error: None,
             setup_page: None,
             intro_seconds: 3.,
@@ -675,6 +679,31 @@ impl CompanionState {
             self.voice_ui.backend_label = format!("Loading {label}…");
         }
         self.toast = Some(format!("{label} {status}"));
+    }
+
+    fn install_natural_voice(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.natural_installing.is_some() { return; }
+        self.natural_installing = Some(0);
+        deps.runtime.spawn(async move {
+            let result = crate::install::download_natural_voice(|percent| {
+                handle.update(move |s, _| { s.natural_installing = Some(percent); });
+            }).await;
+            handle.update(move |s, _| {
+                s.natural_installing = None;
+                match result {
+                    Ok(()) => s.pick_natural_voice("F1".into()),
+                    Err(e) => s.toast = Some(format!("The voice did not download. Try again: {e:#}")),
+                }
+            });
+        });
+    }
+
+    /// Uses this voice from now on and lets the user hear it.
+    fn pick_natural_voice(&mut self, voice: String) {
+        self.cfg_snapshot.voice.natural_voice = voice;
+        self.commit_config(true);
+        buadive_voice::speak("Hey! This is how I sound now.");
     }
 
     fn install_voice(&mut self) {
@@ -2598,6 +2627,46 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
+    let natural = s.cfg_snapshot.voice.natural_voice.clone();
+    let natural_row = if let Some(percent) = s.natural_installing {
+        choice_row("Natural voice", "Downloading. You can go on working.", field_label(&format!("{percent}%")))
+    } else if crate::install::natural_voice_folder().is_none() {
+        choice_row(
+            "Natural voice",
+            "Sounds like a person. Free, speaks English, and runs on this computer without the internet.",
+            Button::new(&format!("Download  ·  {} MB", crate::install::natural_voice_mb()))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut CompanionState| s.install_natural_voice())
+                .build(k)
+                .key("btn-natural-voice"),
+        )
+    } else {
+        let kind = match natural.chars().next() { Some('F') => 1, Some('M') => 2, _ => 0 };
+        choice_row(
+            "Natural voice", "Sounds like a person. Basic is the voice that came with Windows.",
+            SegmentedControl::new(&["Basic", "Woman", "Man"], Some(kind))
+                .key("seg-natural-kind")
+                .fit()
+                .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                    s.pick_natural_voice(["", "F1", "M1"][idx].into());
+                })
+                .build(k),
+        )
+    };
+    let which_voice = (!natural.is_empty() && s.natural_installing.is_none()).then(|| choice_row(
+        "Which one", "Press a number to hear it.",
+        SegmentedControl::new(&["1", "2", "3", "4", "5"],
+            natural.chars().nth(1).and_then(|n| n.to_digit(10)).map(|n| (n as usize).saturating_sub(1)))
+            .key("seg-natural-which")
+            .fit()
+            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                let kind = s.cfg_snapshot.voice.natural_voice.chars().next().unwrap_or('F');
+                s.pick_natural_voice(format!("{kind}{}", idx + 1));
+            })
+            .build(k),
+    ));
+
     let look_card = section_card(
         "Look and voice",
         col()
@@ -2617,6 +2686,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
+            .child(natural_row)
+            .children(which_voice)
             .child(choice_row(
                 "Voice speed", "How fast it talks.",
                 SegmentedControl::new(&["Slow", "Normal", "Fast"],

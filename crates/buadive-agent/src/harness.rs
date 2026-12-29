@@ -226,6 +226,8 @@ pub struct AgentHarness {
     pub verifier: VerificationTracker,
     pub lens: DiveLensStore,
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
+    /// What the last answer was about.
+    named: Arc<parking_lot::Mutex<Vec<String>>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> Consent + Send + Sync>>,
 }
@@ -248,6 +250,7 @@ impl AgentHarness {
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
             context_sync: None,
+            named: Default::default(),
             confirm_handler: None,
         }
     }
@@ -510,6 +513,12 @@ impl AgentHarness {
                         prev_rec.start_job(&input);
                     } else {
                         new_job = false;
+                        // "Close it" after a question is a request of its own, not a yes to the open parts.
+                        if continues {
+                            prev_rec.set_open_items_aside(false);
+                        } else if continuation.is_none() && agenda::actions_named(&input.text).is_some_and(|n| n > 0) {
+                            prev_rec.set_open_items_aside(true);
+                        }
                     }
                     prev_rec.ingest_utterance(&input);
                 }
@@ -2069,7 +2078,9 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
             }
-            if pinned_hwnd.is_none() && (round == 1 || needs_session) {
+            // A running Claude conversation already holds the notes and the earlier answers.
+            let already_told = !needs_session && matches!(cfg.provider, buadive_core::ProviderKind::Claude);
+            if pinned_hwnd.is_none() && (round == 1 || needs_session) && !already_told {
                 let mem_ctx = self.executor.memory.compact_prompt_context(1400);
                 if !mem_ctx.is_empty() {
                     turn_prompt.push_str(&mem_ctx);
@@ -2105,7 +2116,9 @@ impl AgentHarness {
             if !pending.is_empty() {
                 turn_prompt.push_str("[TASK STACK] Work only on the active goal. Earlier tasks are paused. Return done for this goal only and the runtime will resume them.\n");
             }
-            if (round == 1 || needs_session) && switched_model.is_none() {
+            if round == 1 && already_told {
+                turn_prompt.push_str(&newest_block(&prior_history, &recent_actions));
+            } else if (round == 1 || needs_session) && switched_model.is_none() {
                 // Promote any completed background pre-compaction even if rollover was triggered
                 // by a task transition or cross-turn continuation!
                 if needs_session {
@@ -2125,6 +2138,7 @@ impl AgentHarness {
                 if !session_mem.is_empty() {
                     turn_prompt.push_str(&session_mem);
                 }
+                turn_prompt.push_str(&newest_thing(&prior_history));
             }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
                 turn_prompt.push_str(&format!(
@@ -4243,6 +4257,10 @@ impl AgentHarness {
             && !final_summary.trim().is_empty()
             && !is_placeholder_done(&final_summary)
         {
+            *self.named.lock() = named_things(&final_summary);
+            if let Some(snap) = &last_snap {
+                self.sync_names(snap);
+            }
             history.push(SessionTurn {
                 goal: input.text.clone(),
                 summary: final_summary.clone(),
@@ -4298,8 +4316,13 @@ impl AgentHarness {
             &snap.window.title,
             &snap.window.process_name,
         );
+        self.sync_names(snap);
+    }
+
+    /// Names that the user is likely to say now, for speech that was misheard.
+    fn sync_names(&self, snap: &UiSnapshot) {
         if let Some(ref sync) = self.context_sync {
-            let mut labels = Vec::with_capacity(48);
+            let mut labels = self.named.lock().clone();
             for w in snap.open_windows.iter().take(10) {
                 if !w.title.trim().is_empty() {
                     labels.push(w.title.clone());
@@ -5273,6 +5296,54 @@ fn build_precompaction_input(
         out.push_str(&format!("CURRENT ACTIVE GOAL: {}\n", active_goal.trim()));
     }
     Some(out)
+}
+
+/// The names an answer put in bold: what "it" most likely means in the next request.
+fn named_things(answer: &str) -> Vec<String> {
+    answer.split("**").skip(1).step_by(2)
+        .map(|name| name.trim().trim_end_matches([':', '.', ',']).to_string())
+        .filter(|name| !name.is_empty() && name.chars().count() <= 40)
+        .take(4)
+        .collect()
+}
+
+fn newest_thing(history: &[SessionTurn]) -> String {
+    let named = history.last().map(|turn| named_things(&turn.summary)).unwrap_or_default();
+    if named.is_empty() { String::new() } else { format!("[NEWEST THING NAMED]: {}\n", named.join(", ")) }
+}
+
+/// What just happened, for a conversation that already holds the rest. Instant commands ran without the
+/// AI, so it may not know them.
+fn newest_block(history: &[SessionTurn], actions: &[String]) -> String {
+    let clip = |text: &str, most: usize| -> String {
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.chars().count() > most { line.chars().take(most).chain(['…']).collect() } else { line }
+    };
+    if history.is_empty() && actions.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[JUST NOW] (\"it\", \"that\", \"this\" and \"there\" mean the newest thing here: act on it, do not ask which):\n");
+    for turn in &history[history.len().saturating_sub(3)..] {
+        out.push_str(&format!("User: \"{}\" -> {}\n", clip(&turn.goal, 120), clip(&turn.summary, 200)));
+    }
+    if !actions.is_empty() {
+        let last: Vec<String> = actions[actions.len().saturating_sub(2)..].iter().map(|a| clip(a, 90)).collect();
+        out.push_str(&format!("Last steps: {}\n", last.join("; ")));
+    }
+    out + &newest_thing(history)
+}
+
+#[test]
+fn it_means_the_thing_that_was_just_named() {
+    let turn = |goal: &str, summary: &str| SessionTurn { goal: goal.into(), summary: summary.into() };
+    let history = [turn("open maps", "Opened Maps."), turn("one", "1"), turn("two", "2"),
+        turn("what does it do", &format!("If you mean **Early Bird**: {}", "it lets you try new features ".repeat(30)))];
+    let block = newest_block(&history, &["Clicked A: ok".into(), "Drew 1 thing: ok".into()]);
+    assert!(block.contains("[NEWEST THING NAMED]: Early Bird\n") && block.contains("Drew 1 thing"), "{block}");
+    assert!(!block.contains("Maps") && block.len() < 700, "{}", block.len());
+    assert_eq!(newest_block(&[], &[]), "");
+    assert_eq!(named_things("**RGX** sharpens, **Video Skip:** jumps"), ["RGX", "Video Skip"]);
+    assert!(named_things("Nothing bold").is_empty());
 }
 
 /// Formats session memory for Turn 1 or after a context rollover.
