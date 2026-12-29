@@ -411,7 +411,7 @@ impl WarmClaudeClient {
         }
         let mut answering = Answering { proc: Some(proc), stopping: self.stopping.clone() };
         let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
-        let mut proc = answering.proc.take().expect("only taken here");
+        let proc = answering.proc.take().expect("only taken here");
         let done = match wait_res {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => {
