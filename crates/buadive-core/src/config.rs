@@ -549,7 +549,9 @@ pub struct AppConfig {
     pub cursor_glide_ms: u64,
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
-    pub human_override_enabled: bool,
+    /// Wait while the user moves the mouse or types, then go on.
+    #[serde(default = "default_true")]
+    pub wait_for_my_hands: bool,
     /// Execute validated streamed actions incrementally as tokens arrive (can be toggled off per-user)
     #[serde(default = "default_true")]
     pub streaming_execution: bool,
@@ -622,7 +624,7 @@ impl Default for AppConfig {
             cursor_glide_ms: 180,
             dom_event_steering: true,
             dom_debounce_ms: 85,
-            human_override_enabled: false,
+            wait_for_my_hands: true,
             streaming_execution: true,
             pointer_independent_mode: false,
             controller_observation_mode: false,

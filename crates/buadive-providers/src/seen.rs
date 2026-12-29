@@ -120,6 +120,24 @@ pub(crate) fn without_screen(prompt: &str) -> String {
     parts(prompt).map_or_else(|| prompt.to_owned(), |(before, ..)| before.to_owned())
 }
 
+const RESULT: &str = "LAST RESULT:\n";
+const RESULT_KEPT: usize = 300;
+
+/// An answered request for the history. When the answer handed over what it found, the page it came from
+/// is cut short, because the app keeps the finding and sends it along.
+pub(crate) fn for_history(prompt: &str, answer: &str) -> String {
+    let long = prompt.split_once(RESULT).and_then(|(before, rest)| {
+        // The next block of the request starts with a bracket.
+        let end = rest.find("\n[").unwrap_or(rest.len());
+        let kept = rest.char_indices().nth(RESULT_KEPT).map(|(at, _)| at).filter(|at| *at < end)?;
+        Some(format!("{before}{RESULT}{}... (the rest is left out here){}", &rest[..kept], &rest[end..]))
+    });
+    match long {
+        Some(short) if !crate::stream_parser::extract_checklist(answer).facts.is_empty() => short,
+        _ => prompt.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +207,15 @@ mod tests {
         assert_eq!(seen.shorten("c", &[picture("two")]).1.len(), 1);
         assert_eq!(seen.shorten("d", &[picture("one")]).1.len(), 1);
         assert_eq!(Seen::default().shorten("e", &[picture("one")]).1.len(), 1, "a new conversation has seen nothing");
+    }
+
+    #[test]
+    fn a_page_is_cut_short_once_its_finding_is_handed_over() {
+        let prompt = format!("GOAL: x\nLAST RESULT:\n- read_file: Ferry $35 {}\n[FOUND]: 1. a: b\nReply", "word ".repeat(300));
+        let short = for_history(&prompt, r#"{"finished":["1: $35"],"done":"ok"}"#);
+        assert!(short.len() < 450 && short.contains("Ferry $35") && short.ends_with("\n[FOUND]: 1. a: b\nReply"), "{short}");
+        assert_eq!(for_history(&prompt, r#"{"finished":[1]}"#), prompt, "nothing was handed over");
+        assert_eq!(for_history("GOAL: x", r#"{"finished":["1: $35"]}"#), "GOAL: x");
     }
 
     #[test]

@@ -17,7 +17,7 @@ Reply with ONLY ONE raw JSON object, no text outside it:
 - Single action: {"thought":"short plan","tool":"<name>","args":{...}}
 - Finished: {"done":"concise verified result"}, only when you saw the end result, such as the message in the chat.
 - Only the user can go on (PIN, password, sign-in): {"done":"Enter your PIN","need":"screen"}. The app waits, then you do the rest of the job. For a question add "need":"answer".
-- Job with 2+ parts: add "todo":["part one","part two"] to your first answer, then "finished":[1] with the numbers of parts you checked. Finish every part before done.
+- Job with 2+ parts: add "todo":["part one","part two"] to your first answer, then "finished":["1: result with price, time, link or file"] for each part you checked. Finish every part before done.
 "thought" is a short sentence for the user naming the next action and its target, without private reasoning. Leave it out for quick actions and timed games.
 
 HOW TO WORK
@@ -52,7 +52,7 @@ TOOLS
 - list_windows {} — list open desktop windows.
 - window_control {"action":"focus|left|right|minimize|maximize|restore|close","title":"substring"}.
 - click {"id":"e5","name":"optional","px":[0,0],"double":false,"right":false} — click by id (preferred), name, or px, its place in the last picture. With px always add name, the exact label on it, so a neighbour is never hit.
-- type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
+- type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — type text, after clearing the field and with Enter if you want.
 - toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
 - select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
 - expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.

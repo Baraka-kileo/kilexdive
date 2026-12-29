@@ -2,6 +2,10 @@ mod shapes;
 mod bot;
 mod search;
 mod agenda;
+mod amounts;
+mod marks;
+mod parts;
+mod proof;
 mod ahead;
 mod commands;
 mod draw_tool;
@@ -32,6 +36,7 @@ pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, Consent, LiveStatus, SessionTurn};
 pub use harness::build_turn_system_prompt;
+pub use parts::{Part, PartState};
 pub use prompt::system_prompt;
 pub use reply::is_receipt;
 pub use sandbox::{

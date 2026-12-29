@@ -34,6 +34,8 @@ fn copy(text: &str) -> Value {
     json!({"tool": "clipboard_write", "args": {"text": text}})
 }
 
+const AFTER_DONE: usize = usize::MAX;
+
 struct Ran {
     out: AgentRunOutcome,
     /// Size of each whole request, and its newest message.
@@ -42,14 +44,15 @@ struct Ran {
     system: usize,
 }
 
-/// Runs `goal`. `answer` gets the number of the request and its text. `say` is said after that many answers.
+/// Runs `goal`. `answer` gets the number of the request and its text. `say` is
+/// said while that request is answered, or, with `AFTER_DONE`, a moment after the first "done".
 async fn run(goal: &str, say: Option<(usize, &str)>, answer: impl Fn(usize, &str) -> Value + Send + 'static) -> Ran {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new((0, Vec::new())));
     let hub = SteeringHub::new();
     let (seen, steer) = (Arc::clone(&requests), hub.clone());
-    let say = say.map(|(at, text)| (at, SteerEvent::voice_final(text, text.split_whitespace().count()).in_session(7).in_utterance(2)));
+    let mut say = say.map(|(at, text)| (at, SteerEvent::voice_final(text, text.split_whitespace().count()).in_session(7).in_utterance(2)));
     let server = tokio::spawn(async move {
         for n in 0.. {
             let mut stream = BufReader::new(listener.accept().await.unwrap().0);
@@ -74,7 +77,15 @@ async fn run(goal: &str, say: Option<(usize, &str)>, answer: impl Fn(usize, &str
                 steer.send(words.clone());
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            let body = json!({"choices": [{"message": {"content": answer(n, &prompt).to_string()}}]}).to_string();
+            let answer = answer(n, &prompt);
+            if answer["done"].is_string() && answer["need"].is_null() && say.as_ref().is_some_and(|(at, _)| *at == AFTER_DONE) {
+                let (steer, words) = (steer.clone(), say.take().unwrap().1);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    steer.send(words);
+                });
+            }
+            let body = json!({"choices": [{"message": {"content": answer.to_string()}}]}).to_string();
             let _ = stream.get_mut().write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()
             ).as_bytes()).await;
@@ -98,17 +109,103 @@ async fn run(goal: &str, say: Option<(usize, &str)>, answer: impl Fn(usize, &str
     Ran { out, requests, system }
 }
 
+/// The parts that the request calls open: "[LEFT]: 2. Find a hotel; 3. Find a bus".
+fn left(prompt: &str) -> Vec<(usize, String)> {
+    let Some(line) = prompt.lines().find_map(|l| l.strip_prefix("[LEFT]: ")) else { return vec![] };
+    line.split("; ").filter_map(|part| part.split_once(". ")).filter_map(|(n, text)| Some((n.trim().parse().ok()?, text.to_string()))).collect()
+}
+
+const TRIP: &str = "Plan my trip: a ferry to Zanzibar, a hotel under $80, a bus to the port, a calendar line and a note for Ana";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_halfway_and_a_false_done_do_not_start_the_job_again() {
+    let pages = [("back", page("back.txt", "Back on Sunday 16:00 $35")), ("ferry", page("ferry.txt", "Ferry 07:00 $35\nFerry 09:30 $50")),
+        ("hotel", page("hotel.txt", "Palm $95\nReef $72")), ("bus", page("bus.txt", "Bus 05:40 $4"))];
+    let facts = [("back", "Back on Sunday", "Sunday 16:00, $35"), ("ferry", "Ferry 07:00", "07:00, $35"), ("hotel", "Palm $95", "Palm, $95"), ("bus", "Bus 05:40", "05:40, $4")];
+    let ran = run(TRIP, Some((3, "And I come back on Sunday")), move |n, prompt| {
+        if n == 0 {
+            return json!({"todo": ["Find a ferry", "Find a hotel under $80", "Find a bus", "Copy a calendar line", "Copy a note for Ana"], "steps": [read(&pages[1].1)]});
+        }
+        let mut answer = json!({"finished": []});
+        let mut open = left(prompt);
+        if prompt.contains("[NEW WORDS]") {
+            answer["todo"] = json!(["Find a ferry back on Sunday"]);
+            open.push((6, "Find a ferry back on Sunday".into()));
+        }
+        let mut steps = vec![];
+        for (number, text) in open {
+            let kind = facts.iter().find(|(kind, ..)| text.contains(kind));
+            // A small model takes the first hotel, and the app sends it back.
+            let fact = if text.contains("hotel") && prompt.contains("outside \"under $80\"") { Some("Reef, $72") }
+                else { kind.filter(|(_, seen, _)| prompt.contains(seen)).map(|(.., fact)| *fact) };
+            let copied = text.contains("Copy") && prompt.contains("- clipboard_write");
+            if let Some(fact) = fact {
+                answer["finished"].as_array_mut().unwrap().push(json!(format!("{number}: {fact}")));
+            } else if copied && steps.is_empty() && answer["finished"].as_array().unwrap().is_empty() {
+                answer["finished"].as_array_mut().unwrap().push(json!(number));
+            } else if steps.is_empty() {
+                steps.push(match kind { Some((kind, ..)) => read(&pages.iter().find(|p| p.0 == *kind).unwrap().1), None => copy(&text) });
+            }
+        }
+        if steps.is_empty() { answer["done"] = json!("All parts are done.") } else { answer["steps"] = json!(steps) }
+        answer
+    }).await;
+    let log: Vec<&String> = ran.requests.iter().map(|(_, text)| text).collect();
+    let todo = &ran.out.task_record.as_ref().unwrap().todo;
+    assert!(ran.out.success && todo.len() == 6 && todo.iter().all(|t| t.done && t.doubt.is_none() && t.failed.is_none()), "{todo:?}\n{log:#?}");
+    let end = &ran.out.summary;
+    for told in ["07:00, $35", "Reef, $72", "05:40, $4", "Sunday 16:00, $35", "Total: $146.", "Nothing is paid."] {
+        assert!(end.contains(told), "{told} is missing: {end}");
+    }
+    assert!(!end.contains("Palm") && !end.contains("Not "), "{end}");
+    // The limit was checked by the app, and nobody looked for the first ferry twice.
+    assert!(log.iter().any(|p| p.contains("Find a hotel under $80: outside \"under $80\"")), "{log:#?}");
+    assert!(log.iter().filter(|p| p.contains("Ferry 07:00 $35")).count() <= 2, "{log:#?}");
+    assert!(log.last().unwrap().contains("[FOUND]: 1. Find a ferry: 07:00, $35 (ferry.txt)"), "{log:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_and_a_loop_do_not_hold_up_the_other_parts() {
+    let (bill, missing) = (page("bill.txt", "Bill $12"), std::env::temp_dir().join("no such folder/x.txt").to_string_lossy().into_owned());
+    let ran = run("Get my bill, read the old list and copy a note for Ana", Some((AFTER_DONE, "I have signed in")), move |n, prompt| {
+        if n == 0 {
+            return json!({"todo": ["Get the bill", "Read the old list", "Copy a note for Ana"], "done": "Please sign in to see the bill", "need": "screen"});
+        }
+        let open = left(prompt);
+        match open.first().map(|p| p.1.as_str()) {
+            Some("Read the old list") => json!({"steps": [read(&missing)]}),
+            Some("Copy a note for Ana") if prompt.contains("- clipboard_write") => json!({"finished": [3], "done": "The note is copied."}),
+            Some("Copy a note for Ana") => json!({"steps": [copy("Dear Ana")]}),
+            Some("Get the bill") if prompt.contains("Bill $12") => json!({"finished": ["1: $12"], "done": "Here is your bill."}),
+            Some("Get the bill") => json!({"steps": [read(&bill)]}),
+            _ => json!({"done": "The note is copied."}),
+        }
+    }).await;
+    let log: Vec<&String> = ran.requests.iter().map(|(_, text)| text).collect();
+    let todo = &ran.out.task_record.as_ref().unwrap().todo;
+    assert!(todo[0].done && todo[2].done && todo[1].failed.is_some(), "{todo:?}\n{log:#?}");
+    assert!(log.iter().any(|p| p.contains("Do it another way now")), "{log:#?}");
+    assert!(log.len() <= 11, "{} requests: {log:#?}", log.len());
+    let end = &ran.out.summary;
+    assert!(end.contains("$12") && end.contains("Not done: Read the old list ("), "{end}");
+}
+
+/// Before the findings were kept: instructions 13671, whole requests 16386, 18552, 20622, 22694, 23427, 24147.
 #[tokio::test(flavor = "multi_thread")]
 async fn size_of_a_job_with_five_parts() {
-    let (ferry, hotel, bus) = (page("ferry.txt", "Ferry 07:00 $35\nFerry 09:30 $50"), page("hotel.txt", "Palm $95\nReef $72"), page("bus.txt", "Bus 05:40 $4"));
-    let ran = run("Plan my trip: a ferry to Zanzibar, a hotel under $80, a bus to the port, a calendar line and a note for Ana", None, move |n, _| match n {
+    let (ferry, hotel, bus) = (page("ferry2.txt", "Ferry 07:00 $35\nFerry 09:30 $50"), page("hotel2.txt", "Palm $95\nReef $72"), page("bus2.txt", "Bus 05:40 $4"));
+    let ran = run(TRIP, None, move |n, _| match n {
         0 => json!({"todo": ["Find a ferry", "Find a hotel under $80", "Find a bus", "Copy a calendar line", "Copy a note for Ana"], "steps": [read(&ferry)]}),
-        1 => json!({"finished": [1], "steps": [read(&hotel)]}),
-        2 => json!({"finished": [2], "steps": [read(&bus)]}),
-        3 => json!({"finished": [3], "steps": [copy("Ferry 07:00")]}),
+        1 => json!({"finished": ["1: 07:00, $35"], "steps": [read(&hotel)]}),
+        2 => json!({"finished": ["2: Reef, $72"], "steps": [read(&bus)]}),
+        3 => json!({"finished": ["3: 05:40, $4"], "steps": [copy("Ferry 07:00")]}),
         4 => json!({"finished": [4], "steps": [copy("Dear Ana")]}),
-        _ => json!({"finished": [5], "done": "Ferry 07:00 for $35, hotel Reef for $72, bus 05:40 for $4. The notes are ready."}),
+        _ => json!({"finished": [5], "done": "The notes are ready."}),
     }).await;
     let sizes: Vec<_> = ran.requests.iter().map(|(all, new)| (*all, new.len())).collect();
-    panic!("BEFORE instructions {} | (whole request, newest message) {sizes:?} | {} | {}", ran.system, ran.out.summary, ran.requests.last().unwrap().1);
+    // Written past the test runner, so that the numbers are in the log of a run that passes.
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("SIZES instructions {} | {sizes:?} | {}\n", ran.system, ran.out.summary).as_bytes());
+    assert_eq!(sizes.len(), 6, "no request more than before: {:#?}", ran.requests);
+    assert!(sizes[5].0 < 24147, "{sizes:?}");
+    assert_eq!(ran.out.summary, "The notes are ready. Ferry: 07:00, $35. Hotel under $80: Reef, $72. Bus: 05:40, $4. Total: $111. Nothing is paid.");
 }

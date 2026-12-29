@@ -2,6 +2,7 @@
 //! application-level session state (DIVE2.md §Voice & Memory / MiniSkydive / Skydive-Neo).
 
 use crate::gate::WindowBinding;
+use crate::parts::{Part, PartState};
 use buadive_core::{SteerEvent, SteerSignal, VerificationState};
 use serde::{Deserialize, Serialize};
 
@@ -139,13 +140,32 @@ pub enum SendAuthVerdict {
 }
 
 /// One part of a job with several parts, from the AI's own checklist.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoItem {
     pub text: String,
     pub done: bool,
     /// Left over when the user asked for something else. Nothing insists on it any more.
     #[serde(default)]
     pub earlier: bool,
+    /// What was found for it. Stays when the page, the AI or its memory changes.
+    #[serde(default)]
+    pub fact: Option<Fact>,
+    /// Why it may not be right, although the AI says it is done.
+    #[serde(default)]
+    pub doubt: Option<String>,
+    /// Why it was left out, so that the others could go on.
+    #[serde(default)]
+    pub failed: Option<String>,
+    /// Only the user can do it, such as signing in.
+    #[serde(default)]
+    pub left_for_user: bool,
+}
+
+/// What was found for one part, and the page or file it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fact {
+    pub text: String,
+    pub from: String,
 }
 
 const TODO_MAX_ITEMS: usize = 12;
@@ -167,6 +187,15 @@ pub struct TaskRecord {
     pub unresolved_steps: Vec<String>,
     #[serde(default)]
     pub todo: Vec<TodoItem>,
+    /// How many sentences the last list was made from, and how long the last one was.
+    #[serde(default)]
+    pub todo_heard: (usize, usize),
+    /// The same for the request that is being answered.
+    #[serde(default)]
+    pub sent_heard: Option<(usize, usize)>,
+    /// Something was bought or booked during this job.
+    #[serde(default)]
+    pub paid: bool,
     /// The tool we asked permission for, and how many sentences had been said by then.
     #[serde(default)]
     pub asked: Option<(String, usize)>,
@@ -188,6 +217,9 @@ impl TaskRecord {
             canvas_shapes: Vec::new(),
             unresolved_steps: Vec::new(),
             todo: Vec::new(),
+            todo_heard: (0, 0),
+            sent_heard: None,
+            paid: false,
             asked: None,
             verification_state: VerificationState::Executed,
             verification_evidence: Vec::new(),
@@ -251,6 +283,9 @@ impl TaskRecord {
         self.completed_effects.clear();
         self.unresolved_steps.clear();
         self.todo.clear();
+        self.todo_heard = (0, 0);
+        self.sent_heard = None;
+        self.paid = false;
         self.asked = None;
         self.goal = ev.text.trim().to_string();
         self.remember_words(ev);
@@ -279,22 +314,22 @@ impl TaskRecord {
     /// Takes a new checklist and ticks finished items, counted from 1. Returns the newly ticked ones.
     pub(crate) fn apply_checklist(&mut self, todo: Option<Vec<String>>, finished: &[usize]) -> Vec<usize> {
         if let Some(list) = todo {
-            let mut items: Vec<TodoItem> = Vec::new();
-            for text in list.iter().take(TODO_MAX_ITEMS) {
-                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let text: String = words.chars().take(TODO_MAX_CHARS).collect();
-                let done = self.todo.iter().any(|old| old.done && same_words(&old.text, &text));
-                items.push(TodoItem { text, done, earlier: false });
-            }
-            if !items.is_empty() {
-                self.todo = items;
+            let list: Vec<String> = list.iter().take(TODO_MAX_ITEMS)
+                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(TODO_MAX_CHARS).collect())
+                .collect();
+            if !list.is_empty() {
+                let spoken = self.said_since_list().filter(|_| !self.todo.is_empty());
+                self.todo = crate::parts::merge(&self.todo, &list, spoken.as_deref());
+                self.todo.truncate(TODO_MAX_ITEMS);
+                // Words that came while the AI was writing are not in its list yet.
+                self.todo_heard = self.sent_heard.unwrap_or_else(|| self.heard_so_far());
             }
         }
         let mut ticked = Vec::new();
         for &number in finished {
             if let Some(item) = number.checked_sub(1).and_then(|i| self.todo.get_mut(i)) {
                 if !item.done {
-                    item.done = true;
+                    (item.done, item.doubt, item.failed, item.earlier) = (true, None, None, false);
                     ticked.push(number);
                 }
             }
@@ -306,6 +341,10 @@ impl TaskRecord {
     pub(crate) fn set_open_items_aside(&mut self, aside: bool) {
         for item in self.todo.iter_mut().filter(|item| !item.done) {
             item.earlier = aside;
+            if !aside {
+                // "Continue" gives every part another chance.
+                (item.failed, item.left_for_user) = (None, false);
+            }
         }
     }
 
@@ -318,14 +357,23 @@ impl TaskRecord {
         }
     }
 
-    /// How many checklist items are done, and how many there are.
+    /// How many checklist items are surely done, and how many there are.
     pub(crate) fn steps(&self) -> (usize, usize) {
-        (self.todo.iter().filter(|item| item.done).count(), self.todo.len())
+        (self.todo.iter().filter(|item| item.done && item.doubt.is_none()).count(), self.todo.len())
     }
 
-    /// The checklist of this job, with what is done.
-    pub(crate) fn parts(&self) -> Vec<(String, bool)> {
-        self.todo.iter().filter(|item| !item.earlier).map(|item| (item.text.clone(), item.done)).collect()
+    /// The checklist of this job, with what became of each part.
+    pub(crate) fn parts(&self) -> Vec<Part> {
+        self.todo.iter().filter(|item| !item.earlier).map(|item| {
+            let fact = item.fact.as_ref().map(|f| f.text.clone()).unwrap_or_default();
+            let (state, fact) = match (&item.failed, &item.doubt) {
+                (Some(why), _) => (PartState::Failed, why.clone()),
+                (_, Some(why)) if item.done => (PartState::Unsure, if fact.is_empty() { why.clone() } else { fact }),
+                _ if item.done => (PartState::Done, fact),
+                _ => (PartState::Open, String::new()),
+            };
+            Part { text: item.text.clone(), state, fact }
+        }).collect()
     }
 
     /// The open checklist items with their numbers: "2. mail Ana".
@@ -333,7 +381,7 @@ impl TaskRecord {
         self.todo
             .iter()
             .enumerate()
-            .filter(|(_, item)| !item.done && !item.earlier)
+            .filter(|(_, item)| !item.done && !item.earlier && item.failed.is_none())
             .map(|(i, item)| format!("{}. {}", i + 1, item.text))
             .collect()
     }
@@ -498,10 +546,13 @@ impl TaskRecord {
     }
 
     pub fn record_effect(&mut self, step: usize, tool: impl Into<String>, summary: impl Into<String>, state: VerificationState) {
+        let summary = summary.into();
+        self.paid |= summary.to_lowercase().split(|c: char| !c.is_alphanumeric())
+            .any(|w| matches!(w, "pay" | "buy" | "order" | "checkout" | "purchase" | "book" | "reserve" | "lipa" | "nunua" | "pagar" | "payer"));
         self.completed_effects.push(CommittedEffect {
             step,
             tool: tool.into(),
-            summary: summary.into(),
+            summary,
             verification: state,
         });
         if self.completed_effects.len() > 24 {
@@ -606,6 +657,10 @@ impl TaskRecord {
                 None => parts.push(format!("Pending {:?} draft: awaiting your words", d.kind)),
             }
         }
+        let found: Vec<&str> = self.todo.iter().filter(|i| i.done).filter_map(|i| i.fact.as_ref()).map(|f| f.text.as_str()).collect();
+        if !found.is_empty() {
+            parts.push(format!("Found: {}", found.join("; ")));
+        }
         let open = self.open_items();
         if !open.is_empty() {
             parts.push(format!("Left: {}", open.join("; ")));
@@ -630,7 +685,7 @@ impl TaskRecord {
 
     /// `include_done` is false when the request already lists the recent actions elsewhere.
     pub(crate) fn prompt_block(&self, include_done: bool) -> String {
-        let mut out = self.said_block();
+        let mut out = self.said_block() + &self.facts_block();
         if include_done {
             let done: Vec<String> = self
                 .completed_effects
@@ -659,7 +714,7 @@ impl TaskRecord {
         if !open.is_empty() {
             out.push_str(&format!("[LEFT]: {}\n", open.join("; ")));
         }
-        let aside: Vec<&str> = self.todo.iter().filter(|item| !item.done && item.earlier).map(|item| item.text.as_str()).collect();
+        let aside: Vec<&str> = self.todo.iter().filter(|item| !item.done && item.earlier && item.failed.is_none()).map(|item| item.text.as_str()).collect();
         if !aside.is_empty() {
             out.push_str(&format!("[SET ASIDE, not asked for now, do not bring it up]: {}\n", aside.join("; ")));
         }
@@ -917,7 +972,7 @@ fn clip(s: &str, max: usize) -> String {
     short
 }
 
-fn same_words(a: &str, b: &str) -> bool {
+pub(crate) fn same_words(a: &str, b: &str) -> bool {
     let plain = |s: &str| {
         s.split_whitespace()
             .collect::<Vec<_>>()
