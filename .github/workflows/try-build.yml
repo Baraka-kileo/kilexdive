@@ -59,9 +59,10 @@ jobs:
         with:
           persist-credentials: false
       - run: New-Item -ItemType Directory -Force samples
-      - run: cargo test --locked -p buadive-app -- --ignored --nocapture natural_voice_samples
+      - run: cargo test --locked -p buadive-app -- --ignored --nocapture --test-threads=1 natural_voice_
         env:
           BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\samples
+      - run: cargo test --locked -p buadive-voice -- --ignored --nocapture windows_makes
       - uses: actions/upload-artifact@v4
         if: always()
         with:

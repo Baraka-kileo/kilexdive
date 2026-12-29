@@ -19,7 +19,7 @@ use rune::{
     KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
+    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Slider, Switch,
     TextInput,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,6 +165,8 @@ pub struct CompanionState {
     installing: Option<u8>,
     /// Percent of the natural voice that is here.
     natural_installing: Option<u8>,
+    /// All of it is here.
+    natural_ready: bool,
     setup_error: Option<String>,
     setup_page: Option<usize>,
     intro_seconds: f32,
@@ -225,6 +227,7 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             natural_installing: None,
+            natural_ready: crate::install::natural_voice_folder().is_some(),
             setup_error: None,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
@@ -356,6 +359,7 @@ impl CompanionState {
             connection_note: None,
             installing: None,
             natural_installing: None,
+            natural_ready: true,
             setup_error: None,
             setup_page: None,
             intro_seconds: 3.,
@@ -692,18 +696,21 @@ impl CompanionState {
             handle.update(move |s, _| {
                 s.natural_installing = None;
                 match result {
-                    Ok(()) => s.pick_natural_voice("F1".into()),
+                    Ok(()) => {
+                        s.natural_ready = true;
+                        s.pick_voice("F1");
+                    }
                     Err(e) => s.toast = Some(format!("The voice did not download. Try again: {e:#}")),
                 }
             });
         });
     }
 
-    /// Uses this voice from now on and lets the user hear it.
-    fn pick_natural_voice(&mut self, voice: String) {
-        self.cfg_snapshot.voice.natural_voice = voice;
+    /// Uses this voice from now on and lets the user hear it. "" is the one that came with Windows.
+    fn pick_voice(&mut self, voice: &str) {
+        self.cfg_snapshot.voice.natural_voice = voice.into();
         self.commit_config(true);
-        buadive_voice::speak("Hey! This is how I sound now.");
+        buadive_voice::play_sample(voice);
     }
 
     fn install_voice(&mut self) {
@@ -2627,45 +2634,31 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
-    let natural = s.cfg_snapshot.voice.natural_voice.clone();
     let natural_row = if let Some(percent) = s.natural_installing {
-        choice_row("Natural voice", "Downloading. You can go on working.", field_label(&format!("{percent}%")))
-    } else if crate::install::natural_voice_folder().is_none() {
-        choice_row(
-            "Natural voice",
-            "Sounds like a person. Free, speaks English, and runs on this computer without the internet.",
+        Some(choice_row("Natural voices", "Downloading. You can go on working.", field_label(&format!("{percent}%"))))
+    } else if !s.natural_ready {
+        Some(choice_row(
+            "Natural voices",
+            "Sound like a person. Free, speak English, and run on this computer without the internet.",
             Button::new(&format!("Download  ·  {} MB", crate::install::natural_voice_mb()))
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut CompanionState| s.install_natural_voice())
                 .build(k)
                 .key("btn-natural-voice"),
-        )
+        ))
     } else {
-        let kind = match natural.chars().next() { Some('F') => 1, Some('M') => 2, _ => 0 };
-        choice_row(
-            "Natural voice", "Sounds like a person. Basic is the voice that came with Windows.",
-            SegmentedControl::new(&["Basic", "Woman", "Man"], Some(kind))
-                .key("seg-natural-kind")
-                .fit()
-                .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                    s.pick_natural_voice(["", "F1", "M1"][idx].into());
-                })
-                .build(k),
-        )
+        None
     };
-    let which_voice = (!natural.is_empty() && s.natural_installing.is_none()).then(|| choice_row(
-        "Which one", "Press a number to hear it.",
-        SegmentedControl::new(&["1", "2", "3", "4", "5"],
-            natural.chars().nth(1).and_then(|n| n.to_digit(10)).map(|n| (n as usize).saturating_sub(1)))
-            .key("seg-natural-which")
-            .fit()
-            .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                let kind = s.cfg_snapshot.voice.natural_voice.chars().next().unwrap_or('F');
-                s.pick_natural_voice(format!("{kind}{}", idx + 1));
-            })
-            .build(k),
-    ));
+    let natural_voices = (s.natural_ready && s.natural_installing.is_none()).then(|| {
+        let voices = |ids: [&'static str; 5], name: &str| {
+            col().grow(1.0).shrink().min_w(0.0).gap(6.0)
+                .children(ids.into_iter().enumerate().map(|(i, id)| voice_row(s, id, &format!("{name} {}", i + 1), k)))
+        };
+        row().w_full().gap(20.0)
+            .child(voices(["F1", "F2", "F3", "F4", "F5"], "Woman"))
+            .child(voices(["M1", "M2", "M3", "M4", "M5"], "Man"))
+    });
 
     // A number from a newer version shows as the usual choice.
     let known = |saved: u8, usual: usize| if saved < 4 { usize::from(saved) } else { usual };
@@ -2688,21 +2681,27 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
-            .child(natural_row)
-            .children(which_voice)
+            .child(voice_row(s, "", "Windows voice", k))
+            .children(natural_voices)
+            .children(natural_row)
             .child(choice_row(
-                "Voice speed", "How fast it talks.",
-                SegmentedControl::new(&["Slow", "Normal", "Fast"],
-                    Some(SPEEDS.iter().position(|v| (v - s.cfg_snapshot.voice.speaking_rate).abs() < 0.05).unwrap_or(1)))
-                    .key("seg-voice-speed")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.voice.speaking_rate = SPEEDS[idx];
-                        s.commit_config(true);
-                        buadive_voice::set_speaking_rate(SPEEDS[idx]);
-                        buadive_voice::speak("This is how I sound.");
-                    })
-                    .build(k),
+                "Voice speed", "How fast it talks. Let go to hear it.",
+                row().items_center().gap(10.0)
+                    .child(field_label(&format!("{:.2}×", s.cfg_snapshot.voice.speaking_rate)))
+                    .child(Slider::new("slider-voice-speed", s.cfg_snapshot.voice.speaking_rate)
+                        .range(0.8..=1.6)
+                        .step(0.05)
+                        .label("Voice speed")
+                        .hide_label()
+                        .value_text(format!("{:.2} times", s.cfg_snapshot.voice.speaking_rate))
+                        .on_change(|s: &mut CompanionState, speed: f32, done: bool| {
+                            s.cfg_snapshot.voice.speaking_rate = speed;
+                            if done {
+                                s.commit_config(true);
+                                buadive_voice::play_sample(&s.cfg_snapshot.voice.natural_voice);
+                            }
+                        })
+                        .build(k)),
             ))
             .child(choice_row(
                 "Colour", "The face, the pointer, arrows and marks.",
@@ -3378,7 +3377,6 @@ fn code_block(content: &str, color: Color) -> El {
 /// The pages of Settings as shown, with their numbers.
 const PAGES: [(&str, usize); 6] =
     [("Look and voice", 5), ("AI", 0), ("Microphone", 1), ("Controls", 2), ("Providers", 3), ("Updates", 4)];
-const SPEEDS: [f32; 3] = [0.9, 1.12, 1.35];
 const LOOK_SAMPLE: &str = "# Your answers look like this\n- **Short** points, one per line\n- The **important words** stand out\n- It goes away by itself, or press Esc";
 
 /// A setting with a few choices.
@@ -3390,6 +3388,25 @@ fn choice_row(title: &str, subtitle: &str, choices: El) -> El {
                 .child(text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim())),
         )
         .child(choices)
+}
+
+/// One voice, to hear and to choose.
+fn voice_row(s: &CompanionState, id: &'static str, name: &str, k: &Kit) -> El {
+    let used = s.cfg_snapshot.voice.natural_voice == id;
+    row().w_full().items_center().gap(8.0)
+        .child(text(name.to_string()).font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()).grow(1.0))
+        .child(Button::new("Play")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |_: &mut CompanionState| buadive_voice::play_sample(id))
+            .build(k)
+            .key(format!("play-voice-{id}")))
+        .child(Button::new(if used { "In use" } else { "Use" })
+            .variant(if used { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted })
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut CompanionState| s.pick_voice(id))
+            .build(k)
+            .key(format!("use-voice-{id}")))
 }
 
 fn toggle_row(

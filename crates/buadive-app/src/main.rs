@@ -393,11 +393,17 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             if !ask.always && !confirm_cfg.read().confirm_dialog_enabled {
                 return buadive_agent::Consent::Yes;
             }
-            match confirm::request_human_confirmation_live(
+            if confirm_cfg.read().voice.speak_answers {
+                // Only the question itself. The words of the message are for the eyes.
+                buadive_voice::speak(&ask.question.lines().next().unwrap_or_default().replace("**", ""));
+            }
+            let answer = confirm::request_human_confirmation_live(
                 ask,
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
-            ) {
+            );
+            buadive_voice::stop_speaking();
+            match answer {
                 confirm::ConfirmOutcome::Approved => buadive_agent::Consent::Yes,
                 confirm::ConfirmOutcome::BypassAll => {
                     let mut c = confirm_cfg.write();

@@ -9,7 +9,7 @@ pub mod ffi;
 pub mod resampler;
 pub mod ring;
 pub mod silero;
-mod speak;
+pub mod speak;
 pub mod speaker;
 pub mod speech_out;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -25,7 +25,10 @@ pub use ffi::TranscribeEngine;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};
-pub use speak::{is_speaking, set_natural_voice, set_speaking_rate, speak, stop_speaking, NaturalSetup, NaturalVoice};
+pub use speak::{
+    end_draft, get_ready, get_ready_when, is_speaking, play_sample, set_natural_voice, set_speaking_rate, speak, speak_draft,
+    speak_reply, stop_speaking, Engine, Flow, NaturalSetup, NaturalVoice,
+};
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};
 pub use speech_out::SpeechFeedbackGuard;
 pub use steerer::{

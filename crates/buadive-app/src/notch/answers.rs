@@ -103,6 +103,8 @@ pub(super) fn update(st: &mut NotchWindowState) {
     }
     now.bubble = None;
     now.since = new.map(|_| Instant::now());
+    // The voice may have begun with the draft. The next look then keeps this bubble as long as it speaks.
+    now.aloud = false;
     if new.is_none() {
         // A new request started.
         buadive_cursor::clear_bubbles();

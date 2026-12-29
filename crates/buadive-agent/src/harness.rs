@@ -2403,7 +2403,7 @@ impl AgentHarness {
             let stream_started = started;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
-            let stream_answer = cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
+            let stream_answer = (cfg.shows_answers_on_screen() || cfg.voice.speak_answers) && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
             let stream_watcher = tokio::spawn(async move {

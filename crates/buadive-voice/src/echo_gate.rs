@@ -276,6 +276,8 @@ pub(crate) struct Heard {
     pub leave_out: bool,
     /// This frame itself shows the user.
     shows_user: bool,
+    /// The user is heard over a sound whose echo is known, so there is no doubt.
+    pub surely: bool,
 }
 
 /// Whose utterance it is so far.
@@ -399,7 +401,7 @@ impl EchoGate {
         self.silent_for = if power > SILENT { 0 } else { self.silent_for.saturating_add(1) };
         if mic.len() != FRAME || speakers.len() != FRAME || self.silent_for > PARTS + 4 {
             (self.streak, self.open, self.open_for, self.wide_open) = (0, 0, 0, 0);
-            return Heard { samples: mic, who: Who::User, playing: false, leave_out: false, shows_user: true };
+            return Heard { samples: mic, who: Who::User, playing: false, leave_out: false, shows_user: true, surely: false };
         }
 
         let samples = self.canceller.process(&self.fft, &mic, speakers);
@@ -426,7 +428,7 @@ impl EchoGate {
             self.waited += 1;
             let known = self.not_heard || self.waited > LONGEST_WAIT;
             let who = if known { Who::User } else { Who::Unknown };
-            return Heard { samples, who, playing: true, leave_out: false, shows_user: known };
+            return Heard { samples, who, playing: true, leave_out: false, shows_user: known, surely: false };
         };
 
         let played = self.played_with_echo(0);
@@ -467,6 +469,7 @@ impl EchoGate {
             playing: true,
             leave_out: self.wide_open == 0,
             shows_user: shows_user && open,
+            surely: shows_user && open,
         }
     }
 
