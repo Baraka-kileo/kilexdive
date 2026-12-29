@@ -372,6 +372,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
     let providers = ProviderEngine::new();
     providers.set_startup_notify(|| notch::wake());
+    buadive_core::heard::on_watching_changed(notch::wake);
+    buadive_agent::listen_for_this();
     let watcher = UiaEventWatcher::start(
         uia.clone(),
         hub.clone(),

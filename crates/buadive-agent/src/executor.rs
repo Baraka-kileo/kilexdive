@@ -73,6 +73,10 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "list_files" => "Listing files",
         "read_file" => "Reading file",
         "recycle_files" => "Moving to the Recycle Bin",
+        "tell_when" => "Watching",
+        "stop_watching" | "let_go" => "Letting go",
+        "carry" => "Picking it up",
+        "do_rest" => "Doing the rest",
         "list_windows" => "Finding windows",
         "window_control" => "Managing window",
         "focus_window" => "Switching windows",
@@ -200,6 +204,9 @@ impl ToolExecutor {
         // A drawing gives a whole box, which it reads itself.
         let placed = if tool == "draw" { None } else { self.numbers.with_screen_position(args)? };
         let args = placed.as_ref().unwrap_or(args);
+        if crate::ideas::is_one(tool) {
+            return self.run_idea(tool, args, cfg, cancel_hub).await;
+        }
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;

@@ -55,6 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
 };
 
+#[path = "look.rs"]
+mod look;
+
 /// Balances `CoInitializeEx`. Declared last in `Backend` so COM outlives every interface.
 struct ComGuard;
 
@@ -67,6 +70,7 @@ impl Drop for ComGuard {
 pub(super) struct Backend {
     element_cache: HashMap<String, (IUIAutomationElement, Rect)>,
     woken_hwnds: HashSet<isize>,
+    watched: HashMap<u64, look::Watched>,
     cache_req: IUIAutomationCacheRequest,
     automation: IUIAutomation,
     _com: ComGuard,
@@ -95,6 +99,7 @@ impl Backend {
         Ok(Self {
             element_cache: HashMap::new(),
             woken_hwnds: HashSet::new(),
+            watched: HashMap::new(),
             cache_req,
             automation,
             _com: com,

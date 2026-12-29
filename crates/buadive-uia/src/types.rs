@@ -56,6 +56,49 @@ pub struct WindowInfo {
     pub is_foreground: bool,
 }
 
+/// What is at one point of the screen, for "this" and "here".
+#[derive(Debug, Clone, Default)]
+pub struct SeenAt {
+    pub window: WindowInfo,
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub rect: Rect,
+    /// The word right at the point, and the line or paragraph it is in.
+    pub word: String,
+    pub word_rect: Rect,
+    pub line: String,
+    /// What the user marked in this text.
+    pub selected: String,
+    /// All texts of the same card, row or group.
+    pub around: Vec<String>,
+    pub around_rect: Rect,
+    /// How far a progress bar is.
+    pub percent: Option<f64>,
+    /// The folder shown in this window.
+    pub folder: Option<String>,
+    pub is_protected: bool,
+}
+
+/// How something that is watched is doing now.
+#[derive(Debug, Clone, Default)]
+pub struct WatchSample {
+    pub window: isize,
+    pub window_open: bool,
+    pub minimized: bool,
+    /// A small window of its own, that closes when its job is done.
+    pub dialog: bool,
+    pub title: String,
+    /// The watched part of the window still exists.
+    pub there: bool,
+    pub has_bar: bool,
+    pub percent: Option<f64>,
+    pub texts: Vec<String>,
+    pub rect: Rect,
+    /// Nothing lies over its middle, so its picture can be looked at.
+    pub uncovered: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiAction {

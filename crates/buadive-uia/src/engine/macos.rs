@@ -1,13 +1,13 @@
 //! macOS Accessibility backend. Lives on the engine's worker thread.
 //! `hwnd` is a CGWindowID and every coordinate is a global point with a top-left origin.
 use super::{
-    is_browser_process, is_worth_showing, is_zero_uia_gpu_process, rect_intersects_viewport,
+    is_browser_process, is_self_window, is_worth_showing, is_zero_uia_gpu_process, rect_intersects_viewport,
     score_browser_tab_match, NodeFilter, UiaActionResult,
 };
 use crate::ax::{self, Element};
 use crate::types::{
-    verify_live_target, BrowserTab, Rect, TargetVerification, UiAction, UiLayer, UiNode,
-    UiSnapshot, WindowInfo,
+    verify_live_target, BrowserTab, Rect, SeenAt, TargetVerification, UiAction, UiLayer, UiNode,
+    UiSnapshot, WatchSample, WindowInfo,
 };
 use anyhow::{anyhow, bail, Result};
 use objc2_application_services::{AXError, AXUIElement};
@@ -704,6 +704,35 @@ impl Backend {
 
     pub fn controls_at(&mut self, hwnd: isize, (x, y): (i32, i32)) -> Result<Vec<UiNode>> {
         self.query_region(hwnd, Rect { left: x - 12, top: y - 12, right: x + 12, bottom: y + 12 }, 5)
+    }
+
+    pub fn look_at(&mut self, (x, y): (i32, i32)) -> Result<SeenAt> {
+        let window = enumerate_visible_windows().into_iter().find(|w| w.rect.contains_point(x, y)).unwrap_or_default();
+        let mut seen = SeenAt { window, ..Default::default() };
+        if is_self_window(&seen.window) {
+            return Ok(seen);
+        }
+        if let Some(node) = self.controls_at(seen.window.hwnd, (x, y))?.into_iter().next() {
+            (seen.role, seen.rect, seen.is_protected) = (node.role, node.rect, node.is_protected);
+            if !seen.is_protected {
+                (seen.name, seen.value) = (node.name, node.value.unwrap_or_default());
+            }
+        }
+        Ok(seen)
+    }
+
+    pub fn watch_start(&mut self, _at: (i32, i32)) -> Result<(u64, WatchSample)> {
+        Err(anyhow!("Watching is not available on macOS yet"))
+    }
+
+    pub fn watch_look(&mut self, _id: u64) -> Result<WatchSample> {
+        Err(anyhow!("Watching is not available on macOS yet"))
+    }
+
+    pub fn watch_end(&mut self, _id: u64) {}
+
+    pub fn things_like(&mut self, _at: (i32, i32)) -> Result<(usize, Vec<UiNode>)> {
+        Err(anyhow!("This is not available on macOS yet"))
     }
 
     pub fn page_text(&mut self, _hwnd: isize, _most: usize) -> Result<String> {

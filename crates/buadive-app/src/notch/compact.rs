@@ -299,7 +299,7 @@ fn grows(old: &str, new: &str) -> bool {
 /// Draws the notch at its current size. `open` goes from 0 at rest to 1.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    layout: &Layout, [w, h]: [f32; 2], open: f32, scale: f32, motion: &Motion, hovered: NotchHit,
+    layout: &Layout, [w, h]: [f32; 2], open: f32, scale: f32, motion: &Motion, hovered: NotchHit, watching: usize,
     regular: Option<&Font>, bold: Option<&Font>,
 ) -> Option<Pixmap> {
     let (pw, ph) = ((w * scale).round().max(1.), (h * scale).round().max(1.));
@@ -314,6 +314,9 @@ pub(super) fn paint(
     motion.face.draw(&mut frame, mix(w * 0.5, 27.) * scale, mix(h * 0.5, ROW * 0.5 + 1.) * scale, mix(10., 14.5) * scale);
 
     let show = ((open - 0.55) / 0.45).clamp(0., 1.);
+    if watching > 0 && open < 0.3 {
+        watch_ring(&mut frame, (w - 13.) * scale, h * 0.5 * scale, scale);
+    }
     if show <= 0. {
         return Some(frame);
     }
@@ -399,6 +402,25 @@ pub(super) fn paint(
     Some(frame)
 }
 
+/// Something is watched until it is finished. Still, so that the notch can sleep.
+fn watch_ring(frame: &mut Pixmap, x: f32, y: f32, scale: f32) {
+    let (r, g, b) = buadive_cursor::style::accent().light;
+    let mut ink = Paint { anti_alias: true, ..Paint::default() };
+    for (from, to, alpha) in [(0., std::f32::consts::TAU, 70), (-1.57, 2.6, 255)] {
+        ink.set_color(Color::from_rgba8(r, g, b, alpha));
+        let mut path = tiny_skia::PathBuilder::new();
+        for i in 0..=24 {
+            let angle: f32 = from + (to - from) * i as f32 / 24.;
+            let (px, py) = (x + angle.cos() * 3.6 * scale, y + angle.sin() * 3.6 * scale);
+            if i == 0 { path.move_to(px, py) } else { path.line_to(px, py) }
+        }
+        if let Some(path) = path.finish() {
+            let stroke = tiny_skia::Stroke { width: 1.7 * scale, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
+            frame.stroke_path(&path, &ink, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
 /// The notch in its usual states, for pictures and tests.
 pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
     static LABELS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| vec!["Send".into(), "Not yet".into()]);
@@ -446,7 +468,7 @@ pub(super) fn picture(open: bool, rows: &NotchRows<'_>, scale: f32) -> Option<Pi
         (layout.size, layout.mood) = (REST, Mood::Resting);
     }
     let open = if open { 1. } else { 0. };
-    paint(&layout, layout.size, open, scale, &Motion::settled(&layout), NotchHit::None, regular, bold)
+    paint(&layout, layout.size, open, scale, &Motion::settled(&layout), NotchHit::None, buadive_core::heard::watching(), regular, bold)
 }
 
 #[cfg(test)]
@@ -478,6 +500,20 @@ mod tests {
             if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
                 pixmap.save_png(std::path::Path::new(&dir).join(format!("notch-{name}.png"))).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_small_ring_shows_that_something_is_watched() {
+        let (regular, bold) = (inter(false), inter(true));
+        let mut layout = fitted(&sample("resting"));
+        (layout.size, layout.mood) = (REST, Mood::Resting);
+        let draw = |watching| paint(&layout, REST, 0., 2., &Motion::settled(&layout), NotchHit::None, watching, regular, bold).unwrap();
+        let (none, one) = (draw(0), draw(1));
+        let changed: Vec<usize> = none.pixels().iter().zip(one.pixels()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i % 132).collect();
+        assert!(!changed.is_empty() && changed.iter().all(|x| *x > 92), "only at the right side, away from the face");
+        if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+            one.save_png(std::path::Path::new(&dir).join("notch-watching.png")).unwrap();
         }
     }
 

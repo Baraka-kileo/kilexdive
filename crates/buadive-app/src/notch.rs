@@ -585,7 +585,8 @@ fn render_and_present(hwnd: Window) {
     let rows = view.rows();
     let layout = compact::layout(&rows, st.font_reg, st.font_bold);
     let frame = compact::paint(
-        &layout, st.size, st.anim_progress, st.scale, &st.motion, st.hovered, st.font_reg, st.font_bold,
+        &layout, st.size, st.anim_progress, st.scale, &st.motion, st.hovered, buadive_core::heard::watching(),
+        st.font_reg, st.font_bold,
     );
     st.layout = Some(layout);
     if let Some(frame) = frame {

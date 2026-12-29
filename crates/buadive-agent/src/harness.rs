@@ -522,7 +522,7 @@ impl AgentHarness {
         // Structured TaskRecord preserving constraints, target bindings, pending draft slots,
         // and recent canvas shape geometry across consecutive turns in the same session!
         let stopped = resume.is_some_and(|p| p.stopped);
-        let continues = agenda::is_continue(&input.text);
+        let continues = agenda::is_continue(&input.text) && !crate::rest::has_left();
         let mut new_job = continuation.is_none() && !continues;
         let mut task_record = match resume.filter(|_| !stopped || continues).and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
@@ -695,6 +695,7 @@ impl AgentHarness {
         });
         let mut needs_session = !same_acp_context;
         let mut told_guides = Vec::new();
+        let mut told_ideas = crate::ideas::Told::default();
         let mut used_provider = same_acp_context;
         let mut provider_turns_in_session = if same_acp_context {
             resume.map_or(0, |p| p.provider_turns_in_session)
@@ -1441,6 +1442,7 @@ impl AgentHarness {
                     .or_else(|| prefix.map(|(_, action)| action))
                     // "Mute" and "full screen" mean the video when one is in front.
                     .or_else(playback)
+                    .or_else(|| crate::ideas::local(&input).filter(|_| pinned_hwnd.is_none()))
                     .or_else(|| {
                         if !cfg.controller_observation_mode {
                             match &ctrl_decision {
@@ -2258,6 +2260,14 @@ impl AgentHarness {
             let task_block = task_record.prompt_block(!actions_sent);
             if !task_block.is_empty() {
                 turn_prompt.push_str(&task_block);
+            }
+            if pinned_hwnd.is_none() {
+                let (block, image) = crate::ideas::facts(&self.executor.uia, &cfg, &input, &mut told_ideas).await;
+                turn_prompt.push_str(&block);
+                pending_images.extend(image);
+                if !block.is_empty() && recovery_note.starts_with("[MOUSE]") {
+                    recovery_note.clear();
+                }
             }
             if let Some(lens_block) = active_lens_prompt.take() {
                 turn_prompt.push_str(&lens_block);
@@ -4706,7 +4716,7 @@ fn needs_a_look(steps: &[PlannedStep], parts: usize) -> bool {
     let acts = |s: &&PlannedStep| {
         is_mutating_desktop_tool(&s.tool)
             && !matches!(s.tool.as_str(), "screenshot" | "snippet" | "watch_dom" | "note" | "draw" | "annotate_screen" | "highlight"
-                | "clear_annotations" | "memory_save" | "recycle_files")
+                | "clear_annotations" | "memory_save" | "recycle_files" | "tell_when" | "stop_watching" | "carry" | "do_rest")
     };
     let acting = steps.iter().filter(acts).count();
     acting > 0 && (parts > 1 || acting > 2)
@@ -4875,7 +4885,7 @@ fn steps_ready(planned_for: &SteerEvent, latest: &str, steps: &[PlannedStep], sn
         // "...except this one" may follow.
         "close_tabs" | "repeat" => knew_the_rest(step),
         "drag_drop" => since >= 5,
-        "recycle_files" => false,
+        "recycle_files" | "do_rest" => false,
         _ => true,
     };
     (0..steps.len()).find(|&at| !ready(at, &steps[at])).unwrap_or(steps.len())

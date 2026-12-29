@@ -1,4 +1,4 @@
-use crate::types::{BrowserTab, Rect, TargetVerification, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{BrowserTab, Rect, SeenAt, TargetVerification, UiNode, UiSnapshot, WatchSample, WindowInfo};
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -51,6 +51,25 @@ enum UiaCommand {
         hwnd: isize,
         at: (i32, i32),
         reply: oneshot::Sender<Result<Vec<UiNode>>>,
+    },
+    LookAt {
+        at: (i32, i32),
+        reply: oneshot::Sender<Result<SeenAt>>,
+    },
+    ThingsLike {
+        at: (i32, i32),
+        reply: oneshot::Sender<Result<(usize, Vec<UiNode>)>>,
+    },
+    WatchStart {
+        at: (i32, i32),
+        reply: oneshot::Sender<Result<(u64, WatchSample)>>,
+    },
+    WatchLook {
+        id: u64,
+        reply: oneshot::Sender<Result<WatchSample>>,
+    },
+    WatchEnd {
+        id: u64,
     },
     QueryRegion {
         hwnd: isize,
@@ -173,6 +192,19 @@ impl UiaEngine {
                         UiaCommand::ControlsAt { hwnd, at, reply } => {
                             let _ = reply.send(backend.controls_at(hwnd, at));
                         }
+                        UiaCommand::LookAt { at, reply } => {
+                            let _ = reply.send(backend.look_at(at));
+                        }
+                        UiaCommand::ThingsLike { at, reply } => {
+                            let _ = reply.send(backend.things_like(at));
+                        }
+                        UiaCommand::WatchStart { at, reply } => {
+                            let _ = reply.send(backend.watch_start(at));
+                        }
+                        UiaCommand::WatchLook { id, reply } => {
+                            let _ = reply.send(backend.watch_look(id));
+                        }
+                        UiaCommand::WatchEnd { id } => backend.watch_end(id),
                         UiaCommand::QueryRegion { hwnd, region, limit, reply } => {
                             let _ = reply.send(backend.query_region(hwnd, region, limit));
                         }
@@ -312,6 +344,35 @@ impl UiaEngine {
             .send(UiaCommand::ControlsAt { hwnd, at, reply })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "controls_at", Duration::from_millis(600)).await
+    }
+
+    async fn ask<T>(&self, op: &str, ms: u64, command: impl FnOnce(oneshot::Sender<Result<T>>) -> UiaCommand) -> Result<T> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(command(reply)).map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, op, Duration::from_millis(ms)).await
+    }
+
+    /// What is at a point of the screen, in whatever window is there.
+    pub async fn look_at(&self, at: (i32, i32)) -> Result<SeenAt> {
+        self.ask("look_at", 700, |reply| UiaCommand::LookAt { at, reply }).await
+    }
+
+    /// The item, cell or field at a point with all others of its kind, and which of them it is.
+    pub async fn things_like(&self, at: (i32, i32)) -> Result<(usize, Vec<UiNode>)> {
+        self.ask("things_like", 2000, |reply| UiaCommand::ThingsLike { at, reply }).await
+    }
+
+    /// Begins to follow what is at a point. `watch_end` lets it go.
+    pub async fn watch_start(&self, at: (i32, i32)) -> Result<(u64, WatchSample)> {
+        self.ask("watch_start", 2500, |reply| UiaCommand::WatchStart { at, reply }).await
+    }
+
+    pub async fn watch_look(&self, id: u64) -> Result<WatchSample> {
+        self.ask("watch_look", 2500, |reply| UiaCommand::WatchLook { id, reply }).await
+    }
+
+    pub fn watch_end(&self, id: u64) {
+        let _ = self.tx.send(UiaCommand::WatchEnd { id });
     }
 
     /// The whole text of the page or document in a window, also what is scrolled out of sight.
