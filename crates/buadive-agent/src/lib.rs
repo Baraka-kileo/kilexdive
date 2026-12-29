@@ -5,6 +5,10 @@ mod shapes;
 mod bot;
 mod search;
 mod agenda;
+mod amounts;
+mod marks;
+mod parts;
+mod proof;
 mod ahead;
 mod commands;
 mod draw_tool;
@@ -43,6 +47,7 @@ pub use harness::{AgentHarness, AgentRunOutcome, Consent, LiveStatus, SessionTur
 pub use pointing::{listen_for_this, pointed_thing};
 pub use watch::stop_watching;
 pub use harness::build_turn_system_prompt;
+pub use parts::{Part, PartState};
 pub use prompt::system_prompt;
 pub use reply::is_receipt;
 pub use sandbox::{

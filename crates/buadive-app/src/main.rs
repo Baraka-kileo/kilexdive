@@ -369,7 +369,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
-    let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
+    let cursor = CursorAnimator::start(hub.clone(), cfg.read().wait_for_my_hands).ok();
     let providers = ProviderEngine::new();
     providers.set_startup_notify(|| notch::wake());
     buadive_core::heard::on_watching_changed(notch::wake);
@@ -609,7 +609,7 @@ async fn run_cli_task(
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = if cfg.animate_cursor {
-        CursorAnimator::start(hub.clone(), cfg.human_override_enabled).ok()
+        CursorAnimator::start(hub.clone(), cfg.wait_for_my_hands).ok()
     } else {
         None
     };

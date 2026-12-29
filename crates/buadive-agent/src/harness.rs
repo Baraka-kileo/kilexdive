@@ -3,8 +3,10 @@ use crate::controller::{self, ControllerDecision, EvidenceNeed};
 use crate::executor::{Look, ToolExecutor};
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
+use crate::parts::{Next, Tries};
 use crate::prepare::SessionPreparer;
 use crate::prompt::system_prompt;
+use crate::proof::Proof;
 use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
@@ -73,7 +75,7 @@ pub struct LiveStatus {
     /// Checklist items done, and how many there are. (0, 0) without a checklist.
     pub steps: (usize, usize),
     /// The checklist itself, for the list in the notch.
-    pub parts: Vec<(String, bool)>,
+    pub parts: Vec<crate::parts::Part>,
     /// Buttons that answer the question the last job ended with. Empty if there is none.
     pub question: Vec<String>,
     /// The last job really did what was asked. False while it runs, and after a stop, question or problem.
@@ -393,9 +395,11 @@ impl AgentHarness {
     ) -> Result<AgentRunOutcome> {
         let started = Instant::now();
         input.text = input.text.trim().to_string();
+        let mut marks;
         {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
+            marks = crate::marks::Marks::default();
             self.hub.reset_for_run();
             status.running = true;
             status.activity = Activity::Reading;
@@ -577,8 +581,6 @@ impl AgentHarness {
         if new_job {
             buadive_cursor::clear_marks();
         }
-        // Stopped, failed or crashed: no mark of this job stays.
-        let mut marks = crate::lesson::Marks::default();
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
             .filter(|p| p.run_id == run_id && continuation.is_none() && continues)
@@ -806,6 +808,11 @@ impl AgentHarness {
         // The page was opened while the AI still wrote, and nobody waited for the rest of it.
         let mut page_still_opening = false;
         let mut progress = Progress::default();
+        // Parts from an earlier run were read off pages that this one has not seen.
+        let mut proof = Proof::new(!task_record.todo.is_empty());
+        let mut tries = Tries::default();
+        let mut left_at = None;
+        let mut hands = buadive_cursor::Hands::default();
         let mut escalation = crate::model_profile::EscalationTracker::new(2);
         let rescue_model =
             crate::model_profile::rescue_model(&cfg.stuck_escalation_model, &cfg.provider, &cfg.model);
@@ -832,6 +839,7 @@ impl AgentHarness {
                 break;
             }
             if let Some(ask) = waiting.take() {
+                task_record.back_to_the_user();
                 const MAX_WAITS: usize = 8;
                 let step = offset + steps_taken;
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate, "Waiting for the user", &ask));
@@ -874,12 +882,13 @@ impl AgentHarness {
                     UsersTurn::Nothing => {
                         if self.hub.is_cancelled() { continue; }
                         final_success = false;
-                        final_summary = ask;
+                        final_summary = crate::parts::closing(&ask, &task_record);
                         self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate, "Needs Input", &final_summary));
                         break;
                     }
                 }
                 exec_gate.note_dom_refreshed();
+                hands.rest();
                 progress = Progress::default();
                 recovery_note = format!(
                     "[USER'S TURN] You asked them: \"{ask}\". Look at the screen. If their part is done, do everything that is left of the whole job. If not, ask again with \"need\":\"screen\"."
@@ -980,6 +989,9 @@ impl AgentHarness {
                 parse_failures = 0;
                 reminded_renderer = false;
                 done_guard = DoneGuard::default();
+                proof.next_job();
+                tries = Tries::default();
+                left_at = None;
                 progress = Progress::default();
                 last_tool_sig.clear();
                 repeat_count = 0;
@@ -996,6 +1008,7 @@ impl AgentHarness {
                     task_record.completed_effects = old.done;
                     task_record.unresolved_steps = old.left;
                     task_record.todo = old.todo;
+                    task_record.todo_heard = task_record.heard_so_far();
                     task_record.asked = None;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
@@ -1843,6 +1856,12 @@ impl AgentHarness {
             if last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
             }
+            // What was called finished is looked at now, with the screen after its last step.
+            if let Some(note) = proof.settle(&mut task_record, last_snap.as_ref()) {
+                if !recovery_note.is_empty() { recovery_note.push(' '); }
+                recovery_note.push_str(&note);
+            }
+            self.live_status.write().show_parts(&task_record);
 
             // Half a sentence is worth a request only once it has a new part that can be done already. Each
             // new word goes back to the instant commands above, and the end of the sentence lets it through.
@@ -2044,8 +2063,11 @@ impl AgentHarness {
             let stalled = !continuous_mode && progress.stalled(&input.text);
             if stalled && progress.try_another_way() {
                 recovery_note = "Your last turns changed nothing. Do not wait or repeat. Do it another way now, with a direct tool if there is one. If that is impossible, say what stands in the way.".into();
+            } else if stalled && let Some(note) = task_record.go_on_without("", "I got stuck there", false) {
+                progress = Progress::default();
+                recovery_note = note;
             } else if stalled {
-                final_summary = "I got stuck and stopped. Say \"continue\" and I'll try another way.".into();
+                final_summary = crate::parts::closing("I got stuck and stopped. Say \"continue\" and I'll try another way.", &task_record);
                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                     "No progress", &final_summary));
                 break;
@@ -2267,6 +2289,7 @@ impl AgentHarness {
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
             }
+            turn_prompt.push_str(task_record.note_for_new_words());
             let task_block = task_record.prompt_block(!actions_sent);
             if !task_block.is_empty() {
                 turn_prompt.push_str(&task_block);
@@ -2496,6 +2519,8 @@ impl AgentHarness {
             // Steps run in order: once one has to wait for the whole plan, so do the ones after it.
             let mut stream_open = true;
             let mut stream_failed = false;
+            let mut stream_error: Option<(PlannedStep, String)> = None;
+            let mut streamed_steps: Vec<crate::proof::Step> = Vec::new();
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
                 last_snap.as_ref().map_or(0, |s| s.window.hwnd),
             );
@@ -2579,6 +2604,11 @@ impl AgentHarness {
                             stream_open = false;
                             continue;
                         }
+                        // The user has the mouse. The rest of the plan waits for them below.
+                        if pinned_hwnd.is_none() && cfg.wait_for_my_hands && takes_the_desktop(&s_act.step) && hands.are_busy() {
+                            stream_open = false;
+                            continue;
+                        }
                         // Opening the same thing twice in a row is a slip. It counts as done.
                         let opens = matches!(s_act.step.tool.as_str(), "open_url" | "open_app" | "switch_tab")
                             .then(|| format!("{}:{}", s_act.step.tool, s_act.step.args));
@@ -2624,6 +2654,7 @@ impl AgentHarness {
                             if let Err(err) = &ran {
                                 stream_open = false;
                                 stream_failed = true;
+                                stream_error = Some((s_act.step.clone(), format!("{err:#}")));
                                 streamed_batch_reports.push(format!(
                                     "- {} ERROR: {err:#}. The steps after it were not run.", s_act.step.tool));
                             }
@@ -2640,6 +2671,8 @@ impl AgentHarness {
                                 all_proven &= exec.proven || !is_mutating_desktop_tool(&exec.tool);
                                 page_still_opening = exec.still_opening;
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
+                                if takes_the_desktop(&s_act.step) { hands.rest(); }
+                                streamed_steps.push(proof_step(&s_act.step, &exec, last_snap.as_ref()));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
                                 plan_log.worked(&planned_for.text, &exec.tool);
                                 if let Some(s) = exec.new_snapshot {
@@ -2903,6 +2936,11 @@ impl AgentHarness {
 
             let checklist = extract_checklist(&resp.raw_text);
             let ticked = task_record.apply_checklist(checklist.todo, &checklist.finished);
+            // Judged by what was there before the steps of this answer.
+            let ticked = proof.claim(&mut task_record, &checklist.facts, ticked, plan_snap.as_ref());
+            for step in streamed_steps.drain(..) {
+                proof.observe(step);
+            }
             self.live_status.write().show_parts(&task_record);
 
             // A CLI may mistake the absence of an in-process canvas for a missing
@@ -2970,7 +3008,10 @@ impl AgentHarness {
                         continue;
                     }
                     if need == Need::Screen {
-                        waiting = Some(summary);
+                        match go_on_without(&mut task_record, &summary, true, &mut left_at, proof.steps) {
+                            Some(note) => recovery_note = note,
+                            None => waiting = Some(summary),
+                        }
                         continue;
                     }
                     // If the user is STILL mid-sentence (!is_final), wait briefly for the rest of
@@ -3048,9 +3089,12 @@ impl AgentHarness {
                     }
                     if !self.hub.is_cancelled()
                         && need == Need::Nothing
-                        && let Some(note) = done_guard.refuse(&task_record, &summary, model_executed_actions)
+                        && let Some(hold) = done_guard.holds_back(&mut task_record, &mut proof, &mut left_at, &summary, last_snap.as_ref(), model_executed_actions)
                     {
-                        recovery_note = note;
+                        match hold {
+                            Hold::Again(note) => recovery_note = note,
+                            Hold::Ask(ask) => waiting = Some(ask),
+                        }
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(step, TraceEventKind::LocalDecision, "Rejected done with open items", &recovery_note),
@@ -3175,7 +3219,7 @@ impl AgentHarness {
                         }
                     }
                     final_success = need == Need::Nothing && !is_clarification_or_incomplete(&summary);
-                    final_quiet = quiet && need == Need::Nothing && task_record.open_items().is_empty();
+                    final_quiet = quiet && need == Need::Nothing && task_record.open_items().is_empty() && task_record.is_all_sure();
                     final_summary = if need == Need::Nothing { with_open_items(summary, &task_record) } else { summary };
                     if final_success && !pending.is_empty() {
                         transition = Some(Change::Finished);
@@ -3309,6 +3353,16 @@ impl AgentHarness {
                         task_record.reopen(&ticked);
                         plan_log.failed(&planned_for.text);
                         last_action_report = streamed_batch_reports.join("\n");
+                        if let Some((step, why)) = stream_error.take() {
+                            match tries.failed(&mut task_record, &what_failed(&step), &why, &step.args.to_string()) {
+                                Next::Report => {}
+                                Next::Note(note) => recovery_note = note,
+                                Next::End => {
+                                    final_summary = crate::parts::closing("", &task_record);
+                                    break;
+                                }
+                            }
+                        }
                         continue;
                     }
                     if reviewing_paint {
@@ -3492,6 +3546,22 @@ impl AgentHarness {
                         if exec_gate.already_executed(&step_key) {
                             continue;
                         }
+                        let paused = pinned_hwnd.is_none() && cfg.wait_for_my_hands && takes_the_desktop(&planned)
+                            && self.wait_for_the_users_hands(&mut hands, &input, steer_rx).await;
+                        if paused && !self.hub.is_cancelled() {
+                            let now = self.executor.uia.snapshot_foreground(90).await.ok();
+                            let same = last_snap.as_ref().zip(now.as_ref()).is_some_and(|(old, now)| !moved_on(old, now));
+                            last_snap = now;
+                            exec_gate.note_dom_refreshed();
+                            if !same {
+                                task_record.reopen(&ticked);
+                                recovery_note = format!(
+                                    "The user used the mouse or keyboard in between, and the screen is different now. The last {} planned steps were not run. Look at it and go on from there, without undoing what they did.",
+                                    batch_len - idx
+                                );
+                                break;
+                            }
+                        }
                         crate::ahead::settle_target(&mut planned, plan_snap.as_ref(), last_snap.as_ref());
                         if planned.tool != "done" {
                             let cur_win = last_snap.as_ref().map(|s| WindowBinding {
@@ -3533,6 +3603,7 @@ impl AgentHarness {
                                             let consent = tokio::task::spawn_blocking(move || h(&ask))
                                             .await
                                             .unwrap_or(Consent::No);
+                                            hands.rest();
                                             if consent == Consent::Talking {
                                                 task_record.reopen(&ticked);
                                                 recovery_note = format!(
@@ -3542,6 +3613,14 @@ impl AgentHarness {
                                                 break;
                                             }
                                             if consent == Consent::No {
+                                                // They said no to this part, not to the others.
+                                                task_record.reopen(&ticked);
+                                                let hint = format!("{} {}", crate::executor::action_caption(&planned.tool, &planned.args), planned.args);
+                                                if let Some(note) = task_record.go_on_without(&hint, "you said no", false) {
+                                                    recovery_note = format!("The user said no to \"{}\". Never ask for it again. {note}",
+                                                        crate::executor::action_caption(&planned.tool, &planned.args));
+                                                    break;
+                                                }
                                                 verification_state = VerificationState::Blocked;
                                                 final_success = false;
                                                 final_summary = "I did not do it.".into();
@@ -3587,6 +3666,7 @@ impl AgentHarness {
                         let mut hard_redirect = false;
                         while let Ok(ev) = steer_rx.try_recv() {
                             if ev.is_user_intent() {
+                                if paused && agenda::is_continue(&ev.text) { continue; }
                                 if self.set_aside(&input, &task_record, &ev) { continue; }
                                 if is_explicit_correction(&ev.text) {
                                     hard_redirect = true;
@@ -3697,7 +3777,10 @@ impl AgentHarness {
                             let claimed = planned.args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
                             let need = Need::of(&planned.args);
                             if need == Need::Screen && !claimed.trim().is_empty() {
-                                waiting = Some(claimed.to_string());
+                                match go_on_without(&mut task_record, claimed, true, &mut left_at, proof.steps) {
+                                    Some(note) => recovery_note = note,
+                                    None => waiting = Some(claimed.to_string()),
+                                }
                                 break;
                             }
                             // Sending, or typing that may have gone elsewhere, was planned blind. Look first.
@@ -3707,14 +3790,19 @@ impl AgentHarness {
                                 || batch_reports.iter().any(|r| r.contains(crate::executor::NO_TEXT_BOX)
                                     || r.contains(crate::executor::SAME_AS_BEFORE))
                             {
+                                // What the last step did was not read yet.
+                                if pinned_hwnd.is_none() && proof.is_blind() { last_snap = None; }
                                 recovery_note = "Not done yet: look at the screen now. Is it really in the right place, and sent if they asked for that? If not, put it right. Then finish.".into();
                                 break;
                             }
                             if !self.hub.is_cancelled()
                                 && need == Need::Nothing
-                                && let Some(note) = done_guard.refuse(&task_record, claimed, model_executed_actions)
+                                && let Some(hold) = done_guard.holds_back(&mut task_record, &mut proof, &mut left_at, claimed, last_snap.as_ref(), model_executed_actions)
                             {
-                                recovery_note = note;
+                                match hold {
+                                    Hold::Again(note) => recovery_note = note,
+                                    Hold::Ask(ask) => waiting = Some(ask),
+                                }
                                 self.traces.push_event(
                                     &run_id,
                                     TraceEvent::new(step, TraceEventKind::LocalDecision, "Rejected done with open items", &recovery_note),
@@ -3801,7 +3889,7 @@ impl AgentHarness {
                             }
                             final_success = need == Need::Nothing && !is_clarification_or_incomplete(&final_summary);
                             final_quiet = (taught || planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true))
-                                && task_record.open_items().is_empty();
+                                && task_record.open_items().is_empty() && task_record.is_all_sure();
                             if need == Need::Nothing && !is_placeholder_done(&final_summary) {
                                 final_summary = with_open_items(final_summary, &task_record);
                             }
@@ -4141,6 +4229,8 @@ impl AgentHarness {
                                     )
                                     .with_duration(exec.duration_ms),
                                 );
+                                if takes_the_desktop(&planned) || guided { hands.rest(); }
+                                proof.observe(proof_step(&planned, &exec, last_snap.as_ref()));
                                 let changed = exec.new_snapshot.as_ref().zip(last_snap.as_ref())
                                     .is_some_and(|(new, old)| new.diff_from(old).is_some());
                                 progress.observe(&planned, changed);
@@ -4295,6 +4385,7 @@ impl AgentHarness {
                                     TraceEvent::new(step, TraceEventKind::Error, "Tool Error", &emsg),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
+                                if takes_the_desktop(&planned) { hands.rest(); }
                                 if crate::lesson::way(&planned.tool, &planned.args).is_some() {
                                     if pinned_hwnd.is_none() { last_snap = None; }
                                     // The AI is asked once for the rest of a lesson, not again and again.
@@ -4316,6 +4407,14 @@ impl AgentHarness {
                                     // retry the polish fix cleanly!
                                     needs_visual_verify = true;
                                     verify_passes = verify_passes.saturating_sub(1);
+                                }
+                                match tries.failed(&mut task_record, &what_failed(&planned), &format!("{err:#}"), &planned.args.to_string()) {
+                                    Next::Report => {}
+                                    Next::Note(note) => recovery_note = note,
+                                    Next::End => {
+                                        final_summary = crate::parts::closing("", &task_record);
+                                        aborted = true;
+                                    }
                                 }
                                 break;
                             }
@@ -4372,9 +4471,7 @@ impl AgentHarness {
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
         let about = crate::about::find(&final_summary, last_snap.as_ref(), started);
-        // They leave by themselves once they are read. A drawing the user asked for outlives a failure.
-        marks.may_stay = !self.hub.is_cancelled();
-        if !final_success { buadive_cursor::clear_marks(); }
+        if !self.hub.is_cancelled() { marks.answered(&final_summary, final_success); }
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -4594,6 +4691,39 @@ impl AgentHarness {
             }
             last = Some(now);
         }
+    }
+
+    /// While the user moves the mouse or types, the job stands still. Returns whether it had to.
+    async fn wait_for_the_users_hands(
+        &self, hands: &mut buadive_cursor::Hands, input: &SteerEvent, rx: &tokio::sync::broadcast::Receiver<SteerEvent>,
+    ) -> bool {
+        if !hands.are_busy() {
+            return false;
+        }
+        let before = {
+            let mut st = self.live_status.write();
+            let thinking = std::mem::replace(&mut st.thinking_text, "Your turn. I go on when you stop".into());
+            (thinking, std::mem::replace(&mut st.activity, Activity::Watching))
+        };
+        let mut heard = rx.resubscribe();
+        while !hands.are_still() {
+            tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => break,
+                ev = next_user_intent(&mut heard) => {
+                    // Whoever called this hears the same words again.
+                    let Some(ev) = ev else { break };
+                    if agenda::is_continue(&ev.text) || agenda::route(input, &ev).is_some() || is_explicit_correction(&ev.text) {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            }
+        }
+        hands.rest();
+        let mut st = self.live_status.write();
+        (st.thinking_text, st.activity) = before;
+        true
     }
 
     /// The name of what was just opened, once its window is in front. Looks for at most 1.5 seconds.
@@ -4862,6 +4992,69 @@ impl DoneGuard {
     }
 }
 
+/// Why the job does not end yet.
+enum Hold {
+    /// What the AI has to know.
+    Again(String),
+    /// Everything else is done, and now the user has to do this.
+    Ask(String),
+}
+
+impl DoneGuard {
+    fn holds_back(&mut self, task: &mut TaskRecord, proof: &mut Proof, left_at: &mut Option<usize>, summary: &str,
+        snap: Option<&UiSnapshot>, actions: usize) -> Option<Hold> {
+        let note = proof.settle(task, snap);
+        let asks = summary.contains('?');
+        if let Some(note) = note.filter(|_| !asks) {
+            return Some(Hold::Again(note));
+        }
+        if !asks && reports_blocker(summary) && let Some(note) = go_on_without(task, summary, false, left_at, proof.steps) {
+            return Some(Hold::Again(note));
+        }
+        if let Some(note) = self.refuse(task, summary, actions) {
+            return Some(Hold::Again(note));
+        }
+        if asks { None } else { task.back_to_the_user().map(Hold::Ask) }
+    }
+}
+
+/// Leaves a part that cannot go on for the end. Not twice without a step in between: then nothing else goes on either.
+fn go_on_without(task: &mut TaskRecord, why: &str, for_user: bool, left_at: &mut Option<usize>, steps: usize) -> Option<String> {
+    if *left_at == Some(steps) {
+        return None;
+    }
+    let note = task.go_on_without(why, why, for_user)?;
+    *left_at = Some(steps);
+    Some(note)
+}
+
+/// Whether this step needs the mouse or the keyboard, or takes the window in front away from the user.
+fn takes_the_desktop(step: &PlannedStep) -> bool {
+    matches!(step.tool.as_str(), "click" | "type_text" | "hotkey" | "scroll" | "drag" | "drag_drop" | "hold_key" | "relative_move"
+        | "draw_strokes" | "toggle" | "select" | "expand" | "open_url" | "open_app" | "open_path" | "switch_tab" | "close_tabs"
+        | "window_control" | "focus_window")
+        || step.args.get("paste").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// The same for the same mistake.
+fn what_failed(step: &PlannedStep) -> String {
+    let on = ["name", "text", "url", "target", "app", "path", "keys", "id"].iter().find_map(|k| step.args.get(*k));
+    format!("{} {}", step.tool, on.unwrap_or(&step.args))
+}
+
+fn proof_step(step: &PlannedStep, exec: &crate::executor::ExecutedAction, before: Option<&UiSnapshot>) -> crate::proof::Step {
+    crate::proof::Step {
+        tool: exec.tool.clone(),
+        args: step.args.clone(),
+        output: exec.output.clone(),
+        proven: exec.proven,
+        sends: cannot_be_undone(step),
+        picture: exec.attached_image.is_some(),
+        before: before.cloned(),
+        after: exec.new_snapshot.clone(),
+    }
+}
+
 /// The user has to answer, or something truly stands in the way.
 fn asks_or_blocked(summary: &str) -> bool {
     summary.contains('?') || is_clarification_or_incomplete(summary) || reports_blocker(summary)
@@ -4869,12 +5062,15 @@ fn asks_or_blocked(summary: &str) -> bool {
 
 /// Whether a reply that was accepted as done also stands for a real success.
 fn really_done(summary: &str, task: &TaskRecord) -> bool {
-    task.open_items().is_empty() && !asks_or_blocked(summary)
+    task.open_items().is_empty() && task.is_all_sure() && !asks_or_blocked(summary)
 }
 
 /// A job that ends with open parts says so.
 fn with_open_items(summary: String, task: &TaskRecord) -> String {
     let open = task.open_items();
+    if task.has_more_to_tell() && !summary.contains('?') {
+        return crate::parts::closing(&summary, task);
+    }
     if open.is_empty() || asks_or_blocked(&summary) {
         return summary;
     }

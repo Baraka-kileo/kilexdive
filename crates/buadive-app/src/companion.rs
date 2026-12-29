@@ -2883,12 +2883,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
-                "Mouse override",
-                "Cancel when you move the mouse quickly during a glide.",
-                s.cfg_snapshot.human_override_enabled,
+                "Wait for my hands",
+                "Pauses while you use the mouse or type, then goes on.",
+                s.cfg_snapshot.wait_for_my_hands,
                 "sw-override",
                 |s: &mut CompanionState| {
-                    s.cfg_snapshot.human_override_enabled = !s.cfg_snapshot.human_override_enabled;
+                    s.cfg_snapshot.wait_for_my_hands = !s.cfg_snapshot.wait_for_my_hands;
                     s.commit_config(true);
                 },
                 k,

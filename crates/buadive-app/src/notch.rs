@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
+use buadive_agent::{AgentHarness, Part, PartState, harness::{Activity, LiveStatus}};
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
@@ -94,7 +94,7 @@ struct NotchRows<'a> {
     /// Parts of the job that are done, and all of them.
     steps: (usize, usize),
     /// Those parts in words, only while the user wants to see them.
-    list: &'a [(String, bool)],
+    list: &'a [Part],
     /// A question waits for its answer. It is in a bubble at the mouse.
     asking: bool,
     /// A job just ended, well or not. `output` says how.

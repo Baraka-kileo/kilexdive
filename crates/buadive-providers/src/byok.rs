@@ -148,10 +148,11 @@ impl WarmByokClient {
         if !raw_text.trim().is_empty() {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(kind.clone()).or_default();
+            let prompt = crate::seen::for_history(&req.prompt, &raw_text);
             let compact_user = if req.images.is_empty() {
-                req.prompt.clone()
+                prompt
             } else {
-                format!("[{} screenshot(s) attached]\n{}", req.images.len(), req.prompt)
+                format!("[{} screenshot(s) attached]\n{prompt}", req.images.len())
             };
             entry.turns.push((compact_user, raw_text.clone()));
             if entry.turns.len() > MAX_BYOK_HISTORY_TURNS {

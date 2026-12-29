@@ -23,6 +23,9 @@ const HOLD: f32 = 1.1;
 /// One part of the job, as a dot.
 const DOT: f32 = 5.;
 const PART: f32 = 25.;
+/// The line with what was found for it.
+const FACT: f32 = 16.;
+const FACT_TEXT: f32 = 12.;
 
 /// Where the line of text comes from. It decides when the next one may replace it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,8 +53,8 @@ pub(super) struct Layout {
     listening: bool,
     /// Where the small loader is in its round, while something is watched.
     loader: Option<f32>,
-    /// The parts of the job, and whether each is done.
-    list: (f32, Vec<(String, bool)>),
+    /// The parts of the job, and what was found for each.
+    list: (f32, Vec<Part>),
     output: (f32, Vec<String>),
 }
 
@@ -153,9 +156,13 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
         fit(&full, TEXT, bold, room)
     };
     let mut h = ROW;
-    let list = (h, rows.list.iter().map(|(text, done)| (fit(text, SMALL, bold, MAX_W - TEXT_X - SIDE), *done)).collect::<Vec<_>>());
+    let list = (h, rows.list.iter().map(|part| Part {
+        text: fit(&part.text, SMALL, bold, MAX_W - TEXT_X - SIDE),
+        fact: fit(&part.fact, FACT_TEXT, regular, MAX_W - TEXT_X - SIDE),
+        state: part.state,
+    }).collect::<Vec<_>>());
     if !list.1.is_empty() {
-        h += list.1.len() as f32 * PART + 9.;
+        h += list.1.iter().map(part_height).sum::<f32>() + 9.;
     }
     let mut output = (h, Vec::new());
     if rows.show_compact_output && !rows.asking {
@@ -165,6 +172,10 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
         }
     }
     Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, loader: rows.loader, list, output }
+}
+
+fn part_height(part: &Part) -> f32 {
+    if part.fact.is_empty() { PART } else { PART + FACT }
 }
 
 impl Layout {
@@ -342,20 +353,27 @@ pub(super) fn paint(
         fill(&mut frame, (x - 11., y - 11., x + 11., y + 11.), 11., Color::from_rgba8(shade, shade, shade, fade(255.)));
         fill(&mut frame, (x - 4., y - 4., x + 4., y + 4.), 2., Color::from_rgba8(16, 24, 26, fade(255.)));
     }
-    let now = layout.list.1.iter().position(|(_, done)| !done);
-    for (i, (text, done)) in layout.list.1.iter().enumerate() {
-        let y = layout.list.0 + (i as f32 + 0.5) * PART;
+    let now = layout.list.1.iter().position(|part| part.state == PartState::Open);
+    let (mut top, mut above) = (layout.list.0, 0.);
+    for (i, part) in layout.list.1.iter().enumerate() {
+        let y = top + 0.5 * PART;
+        top += part_height(part);
         let dot = |r: f32| (27. - r, y - r, 27. + r, y + r);
         if i > 0 {
-            fill(&mut frame, (26., y - PART + 7., 28., y - 7.), 1., Color::from_rgba8(255, 255, 255, fade(48.)));
+            fill(&mut frame, (26., above + 7., 28., y - 7.), 1., Color::from_rgba8(255, 255, 255, fade(48.)));
         }
         let current = now == Some(i);
-        fill(&mut frame, dot(4.5), 4.5, if *done || current { accent } else { Color::from_rgba8(255, 255, 255, fade(90.)) });
-        if !done {
+        // A full dot is done, a ring is open, and amber needs a look: not sure, or it could not be done.
+        let look = matches!(part.state, PartState::Unsure | PartState::Failed);
+        let color = if look { Color::from_rgba8(255, 190, 92, fade(255.)) } else { Color::from_rgba8(255, 255, 255, fade(90.)) };
+        fill(&mut frame, dot(4.5), 4.5, if part.state == PartState::Done || current { accent } else { color });
+        if matches!(part.state, PartState::Open | PartState::Failed) {
             fill(&mut frame, dot(2.6), 2.6, Color::from_rgba8(16, 24, 26, fade(255.)));
         }
         let shade = if current { 1. } else { 0.7 };
-        write(&mut frame, if current { bold } else { regular }, text, SMALL, TEXT_X, y + 4.5, (255, 255, 255), shade);
+        write(&mut frame, if current { bold } else { regular }, &part.text, SMALL, TEXT_X, y + 4.5, (255, 255, 255), shade);
+        write(&mut frame, regular, &part.fact, FACT_TEXT, TEXT_X, y + 4.5 + FACT, if look { (255, 206, 140) } else { (190, 226, 222) }, 0.9);
+        above = y;
     }
     if !layout.output.1.is_empty() {
         let hide = layout.hide_area(w);
@@ -392,8 +410,10 @@ fn loader(frame: &mut Pixmap, x: f32, y: f32, turn: f32, scale: f32, seen: f32) 
 
 /// The notch in its usual states, for pictures and tests.
 pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
-    static PARTS: std::sync::LazyLock<Vec<(String, bool)>> = std::sync::LazyLock::new(|| {
-        vec![("Find a ferry".into(), true), ("Find a hotel under $80".into(), false), ("Put it in the calendar".into(), false)]
+    static PARTS: std::sync::LazyLock<Vec<Part>> = std::sync::LazyLock::new(|| {
+        [("Find a ferry", PartState::Done, "07:00, $35"), ("Find a bus", PartState::Failed, "The site asks for a sign-in"),
+            ("Find a hotel under $80", PartState::Open, ""), ("Put it in the calendar", PartState::Open, "")]
+            .map(|(text, state, fact)| Part { text: text.into(), state, fact: fact.into() }).into()
     });
     let base = NotchRows {
         activity: Activity::Idle,

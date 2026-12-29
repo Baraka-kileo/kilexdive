@@ -404,18 +404,6 @@ impl Drop for Stage {
     }
 }
 
-/// Takes the marks of a job away with it, unless it ended well. Those leave once they are read.
-#[derive(Default)]
-pub(crate) struct Marks {
-    pub may_stay: bool,
-}
-
-impl Drop for Marks {
-    fn drop(&mut self) {
-        if !self.may_stay { let _ = buadive_cursor::clear_screen_annotations(); }
-    }
-}
-
 /// The parts that are spoken or wait for it: the step and its number for the voice.
 #[derive(Default)]
 struct Voice {

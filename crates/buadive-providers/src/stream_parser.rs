@@ -468,6 +468,8 @@ impl StreamingActionParser {
 pub struct ChecklistUpdate {
     pub todo: Option<Vec<String>>,
     pub finished: Vec<usize>,
+    /// What was found for a finished part, as in `"finished":["1: 07:00, $35"]`.
+    pub facts: Vec<(usize, String)>,
 }
 
 /// Reads the checklist from a complete answer. Anything missing or malformed is ignored.
@@ -515,9 +517,44 @@ fn read_checklist(value: &Value, update: &mut ChecklistUpdate) {
         }
     }
     match value.get("finished") {
-        Some(Value::Array(list)) => update.finished.extend(list.iter().filter_map(item_number)),
-        Some(single) => update.finished.extend(item_number(single)),
+        Some(Value::Array(list)) => list.iter().for_each(|v| read_finished(v, update)),
+        Some(single) => read_finished(single, update),
         None => {}
+    }
+}
+
+/// `2`, `"2."`, `"2: 07:00, $35"`, `{"2":"07:00, $35"}` and `{"part":2,"fact":"07:00, $35"}`.
+fn read_finished(value: &Value, update: &mut ChecklistUpdate) {
+    let mut add = |number: usize, fact: &str| {
+        update.finished.push(number);
+        if !fact.trim().is_empty() {
+            update.facts.push((number, fact.trim().to_string()));
+        }
+    };
+    if let Some(number) = item_number(value) {
+        return add(number, "");
+    }
+    if let Some(map) = value.as_object() {
+        let first = |keys: &[&str]| keys.iter().find_map(|k| map.get(*k));
+        if let Some(number) = first(&["part", "number", "id"]).and_then(item_number) {
+            return add(number, first(&["fact", "found", "result", "text"]).and_then(Value::as_str).unwrap_or(""));
+        }
+        for (key, fact) in map {
+            if let Some(number) = item_number(&Value::String(key.clone())) {
+                add(number, fact.as_str().unwrap_or(""));
+            }
+        }
+        return;
+    }
+    let Some(text) = value.as_str().map(str::trim) else { return };
+    let digits = text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let rest = &text[digits..];
+    // "07:00" is a time and "2024 report" a name.
+    if (1..=2).contains(&digits) && !text.starts_with('0') && rest.starts_with([':', '.', ')', '-', ' '])
+        && !rest[1..].starts_with(|c: char| c.is_ascii_digit())
+        && let Ok(number) = text[..digits].parse()
+    {
+        add(number, rest.trim_start_matches([':', '.', ')', '-', ' ']));
     }
 }
 
@@ -930,6 +967,11 @@ mod tests {
         assert_eq!((fenced.todo, fenced.finished), (None, vec![2]));
         let lines = extract_checklist("{\"todo\":[\"a\",\"b\"]}\n{\"tool\":\"done\",\"args\":{\"summary\":\"x\",\"finished\":[1]}}");
         assert_eq!((lines.todo.map(|t| t.len()), lines.finished), (Some(2), vec![1]));
+        let facts = extract_checklist(r#"{"finished":["1: 07:00, $35","2. Reef, $72",{"3":"a.example/x"},{"part":4,"fact":"ok"},"07:00","2024 report",5]}"#);
+        assert_eq!(facts.finished, vec![1, 2, 3, 4, 5]);
+        let found: Vec<&str> = facts.facts.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(found, ["07:00, $35", "Reef, $72", "a.example/x", "ok"]);
+        assert_eq!(extract_checklist(r#"{"finished":{"2":"$72"}}"#).facts, vec![(2, "$72".to_string())]);
         for bad in [r#"{"todo":"later","finished":{"a":1},"done":"x"}"#, r#"{"todo":[],"finished":[-1,1.5]}"#, r#"{"todo":["a""#, "no json"] {
             assert_eq!(extract_checklist(bad), ChecklistUpdate::default(), "{bad}");
         }
