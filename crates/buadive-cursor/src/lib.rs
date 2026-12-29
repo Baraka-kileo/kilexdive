@@ -48,7 +48,7 @@ pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,
 };
 pub use notes::{clear_notes, show_notes, wait_for_note_click, Note, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
-pub use overlay::{pointer_position, CursorAnimator, CursorState, Shape};
+pub use overlay::{pointer_position, show_pointer_sample, CursorAnimator, CursorState, Shape};
 mod recycle;
 pub use recycle::recycle_files;
 pub use record::{record_layer, record_layer_gone};

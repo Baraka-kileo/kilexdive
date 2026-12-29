@@ -63,13 +63,14 @@ async fn empty_plan_waits_for_the_rest_of_the_sentence() {
             stream.get_mut().write_all(response.as_bytes()).await.unwrap();
             if n == 0 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                hub.send(SteerEvent::voice_final("Check the second item", 4).in_session(1).in_utterance(1));
+                hub.send(SteerEvent::voice_final("Check the second item and the third", 7).in_session(1).in_utterance(1));
             }
         }
     };
     // An invalid window keeps the test from reading the real desktop.
     let run = harness.run_with_events(
-        SteerEvent::voice_partial("Check the", "Check the", 2).in_session(1).in_utterance(1),
+        // "Check the" alone is no longer sent: it has no finished part.
+        SteerEvent::voice_partial("Check the second item and", "Check the second item and", 5).in_session(1).in_utterance(1),
         cfg, Some(-1), None, &mut rx,
     );
     let result = timeout(Duration::from_secs(15), async {

@@ -161,7 +161,7 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
 /// Takes over the colour, text size and voice speed from the settings.
 pub fn apply_look(cfg: &AppConfig) {
     buadive_cursor::style::set_look(&cfg.accent, cfg.large_answers);
-    buadive_cursor::style::set_pointer_size(cfg.pointer_size);
+    buadive_cursor::style::set_pointer_look(cfg.pointer_size, cfg.pointer_shape, cfg.click_effect);
     buadive_voice::set_speaking_rate(cfg.voice.speaking_rate);
     let folder = crate::install::natural_voice_folder().filter(|_| !cfg.voice.natural_voice.is_empty());
     buadive_voice::set_natural_voice(folder.map(|folder| buadive_voice::NaturalSetup {

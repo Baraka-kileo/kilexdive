@@ -1,5 +1,5 @@
 //! The colour and text size of everything drawn on the screen, as chosen in Settings.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 type Rgb = (u8, u8, u8);
 
@@ -21,7 +21,52 @@ pub static ACCENTS: [Accent; 5] = [
 
 static CHOSEN: AtomicUsize = AtomicUsize::new(0);
 static LARGE: AtomicBool = AtomicBool::new(false);
-static POINTER: AtomicUsize = AtomicUsize::new(1);
+/// Size, shape and click effect of the pointer, as numbers from the settings.
+static POINTER: [AtomicU8; 3] = [AtomicU8::new(1), AtomicU8::new(0), AtomicU8::new(0)];
+
+/// The choices in Settings. The place in each list is the number that is saved.
+pub static POINTER_SIZES: [&str; 4] = ["Small", "Normal", "Large", "Huge"];
+pub static POINTER_SHAPES: [&str; 4] = ["Arrow", "Dot", "Ring", "Pen"];
+pub static CLICK_EFFECTS: [&str; 4] = ["Ripple", "Ring", "Spark", "None"];
+
+/// How the pointer looks while it points and clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Arrow,
+    Dot,
+    Ring,
+    Pen,
+}
+
+/// What a click looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Ripple,
+    Ring,
+    Spark,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PointerLook {
+    pub scale: f32,
+    pub form: Form,
+    pub effect: Effect,
+    /// Which of `ACCENTS`.
+    pub color: usize,
+}
+
+impl PointerLook {
+    /// Unknown numbers give the normal size, the arrow and the ripple.
+    fn of(size: u8, shape: u8, effect: u8, color: usize) -> Self {
+        Self {
+            scale: [0.6, 0.85, 1.3, 1.9].get(usize::from(size)).copied().unwrap_or(0.85),
+            form: [Form::Arrow, Form::Dot, Form::Ring, Form::Pen].get(usize::from(shape)).copied().unwrap_or(Form::Arrow),
+            effect: [Effect::Ripple, Effect::Ring, Effect::Spark, Effect::None].get(usize::from(effect)).copied().unwrap_or(Effect::Ripple),
+            color,
+        }
+    }
+}
 
 /// Which of `ACCENTS` has this name. Pink if none has.
 pub fn accent_index(name: &str) -> usize {
@@ -34,13 +79,16 @@ pub fn set_look(accent: &str, large_text: bool) {
     LARGE.store(large_text, Ordering::Relaxed);
 }
 
-/// 0 small, 1 normal, 2 large. Used from the next frame on.
-pub fn set_pointer_size(size: u8) {
-    POINTER.store(usize::from(size.min(2)), Ordering::Relaxed);
+/// Places in `POINTER_SIZES`, `POINTER_SHAPES` and `CLICK_EFFECTS`. Used from the next frame on.
+pub fn set_pointer_look(size: u8, shape: u8, effect: u8) {
+    for (saved, new) in POINTER.iter().zip([size, shape, effect]) {
+        saved.store(new, Ordering::Relaxed);
+    }
 }
 
-pub(crate) fn pointer_scale() -> f32 {
-    [0.75, 1., 1.6][POINTER.load(Ordering::Relaxed)]
+pub(crate) fn pointer_look() -> PointerLook {
+    let [size, shape, effect] = POINTER.each_ref().map(|v| v.load(Ordering::Relaxed));
+    PointerLook::of(size, shape, effect, CHOSEN.load(Ordering::Relaxed))
 }
 
 pub fn accent() -> &'static Accent {
@@ -60,4 +108,13 @@ pub(crate) fn text_scale() -> f32 {
 #[test]
 fn an_unknown_colour_is_pink() {
     assert_eq!((accent_index("green"), accent_index("Pink"), accent_index("mauve")), (3, 0, 0));
+}
+
+#[test]
+fn pointer_sizes_grow_and_unknown_numbers_fall_back() {
+    let scale = |size| PointerLook::of(size, 0, 0, 0).scale;
+    assert!(scale(0) < scale(1) && scale(1) < scale(2) && scale(2) < scale(3));
+    assert_eq!(PointerLook::of(99, 99, 99, 0), PointerLook::of(1, 0, 0, 0));
+    let last = PointerLook::of(3, 3, 3, 0);
+    assert_eq!((last.form, last.effect), (Form::Pen, Effect::None));
 }

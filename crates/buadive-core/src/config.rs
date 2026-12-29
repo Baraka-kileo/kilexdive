@@ -577,9 +577,15 @@ pub struct AppConfig {
     /// Bigger letters in answers on the screen
     #[serde(default)]
     pub large_answers: bool,
-    /// How big the pointer is: 0 small, 1 normal, 2 large
+    /// How big the pointer is: 0 small, 1 normal, 2 large, 3 huge
     #[serde(default = "default_pointer_size")]
     pub pointer_size: u8,
+    /// 0 arrow, 1 dot, 2 ring, 3 pen
+    #[serde(default)]
+    pub pointer_shape: u8,
+    /// What a click looks like: 0 ripple, 1 ring, 2 spark, 3 nothing
+    #[serde(default)]
+    pub click_effect: u8,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -627,6 +633,8 @@ impl Default for AppConfig {
             accent: default_accent(),
             large_answers: false,
             pointer_size: default_pointer_size(),
+            pointer_shape: 0,
+            click_effect: 0,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -892,6 +900,7 @@ mod tests {
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
         assert!(fields.remove("pointer_size").is_some());
+        assert!(fields.remove("pointer_shape").is_some() && fields.remove("click_effect").is_some());
         assert!(fields["voice"].as_object_mut().unwrap().remove("speaking_rate").is_some());
         assert!(fields["voice"].as_object_mut().unwrap().remove("natural_voice").is_some());
         // The old notch had a style of its own, which is gone.
@@ -900,6 +909,7 @@ mod tests {
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.hide_notch);
         assert!(cfg.answers_on_screen);
+        assert_eq!((cfg.pointer_shape, cfg.click_effect), (0, 0));
         assert!(cfg.pointer_size == 1 && cfg.accent == "Pink" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);

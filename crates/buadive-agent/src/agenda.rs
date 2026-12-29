@@ -256,6 +256,126 @@ pub(crate) fn actions_named(s: &str) -> Option<usize> {
     text.is_ascii().then(|| spoken_words(&text).iter().filter(|w| is_action(w)).count())
 }
 
+/// Words in front of an instruction that ask for nothing themselves.
+const REQUEST_LEADS: &[&str] = &[
+    "okay", "ok", "alright", "please", "uh", "um", "umm", "hmm", "so", "well", "bro", "yeah", "yes", "hey", "no",
+    "actually", "now", "first", "then", "and", "also", "just", "can you", "could you", "will you", "would you",
+    "i want you to", "i need you to", "i want to", "help me", "let's", "go ahead",
+];
+
+/// What follows these is the user's own text, so only another instruction shows that it has ended.
+const TAKES_TEXT: &[&str] = &[
+    "tell", "say", "type", "write", "send", "reply", "message", "text", "email", "post", "remind", "translate", "tuma",
+    "andika", "tafsiri",
+];
+
+/// One part of a sentence, from its verb on: "so can you open Spotify" gives "open spotify".
+fn from_its_verb(clause: &str) -> &str {
+    let acts = |text: &str| spoken_words(text).first().is_some_and(|w| is_action(w));
+    // After a colon comes what is really asked, as in the mark before a correction.
+    let clause = without_leads(clause.rsplit(": ").next().unwrap_or(clause), REQUEST_LEADS);
+    if acts(clause) {
+        return clause;
+    }
+    ["can you ", "could you ", "please ", "want you to ", "need you to "]
+        .iter()
+        .filter_map(|lead| clause.rfind(lead).map(|at| without_leads(&clause[at + lead.len()..], REQUEST_LEADS)))
+        .find(|rest| acts(rest))
+        .unwrap_or(clause)
+}
+
+/// "What does this mean", "explain to me", "show me how": only the whole sentence can be answered.
+fn wants_an_answer(clause: &str) -> bool {
+    let words = spoken_words(clause);
+    let first = words.first().map_or("", String::as_str);
+    matches!(first, "is" | "are" | "am" | "was" | "were" | "do" | "does" | "did" | "should")
+        || after_word(clause, "tell me").is_some()
+        || words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "what" | "what's" | "whats" | "who" | "who's" | "whose" | "when" | "where" | "where's" | "which" | "why"
+                    | "how" | "how's" | "explain" | "describe" | "teach" | "compare" | "summarize" | "summarise" | "nini"
+                    | "nani" | "gani" | "wapi" | "vipi" | "kwanini" | "eleza" | "nieleze" | "niambie"
+            )
+        })
+}
+
+/// Small words that are not yet the thing an instruction is about.
+fn is_small(word: &str) -> bool {
+    matches!(
+        word,
+        "me" | "us" | "a" | "an" | "the" | "my" | "your" | "to" | "for" | "with" | "at" | "on" | "in" | "off" | "out"
+            | "please" | "just"
+    )
+}
+
+/// Whether nothing the user says next is needed to do this part. `goes_on`: they already began the next one.
+/// `then_acts`: that next one is an instruction too.
+fn is_finished_part(clause: &str, goes_on: bool, then_acts: bool) -> bool {
+    let words = spoken_words(clause);
+    let Some(verb) = words.first().map(String::as_str).filter(|w| is_action(w)) else { return false };
+    if unfinished_request(clause) || (TAKES_TEXT.contains(&verb) && !then_acts) {
+        return false;
+    }
+    let last = words[words.len() - 1].as_str();
+    if words.len() == 1 {
+        return goes_on
+            && matches!(verb, "stop" | "pause" | "resume" | "mute" | "refresh" | "reload" | "undo" | "redo" | "save" | "skip");
+    }
+    let cut_off = match last {
+        "this" | "that" | "these" | "those" => !goes_on,
+        "up" => verb != "scroll",
+        "is" | "am" | "are" | "was" | "were" | "will" | "i" | "i'm" | "he" | "she" | "we" | "they" | "you" | "but" | "so"
+        | "umm" | "hmm" | "er" | "erm" | "from" | "about" | "into" | "than" | "very" | "some" | "any" | "first"
+        | "second" | "third" | "next" | "new" | "other" | "na" | "kwa" | "ya" | "wa" | "la" | "za" | "cha" | "katika" => true,
+        _ => false,
+    };
+    !cut_off && words[1..].iter().any(|w| !is_small(w))
+}
+
+/// The instructions in half a sentence that can be done before the user has finished it. In doubt a
+/// part is left out, and then the end of the sentence decides. So is a language the verbs here do not cover.
+pub(crate) fn finished_requests(s: &str) -> Vec<String> {
+    let text = to_matchable(s).replace(['?', '!'], ".").replace(" halafu", " then").replace(" kisha", " then");
+    let goes_on = matches!(text.split_whitespace().next_back(), Some("and" | "then"));
+    let text = format!("{text} ");
+    let parts: Vec<&str> = crate::commands::clauses(&text).into_iter().map(from_its_verb).collect();
+    let acts = |part: &&str| spoken_words(part).first().is_some_and(|w| is_action(w));
+    let mut found = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        // "How do I open the settings and click it": what follows belongs to the question.
+        if wants_an_answer(part) {
+            break;
+        }
+        let next = parts.get(at + 1);
+        if is_finished_part(part, goes_on || next.is_some(), next.is_some_and(acts)) {
+            found.push((*part).to_owned());
+        }
+    }
+    found
+}
+
+/// Whether these instructions are done once something was opened: "open youtube", not "open the mail from Ana".
+pub(crate) fn only_opens(requests: &[String]) -> bool {
+    !requests.is_empty()
+        && requests.iter().all(|r| {
+            r.split_whitespace().count() <= 3 && ["open", "launch", "fungua"].iter().any(|verb| after_word(r, verb).is_some())
+        })
+}
+
+/// After a pause the user goes on with the question they asked. The answer to its first half is then
+/// out of date. An instruction is no part of a question, and "okay" or "thank you" adds nothing.
+pub(crate) fn goes_on_asking(active: &SteerEvent, ev: &SteerEvent) -> bool {
+    let asked = to_matchable(&active.text).replace(['?', '!'], ".");
+    ev.is_user_intent()
+        && !same_sentence(active, ev)
+        && crate::commands::clauses(&asked).into_iter().any(|part| wants_an_answer(from_its_verb(part)))
+        && !is_noise(&active.text, ev)
+        && !is_continue(&ev.text)
+        && !matches!(clean(&ev.text).as_str(), "yes" | "yeah" | "no" | "okay" | "ok")
+        && finished_requests(&ev.text).is_empty()
+}
+
 /// The request was cut off right where its object comes: "can you open".
 pub(crate) fn ends_in_action(s: &str) -> bool {
     unfinished_request(s) || spoken_words(&to_matchable(s)).iter().rev().take(2).any(|w| is_action(w))
@@ -1053,6 +1173,53 @@ mod tests {
         }
         assert!(!is_noise("open the chat and reply", &voice(2, "Thank you.")));
         assert!(!is_noise("draw a house", &SteerEvent::text_final("thanks", 1)));
+    }
+
+    #[test]
+    fn half_a_sentence_counts_only_what_can_be_done_already() {
+        for (said, count) in [
+            ("open", 0),
+            ("open youtube and", 1),
+            ("open youtube and play", 1),
+            ("open youtube and play the", 1),
+            ("open youtube and play despacito", 2),
+            ("what does this", 0),
+            ("explain to me this", 0),
+            ("how do I open the settings and click the button", 0),
+            ("umm so", 0),
+            ("tell Ana that I am", 0),
+            ("tell Ana that I am late and I will", 0),
+            ("tell Ana that I am late and open the calculator", 2),
+            ("find me a ferry to", 0),
+            ("Find me a ferry to Zanzibar and I'll tell Anna", 1),
+            ("my name is Ana, can you open Spotify and", 1),
+            ("Okay so my name is Ana can you open Spotify", 1),
+            ("click this", 0),
+            ("click this and", 1),
+            ("pause and open Spotify", 2),
+            ("fungua youtube na", 0),
+            ("fungua youtube halafu", 1),
+            ("open youtube. Correction (newer words win): actually open Spotify", 2),
+        ] {
+            assert_eq!(finished_requests(said).len(), count, "{said}");
+        }
+        assert!(finished_requests("open youtube and")[0].starts_with("open youtube"));
+        assert!(only_opens(&finished_requests("open youtube and play")));
+        assert!(!only_opens(&finished_requests("open youtube and play despacito")));
+        assert!(!only_opens(&finished_requests("what does this")));
+    }
+
+    #[test]
+    fn more_words_after_a_pause_continue_the_question() {
+        let asked = voice(1, "What does this button do");
+        for said in ["and why is it red", "in the second window", "when I press it"] {
+            assert!(goes_on_asking(&asked, &voice(2, said)), "{said}");
+        }
+        for said in ["um", "thank you", "okay", "click the second one"] {
+            assert!(!goes_on_asking(&asked, &voice(2, said)), "{said}");
+        }
+        assert!(!goes_on_asking(&asked, &voice(1, "What does this button do here")), "the same sentence");
+        assert!(!goes_on_asking(&voice(1, "open the calculator"), &voice(2, "and the red one")));
     }
 
     #[test]

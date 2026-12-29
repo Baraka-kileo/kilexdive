@@ -2667,6 +2667,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .build(k),
     ));
 
+    // A number from a newer version shows as the usual choice.
+    let known = |saved: u8, usual: usize| if saved < 4 { usize::from(saved) } else { usual };
     let look_card = section_card(
         "Look and voice",
         col()
@@ -2711,6 +2713,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .on_pick(|s: &mut CompanionState, idx: usize, _| {
                         s.cfg_snapshot.accent = buadive_cursor::style::ACCENTS[idx].name.into();
                         s.commit_config(true);
+                        buadive_cursor::show_pointer_sample();
                     })
                     .build(k),
             ))
@@ -2760,14 +2763,47 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ))
             .child(choice_row(
                 "Pointer size", "How big the pointer is.",
-                SegmentedControl::new(&["Small", "Normal", "Large"], Some(usize::from(s.cfg_snapshot.pointer_size.min(2))))
+                SegmentedControl::new(&buadive_cursor::style::POINTER_SIZES, Some(known(s.cfg_snapshot.pointer_size, 1)))
                     .key("seg-pointer-size")
                     .fit()
                     .on_pick(|s: &mut CompanionState, idx: usize, _| {
                         s.cfg_snapshot.pointer_size = idx as u8;
                         s.commit_config(true);
+                        buadive_cursor::show_pointer_sample();
                     })
                     .build(k),
+            ))
+            .child(choice_row(
+                "Pointer shape", "What it looks like when it points.",
+                SegmentedControl::new(&buadive_cursor::style::POINTER_SHAPES, Some(known(s.cfg_snapshot.pointer_shape, 0)))
+                    .key("seg-pointer-shape")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.pointer_shape = idx as u8;
+                        s.commit_config(true);
+                        buadive_cursor::show_pointer_sample();
+                    })
+                    .build(k),
+            ))
+            .child(choice_row(
+                "Click effect", "What you see when it clicks.",
+                SegmentedControl::new(&buadive_cursor::style::CLICK_EFFECTS, Some(known(s.cfg_snapshot.click_effect, 0)))
+                    .key("seg-click-effect")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.click_effect = idx as u8;
+                        s.commit_config(true);
+                        buadive_cursor::show_pointer_sample();
+                    })
+                    .build(k),
+            ))
+            .child(row().w_full().child(
+                Button::new("Try it")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|_: &mut CompanionState| buadive_cursor::show_pointer_sample())
+                    .build(k)
+                    .key("btn-pointer-sample"),
             ))
             .child(toggle_row(
                 "Hide the notch",

@@ -667,6 +667,10 @@ impl AgentHarness {
         let mut committed_prefix = resumed_goal.clone().unwrap_or_default();
         // The unfinished sentence we already waited for, so each one is held only once.
         let mut held_for = String::new();
+        // How many parts of the sentence being spoken need no request any more.
+        let mut answered = 0usize;
+        // The user went on with their question, so the answer to its first half must go.
+        let mut question_goes_on = false;
 
         let account = cfg.account_id(&cfg.provider);
         let providers = self.providers.for_account(account);
@@ -958,6 +962,8 @@ impl AgentHarness {
                     }
                 }
                 plan_log = PlanLog::default();
+                answered = 0;
+                question_goes_on = false;
                 pending_images.clear();
                 verification_frame = false;
                 parse_failures = 0;
@@ -1738,6 +1744,7 @@ impl AgentHarness {
                             task_record.record_effect(step, tool, &action.summary, VerificationState::Executed);
                             plan_log.worked(&input.text, tool);
                             ran_locally.push((tool, args.clone()));
+                            answered += 1;
                             {
                                 let mut st = self.live_status.write();
                                 st.tool_text = action.summary.clone();
@@ -1823,6 +1830,62 @@ impl AgentHarness {
 
             if last_snap.is_none() && pinned_hwnd.is_none() {
                 last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+            }
+
+            // Half a sentence is worth a request only once it has a new part that can be done already. Each
+            // new word goes back to the instant commands above, and the end of the sentence lets it through.
+            if asks_too_early(&input, answered) {
+                {
+                    let mut st = self.live_status.write();
+                    st.activity = Activity::Watching;
+                    st.status_text = "Go on…".into();
+                    st.draft_text.clear();
+                }
+                let silent = tokio::time::Instant::now() + UNFINISHED_HOLD;
+                // The screen may change while they speak. Looking now costs no time at the end.
+                let look = self.executor.uia.snapshot_foreground(90);
+                tokio::pin!(look);
+                let mut looking = pinned_hwnd.is_none();
+                loop {
+                    // The ending can get lost, for example when another voice was heard.
+                    if self.hub.has_ended(&input) || tokio::time::Instant::now() >= silent {
+                        input.is_final = true;
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => break,
+                        Some(ev) = next_user_intent(steer_rx) => {
+                            if self.set_aside(&input, &task_record, &ev) { continue; }
+                            transition = agenda::route(&input, &ev);
+                            if transition.is_none() {
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
+                                task_record.note_goal(&input);
+                            }
+                            break;
+                        }
+                        seen = &mut look, if looking => {
+                            looking = false;
+                            if let Ok(snap) = seen {
+                                last_snap = Some(snap);
+                                exec_gate.note_dom_refreshed();
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                    }
+                }
+                // Waiting is no step of the job.
+                round -= 1;
+                steps_taken -= 1;
+                continue 'planning;
+            }
+            // This request covers all of it, so a next sentence has to bring something new.
+            if input.is_final {
+                answered = answered.max(agenda::finished_requests(&input.text).len());
+            }
+            if std::mem::take(&mut question_goes_on) {
+                buadive_cursor::clear_notes();
+                recovery_note = "The user went on with their question. Notes written for its first half were removed. Give one answer to the whole question.".into();
             }
 
             // Near-instant local Google Tic-Tac-Toe player (0 LLM calls per move, ~2s full game!)
@@ -2606,7 +2669,8 @@ impl AgentHarness {
                                         providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                question_goes_on |= agenda::goes_on_asking(&input, &ev);
+                                plan_revised |= question_goes_on || agenda::revises_plan(&planned_for, &ev);
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                 interrupted_by_steer = Some(input.clone());
                                 // Streamed actions already ran, so keep this turn and its reports.
@@ -3121,6 +3185,8 @@ impl AgentHarness {
                         "No action yet", thought.unwrap_or_default()).with_duration(resp.elapsed_ms));
                     if planned_for.is_final {
                         plan_log.planned_nothing(&planned_for.text);
+                    } else {
+                        answered = answered.max(agenda::finished_requests(&planned_for.text).len());
                     }
                     if !continuous_mode && input.is_final && plan_log.is_finished(&input.text, &task_record) {
                         final_success = true;
@@ -3189,12 +3255,20 @@ impl AgentHarness {
                                 if goes_on { "Did the part that was ready" } else { "Waited for the whole sentence" },
                                 format!("ready: {} | held: {}", tools(&steps[..ready]), tools(&steps[ready..]))));
                             if !goes_on {
+                                answered = answered.max(agenda::finished_requests(&planned_for.text).len());
                                 recovery_note = "Your last plan was made before the user finished speaking and did not run. Plan again for the full goal.".into();
                                 continue;
                             }
                             // The rest is planned again with the words that came since.
                             steps.truncate(ready);
                             recovery_note = "The user went on speaking, so only the steps in LAST RESULT ran. Plan what is left of the full goal.".into();
+                        }
+                    }
+                    // "Open YouTube and..." needs no second look before the next part is clear.
+                    if !planned_for.is_final {
+                        let asked = agenda::finished_requests(&planned_for.text);
+                        if agenda::only_opens(&asked) {
+                            answered = answered.max(asked.len());
                         }
                     }
                     // One step for a whole list becomes the steps for each entry.
@@ -3506,7 +3580,8 @@ impl AgentHarness {
                                     transition = Some(change);
                                     continue 'planning;
                                 }
-                                plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                question_goes_on |= agenda::goes_on_asking(&input, &ev);
+                                plan_revised |= question_goes_on || agenda::revises_plan(&planned_for, &ev);
                                 self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                 interrupted_by_steer = Some(input.clone());
                             }
@@ -3903,7 +3978,8 @@ impl AgentHarness {
                                         }
                                         // Additive mid-sentence continuation while an action runs: record it
                                         // without dropping the in-flight tool, then stop after this step if needed.
-                                        plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                        question_goes_on |= agenda::goes_on_asking(&input, &ev);
+                                        plan_revised |= question_goes_on || agenda::revises_plan(&planned_for, &ev);
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes, &mut task_record);
                                         interrupted_by_steer = Some(input.clone());
                                     }
@@ -4987,6 +5063,31 @@ fn should_hold(input: &SteerEvent, held_for: &str, launch_ready: bool) -> bool {
     }
     input.text != held_for
         && (agenda::missing_object(&input.text) || (!launch_ready && agenda::unfinished_request(&input.text)))
+}
+
+/// Whether the AI could do nothing yet with what was said so far. `answered` parts of it are done, or gave
+/// no plan. Finished speech and typed text always go at once.
+fn asks_too_early(input: &SteerEvent, answered: usize) -> bool {
+    input.source == SteerSource::VoicePartial
+        && !input.is_final
+        && agenda::finished_requests(&input.text).len() <= answered
+}
+
+#[test]
+fn half_a_sentence_is_sent_only_with_a_new_finished_part() {
+    let part = |text: &str| SteerEvent::voice_partial(text, text, 3);
+    for text in ["open", "what does this", "explain to me this", "umm so", "tell Ana that I am"] {
+        assert!(asks_too_early(&part(text), 0), "{text}");
+        assert!(!asks_too_early(&SteerEvent::voice_final(text, 3), 0), "{text}");
+        assert!(!asks_too_early(&SteerEvent::voice_final(text, 3), 5), "{text}");
+        let mut ended = part(text);
+        ended.is_final = true;
+        assert!(!asks_too_early(&ended, 5), "{text}");
+    }
+    assert!(!asks_too_early(&part("open youtube and"), 0));
+    assert!(asks_too_early(&part("open youtube and play"), 1), "nothing new to do");
+    assert!(!asks_too_early(&part("open youtube and play despacito"), 1), "the second part is finished");
+    assert!(!asks_too_early(&SteerEvent::text_partial("open", "open", 1), 0));
 }
 
 /// `early_launch` matches the start of the text, which is the outdated part after a correction.

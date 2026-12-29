@@ -1,6 +1,7 @@
 //! The pink pointer. It comes out of the notch when a job starts, stays for the whole job, changes
 //! shape with what it does, and goes back when the job ends. What it is doing is said in the notch.
 use crate::panel::{active_monitor, escape_down, pump_messages, unit_at, Panel};
+use crate::style::{pointer_look, Effect, Form, PointerLook};
 use anyhow::Result;
 use buadive_core::SteeringHub;
 use parking_lot::Mutex;
@@ -12,8 +13,14 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pi
 /// Pointer size compared with the drawing.
 const SIZE: f32 = 1.2;
 const TRAIL: usize = 7;
-/// Pause at the end of a job before the pointer goes back to the notch.
-const LINGER: Duration = Duration::from_millis(420);
+/// Rest at the end of a job before the pointer goes back to the notch. A new job goes on from there.
+const LINGER: Duration = Duration::from_secs(4);
+/// The rest begins at full strength, then dims to this.
+const FULL: Duration = Duration::from_millis(600);
+const DIMMED: f32 = 0.7;
+/// How often it is put back on top of menus while it is seen.
+const RAISE: Duration = Duration::from_millis(500);
+const EFFECT: Duration = Duration::from_millis(340);
 const FRAME: Duration = Duration::from_millis(14);
 
 #[derive(Debug, Clone)]
@@ -50,6 +57,8 @@ enum CursorCmd {
     Outline { rect: (i32, i32, i32, i32), crop: bool },
     /// Carries the last cropped picture to a place.
     Carry(i32, i32),
+    /// Shows the chosen look around this place.
+    Sample(i32, i32),
     Hide,
     Shutdown,
 }
@@ -72,6 +81,15 @@ pub(crate) fn pen_at(x: i32, y: i32) {
 pub(crate) fn pen_done() {
     if let Some(tx) = PEN.lock().as_ref() {
         let _ = tx.send(CursorCmd::PenDone);
+    }
+}
+
+/// Shows the chosen look: a short glide and two clicks near the middle of the screen in use, about
+/// 1.6 seconds. Nothing is really clicked. Does nothing while a job is running.
+pub fn show_pointer_sample() {
+    let (left, top, right, bottom) = active_monitor();
+    if let Some(tx) = PEN.lock().as_ref() {
+        let _ = tx.send(CursorCmd::Sample((left + right) / 2, (top + bottom) / 2));
     }
 }
 
@@ -222,6 +240,9 @@ struct Pointer {
     /// When to go back to the notch, once nothing is happening.
     leave: Option<Instant>,
     leaving: bool,
+    /// Showing the chosen look, and the click still to come.
+    sample: bool,
+    second: Option<(Instant, (f32, f32))>,
     frame: Instant,
 }
 
@@ -229,7 +250,7 @@ impl Pointer {
     fn new() -> Self {
         let now = Instant::now();
         Self { at: (0., 0.), motion: None, shape: Shape::Arrow, shaped: now, speed: (0., 0.), trail: VecDeque::new(),
-            press: 1., pressed: None, ring: None, opacity: 0., working: false, leave: None, leaving: false, frame: now }
+            press: 1., pressed: None, ring: None, opacity: 0., working: false, leave: None, leaving: false, sample: false, second: None, frame: now }
     }
 
     fn away(&self) -> bool {
@@ -249,9 +270,58 @@ impl Pointer {
             self.trail.clear();
             self.frame = now;
         }
-        self.leaving = false;
+        (self.leaving, self.sample, self.second) = (false, false, None);
         self.leave = (!self.working).then(|| now + Duration::from_secs_f32(ms / 1000.) + LINGER);
         self.motion = Some(Motion { start: now, from: self.at, to, ms, line, ripple });
+    }
+
+    /// A job starts. The pointer comes out beside the notch, or goes on from where it rests.
+    fn begin(&mut self) {
+        (self.working, self.leave, self.sample, self.second) = (true, None, false, None);
+        if self.leaving {
+            (self.leaving, self.motion) = (false, None);
+        }
+        if self.away() {
+            let (x, y) = home();
+            let unit = unit_at(x as i32, y as i32);
+            self.go((x + 244. * unit, y - 8. * unit), 200., false, false);
+        }
+    }
+
+    /// The job was stopped: back to the notch at once.
+    fn stop(&mut self, now: Instant) {
+        (self.working, self.sample, self.second) = (false, false, None);
+        if self.opacity <= 0. {
+            (self.motion, self.leave) = (None, None);
+        } else if !self.leaving {
+            self.leave = Some(now);
+        }
+    }
+
+    fn show_sample(&mut self, middle: (f32, f32), unit: f32, now: Instant) {
+        let near = |x: f32, y: f32| (middle.0 + x * unit, middle.1 + y * unit);
+        let start = if self.away() { near(-120., 50.) } else { self.at };
+        self.change(Shape::Arrow);
+        self.go(middle, 380., false, true);
+        self.at = start;
+        if let Some(motion) = &mut self.motion {
+            motion.from = start;
+        }
+        self.sample = true;
+        self.second = Some((now + Duration::from_millis(680), near(80., 30.)));
+        self.leave = Some(now + Duration::from_millis(1230));
+    }
+
+    /// How strongly it is drawn: a little less while it rests after a job.
+    fn strength(&self, now: Instant) -> f32 {
+        let resting = !self.working && !self.sample && self.motion.is_none()
+            && self.leave.is_some_and(|at| at.saturating_duration_since(now) < LINGER - FULL);
+        if resting { DIMMED } else { 1. }
+    }
+
+    /// Whether it is time to move on by itself.
+    fn due(&self, now: Instant) -> bool {
+        self.leave.is_some_and(|at| now >= at) || self.second.is_some_and(|(at, _)| now >= at)
     }
 
     fn step(&mut self, now: Instant) {
@@ -259,6 +329,11 @@ impl Pointer {
         self.frame = now;
         if self.away() && self.leave.is_none() {
             return;
+        }
+        if let Some((_, to)) = self.second.take_if(|(at, _)| now >= *at) {
+            let leave = self.leave;
+            self.go(to, 180., false, true);
+            (self.sample, self.leave) = (true, leave);
         }
         if self.leave.is_some_and(|at| now >= at) {
             self.leave = None;
@@ -282,7 +357,16 @@ impl Pointer {
             }
         }
         let gone = self.leaving && self.motion.is_none();
-        self.opacity = if gone { self.opacity - dt / 160. } else { self.opacity + dt / 90. }.clamp(0., 1.);
+        let strength = self.strength(now);
+        self.opacity = if gone {
+            (self.opacity - dt / 160.).max(0.)
+        } else if self.leaving {
+            self.opacity
+        } else if self.opacity > strength {
+            (self.opacity - dt / 1200.).max(strength)
+        } else {
+            (self.opacity + dt / 90.).min(strength)
+        };
         if gone && self.opacity <= 0. {
             self.leaving = false;
         }
@@ -303,16 +387,16 @@ impl Pointer {
         if (target - self.press).abs() < 0.004 {
             self.press = target;
         }
-        if self.ring.is_some_and(|(at, _)| now.saturating_duration_since(at) > Duration::from_millis(360)) {
+        if self.ring.is_some_and(|(at, _)| now.saturating_duration_since(at) > EFFECT) {
             self.ring = None;
         }
     }
 
     /// Whether the next frame would look the same.
-    fn still(&self) -> bool {
+    fn still(&self, now: Instant) -> bool {
         self.motion.is_none() && self.speed == (0., 0.) && self.ring.is_none() && self.pressed.is_none()
             && self.shape != Shape::Ring && self.shaped.elapsed() > Duration::from_millis(240)
-            && self.trail.iter().all(|p| *p == self.at) && matches!(self.opacity, 0. | 1.) && !self.leaving
+            && self.trail.iter().all(|p| *p == self.at) && (self.opacity == 0. || self.opacity == self.strength(now)) && !self.leaving
             && (self.press == 1. || (self.shape == Shape::Hand && self.press == 0.9))
     }
 }
@@ -423,17 +507,49 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
     let (mut visible, mut outlined) = (false, false);
     let mut next = Instant::now();
     let mut pending: Option<(f32, f32)> = None;
+    let (mut raised, mut drawn, mut epoch) = (next, pointer_look(), hub.cancel_epoch());
     'worker: loop {
         pump_messages();
-        let idle = p.away() && p.leave.is_none() || p.still() && p.leave.is_none();
-        let timeout = if idle && outline.is_none() && flight.is_none() { Duration::from_millis(100) } else { next.saturating_duration_since(Instant::now()) };
-        match rx.recv_timeout(timeout) {
+        let now = Instant::now();
+        let idle = p.away() && p.leave.is_none() || p.still(now) && !p.sample;
+        let timeout = if !idle || pending.is_some() || outline.is_some() || flight.is_some() || outlined || visible == p.away() {
+            next.saturating_duration_since(now)
+        } else if visible {
+            let rest = p.leave.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
+            rest.min(Duration::from_millis(100))
+        } else {
+            // A command wakes it at once. This is only for messages from the system.
+            Duration::from_millis(250)
+        };
+        let received = rx.recv_timeout(timeout);
+        if visible && !p.leaving && is_escape_pressed() {
+            if p.working || p.motion.is_some() && !p.sample { hub.request_cancel(); } else { p.stop(Instant::now()); }
+        }
+        // Before the commands, so that a job started right after a stop keeps its pointer.
+        if epoch != hub.cancel_epoch() {
+            epoch = hub.cancel_epoch();
+            p.stop(Instant::now());
+            (pending, outline, flight) = (None, None, None);
+        }
+        match received {
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
             Ok(first) => {
                 for command in std::iter::once(first).chain(rx.try_iter().take(256)) {
+                    // What a stopped job still sends must not bring the pointer back.
+                    let kept = matches!(command, CursorCmd::Shutdown | CursorCmd::Hide | CursorCmd::Working(false) | CursorCmd::Sample(..));
+                    if !kept && hub.is_cancelled() {
+                        continue;
+                    }
                     match command {
                         CursorCmd::Shutdown => break 'worker,
+                        CursorCmd::Sample(x, y) => {
+                            let free = p.motion.is_none() || p.sample || p.leaving;
+                            if !p.working && free && pending.is_none() && outline.is_none() && flight.is_none() {
+                                p.show_sample((x as f32, y as f32), unit_at(x, y), Instant::now());
+                            }
+                        }
                         CursorCmd::Hide => {
+                            (p.leaving, p.leave, p.sample, p.second) = (false, None, false, None);
                             (p.motion, p.opacity, p.ring, pending, outline) = (None, 0., None, None, None);
                         }
                         CursorCmd::GlideTo { to, ms, ripple } => {
@@ -448,16 +564,18 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
                         }
                         CursorCmd::PenDone => {
                             p.change(Shape::Arrow);
-                            if !p.working && p.opacity > 0. {
+                            if !p.working && !p.leaving && !p.away() {
                                 p.leave = Some(Instant::now() + LINGER);
                             }
                         }
                         CursorCmd::Shape(shape) => p.change(shape),
-                        CursorCmd::Working(on) => {
-                            p.working = on;
-                            p.leave = (!on && p.opacity > 0.).then(|| Instant::now() + LINGER);
-                            if !on {
-                                p.change(Shape::Arrow);
+                        CursorCmd::Working(true) => p.begin(),
+                        CursorCmd::Working(false) => {
+                            p.working = false;
+                            p.change(Shape::Arrow);
+                            // After a stop it is on its way back already.
+                            if !hub.is_cancelled() && !p.leaving && !p.away() {
+                                p.leave = Some(Instant::now() + LINGER);
                             }
                         }
                         CursorCmd::Carry(x, y) => {
@@ -485,11 +603,6 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if visible && (p.working || p.motion.is_some()) && is_escape_pressed() { hub.request_cancel(); }
-        if hub.is_cancelled() {
-            (p.working, p.motion, p.leave, pending, outline, flight) = (false, None, None, None, None, None);
-            p.opacity = 0.;
-        }
         let now = Instant::now();
         if now >= next && (visible || !p.away() || pending.is_some() || outline.is_some() || flight.is_some() || outlined) {
             next = now + FRAME;
@@ -498,14 +611,23 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
                 let ms = if near { 40. } else { 130. };
                 p.go(to, ms, near, false);
             }
-            if !p.away() && (!p.still() || p.leave.is_some() || !visible) {
+            let look = pointer_look();
+            if !p.away() && (!p.still(now) || p.due(now) || !visible || look != drawn) {
                 p.step(now);
-                draw_pointer(&panel, &p, now);
+                draw_pointer(&panel, &p, &look, now);
+                drawn = look;
             }
             if visible == p.away() {
                 visible = !visible;
-                if visible { panel.raise(); }
+                if visible {
+                    raised = now;
+                    panel.raise();
+                }
                 panel.set_visible(visible);
+            }
+            if visible && now.saturating_duration_since(raised) >= RAISE {
+                raised = now;
+                panel.raise();
             }
             *PLACE.lock() = visible.then_some((p.at.0 as i32, p.at.1 as i32));
 
@@ -539,11 +661,11 @@ fn finger(pb: &mut PathBuilder, x: f32, y: f32, w: f32) {
     pb.cubic_to(x, y - w * 0.667, x + w, y - w * 0.667, x + w, y);
 }
 
-/// Filled outline of a shape, or `None` for the ones made of lines.
-fn body(shape: Shape) -> Option<Path> {
+/// Filled outline of a shape, or `None` for the ones made of lines. The exact place is at (0, 0).
+fn body(shape: Shape, form: Form) -> Option<Path> {
     let mut pb = PathBuilder::new();
-    match shape {
-        Shape::Arrow => {
+    match (shape, form) {
+        (Shape::Arrow, Form::Arrow) => {
             pb.move_to(0., 2.);
             pb.quad_to(0., -1., 2.5, 0.8);
             pb.line_to(22., 15.);
@@ -553,8 +675,19 @@ fn body(shape: Shape) -> Option<Path> {
             pb.line_to(5.5, 26.);
             pb.quad_to(3., 29., 2.8, 25.);
         }
-        Shape::Pen => return PathBuilder::from_circle(0., 0., 8.),
-        Shape::Hand => {
+        (Shape::Pen, _) | (Shape::Arrow, Form::Dot) => return PathBuilder::from_circle(0., 0., 8.),
+        (Shape::Arrow, Form::Pen) => {
+            pb.move_to(0., 0.);
+            pb.quad_to(4.4, 6., 5.2, 12.);
+            pb.line_to(5.2, 24.);
+            pb.quad_to(5.2, 28., 0., 28.);
+            pb.quad_to(-5.2, 28., -5.2, 24.);
+            pb.line_to(-5.2, 12.);
+            pb.quad_to(-4.4, 6., 0., 0.);
+            pb.close();
+            return pb.finish()?.transform(Transform::from_rotate(PEN_LEAN));
+        }
+        (Shape::Hand, _) => {
             pb.move_to(-9., 1.);
             pb.line_to(-9., -4.);
             finger(&mut pb, -9., -4., 6.);
@@ -569,25 +702,41 @@ fn body(shape: Shape) -> Option<Path> {
             pb.line_to(1., 13.);
             pb.quad_to(-4., 13., -9., 5.);
         }
-        Shape::Cross | Shape::Ring => return None,
+        (Shape::Cross | Shape::Ring, _) | (Shape::Arrow, Form::Ring) => return None,
     }
     pb.close();
     pb.finish()
 }
 
-fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32) {
+/// The pen is held like in a right hand: its tip at the place, the rest below to the right.
+const PEN_LEAN: f32 = -40.;
+
+fn draw_shape(pixmap: &mut Pixmap, shape: Shape, form: Form, place: Transform, seconds: f32) {
     let mut paint = Paint { anti_alias: true, ..Paint::default() };
     let pink = crate::style::color(255);
     let line = |width| Stroke { width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
     // A thin dark line outside a white one, so the pink shows on any background.
     let shade = Color::from_rgba8(12, 12, 14, 80);
-    if let Some(path) = body(shape) {
+    if let Some(path) = body(shape, form) {
         for (color, width) in [(shade, 6.2), (Color::WHITE, 4.6)] {
             paint.set_color(color);
             pixmap.stroke_path(&path, &paint, &line(width), place, None);
         }
         paint.set_color(pink);
         pixmap.fill_path(&path, &paint, FillRule::Winding, place, None);
+        if shape == Shape::Arrow && form == Form::Pen {
+            // The slit of the nib, and where it meets the holder.
+            let mut pb = PathBuilder::new();
+            pb.move_to(0., 6.);
+            pb.line_to(0., 11.);
+            pb.move_to(-4.4, 15.);
+            pb.line_to(4.4, 15.);
+            if let Some(detail) = pb.finish() {
+                paint.set_color(Color::WHITE);
+                let lean = place.pre_concat(Transform::from_rotate(PEN_LEAN));
+                pixmap.stroke_path(&detail, &paint, &line(1.5), lean, None);
+            }
+        }
         return;
     }
     let mut pb = PathBuilder::new();
@@ -607,8 +756,12 @@ fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32)
         pixmap.stroke_path(&path, &paint, &line(width), place, None);
     }
     paint.set_color(pink);
-    if shape == Shape::Cross {
+    if shape != Shape::Ring {
         pixmap.stroke_path(&path, &paint, &line(widths[2]), place, None);
+        if shape == Shape::Arrow && let Some(dot) = PathBuilder::from_circle(0., 0., 1.8) {
+            // The exact place, in the middle of the chosen ring.
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, place, None);
+        }
         return;
     }
     // A third of the ring, going round.
@@ -624,9 +777,41 @@ fn draw_shape(pixmap: &mut Pixmap, shape: Shape, place: Transform, seconds: f32)
     }
 }
 
-/// Draws the pointer with its trail and ring. Returns the screen position of the picture.
-fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixmap)> {
-    let margin = 46. * unit * crate::style::pointer_scale().max(1.);
+/// Draws a click. `part` goes from 0 to 1. It never reaches further than 32 units.
+fn draw_effect(pixmap: &mut Pixmap, effect: Effect, (x, y): (f32, f32), unit: f32, part: f32) {
+    let grown = 1. - (1. - part) * (1. - part);
+    let mut pb = PathBuilder::new();
+    let width = match effect {
+        Effect::None => return,
+        Effect::Ripple => {
+            pb.push_circle(0., 0., 6. + 24. * grown);
+            2.6
+        }
+        Effect::Ring => {
+            pb.push_circle(0., 0., 12. + 6. * grown);
+            pb.push_circle(0., 0., 17. + 9. * grown);
+            2.
+        }
+        Effect::Spark => {
+            for i in 0..6 {
+                let (sin, cos) = ((i as f32 + 0.5) / 6. * std::f32::consts::TAU).sin_cos();
+                let (near, far) = (14. + 12. * grown, 22. + 7. * grown);
+                pb.move_to(cos * near, sin * near);
+                pb.line_to(cos * far, sin * far);
+            }
+            2.8
+        }
+    };
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    paint.set_color(crate::style::color((255. * (1. - part)) as u8));
+    let stroke = Stroke { width, line_cap: LineCap::Round, ..Stroke::default() };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::from_scale(unit, unit).post_translate(x, y), None);
+}
+
+/// Draws the pointer with its trail and click. Returns the screen position of the picture.
+fn paint_pointer(p: &Pointer, look: &PointerLook, now: Instant, unit: f32) -> Option<(i32, i32, Pixmap)> {
+    let margin = 46. * unit * look.scale.max(1.);
     let points = p.trail.iter().copied().chain([p.at]).chain(p.ring.map(|r| r.1));
     let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for (x, y) in points {
@@ -650,27 +835,23 @@ fn paint_pointer(p: &Pointer, now: Instant, unit: f32) -> Option<(i32, i32, Pixm
         }
     }
     if let Some((since, (x, y))) = p.ring {
-        let part = (now.saturating_duration_since(since).as_secs_f32() / 0.36).min(1.);
-        let grown = 1. - (1. - part) * (1. - part);
-        if let Some(circle) = PathBuilder::from_circle(x - left, y - top, (6. + 24. * grown) * unit) {
-            paint.set_color(crate::style::color((255. * (1. - part)) as u8));
-            pixmap.stroke_path(&circle, &paint, &Stroke { width: 2.6 * unit, ..Stroke::default() }, Transform::identity(), None);
-        }
+        let part = (now.saturating_duration_since(since).as_secs_f32() / EFFECT.as_secs_f32()).min(1.);
+        draw_effect(&mut pixmap, look.effect, (x - left, y - top), look.scale.max(0.8) * unit, part);
     }
     // A new shape pops in, a little too big at first.
     let age = (now.saturating_duration_since(p.shaped).as_secs_f32() / 0.2).min(1.);
     let pop = 1. + 2.2 * (age - 1.).powi(3) + 1.2 * (age - 1.).powi(2);
     let tilt = if matches!(p.shape, Shape::Arrow | Shape::Hand) { (p.speed.0 / unit * 7.).clamp(-16., 16.) } else { 0. };
-    let size = SIZE * crate::style::pointer_scale() * p.press * pop.max(0.3) * unit;
+    let size = SIZE * look.scale * p.press * pop.max(0.3) * unit;
     let place = Transform::from_scale(size, size)
         .post_concat(Transform::from_rotate(tilt))
         .post_translate(p.at.0 - left, p.at.1 - top);
-    draw_shape(&mut pixmap, p.shape, place, now.saturating_duration_since(p.shaped).as_secs_f32());
+    draw_shape(&mut pixmap, p.shape, look.form, place, now.saturating_duration_since(p.shaped).as_secs_f32());
     Some((left as i32, top as i32, pixmap))
 }
 
-fn draw_pointer(panel: &Panel, p: &Pointer, now: Instant) {
-    if let Some((x, y, pixmap)) = paint_pointer(p, now, unit_at(p.at.0 as i32, p.at.1 as i32)) {
+fn draw_pointer(panel: &Panel, p: &Pointer, look: &PointerLook, now: Instant) {
+    if let Some((x, y, pixmap)) = paint_pointer(p, look, now, unit_at(p.at.0 as i32, p.at.1 as i32)) {
         panel.present(x, y, &pixmap, p.opacity.clamp(0.01, 1.));
     }
 }
@@ -682,6 +863,8 @@ fn is_escape_pressed() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOOK: PointerLook = PointerLook { scale: 1., form: Form::Arrow, effect: Effect::Ripple, color: 0 };
 
     #[test]
     fn a_move_is_quick_and_ends_exactly_on_the_target() {
@@ -704,11 +887,84 @@ mod tests {
         for i in 0..200 { p.step(start + FRAME * i); }
         assert_eq!((p.at, p.opacity), ((400., 300.), 1.));
         p.shaped = start - Duration::from_secs(1);
-        assert!(p.still() && !p.away());
+        assert!(p.still(start) && !p.away());
         p.working = false;
         p.leave = Some(start);
         for i in 200..400 { p.step(start + FRAME * i); }
         assert!(p.away());
+    }
+
+    #[test]
+    fn it_rests_dimmed_after_a_job_and_goes_on_with_the_next() {
+        let start = Instant::now();
+        let mut p = Pointer::new();
+        (p.at, p.opacity, p.leave) = ((400., 300.), 1., Some(start + LINGER));
+        p.step(start + Duration::from_millis(100));
+        assert_eq!(p.opacity, 1.);
+        for i in 0..200 { p.step(start + FRAME * i); }
+        assert_eq!((p.at, p.opacity), ((400., 300.), DIMMED));
+        p.begin();
+        for i in 200..400 { p.step(start + FRAME * i); }
+        assert_eq!((p.at, p.opacity), ((400., 300.), 1.));
+        p.stop(start + FRAME * 400);
+        p.step(start + FRAME * 400);
+        assert!(p.leaving && !p.away() && p.opacity == 1., "goes back smoothly");
+        for i in 401..500 { p.step(start + FRAME * i); }
+        assert!(p.away() && !p.working);
+    }
+
+    #[test]
+    fn a_sample_clicks_twice_and_leaves() {
+        let mut p = Pointer::new();
+        let start = Instant::now();
+        p.show_sample((600., 400.), 1., start);
+        assert_eq!(p.at, (480., 450.));
+        let mut clicks = Vec::new();
+        for i in 0..130 {
+            p.step(start + FRAME * i);
+            if let Some((_, at)) = p.ring && clicks.last() != Some(&at) { clicks.push(at); }
+        }
+        assert_eq!(clicks, [(600., 400.), (680., 430.)]);
+        assert!(p.away());
+    }
+
+    /// Whether anything is drawn, and whether it reaches the edge.
+    fn drawn(pixmap: &Pixmap) -> (bool, bool) {
+        let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+        let mut found = (false, false);
+        for (i, _) in pixmap.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 0) {
+            let (x, y) = (i % w, i / w);
+            found = (true, found.1 || x == 0 || y == 0 || x + 1 == w || y + 1 == h);
+        }
+        found
+    }
+
+    #[test]
+    fn every_choice_is_drawn_inside_its_picture() {
+        for form in [Form::Arrow, Form::Dot, Form::Ring, Form::Pen] {
+            for effect in [Effect::Ripple, Effect::Ring, Effect::Spark, Effect::None] {
+                for (scale, ms) in [(0.6, 80), (0.6, 320), (1.9, 80), (1.9, 320)] {
+                    let mut p = Pointer::new();
+                    (p.at, p.opacity, p.ring) = ((300., 200.), 1., Some((p.shaped, (300., 200.))));
+                    let look = PointerLook { scale, form, effect, color: 0 };
+                    let (x, y, pixmap) = paint_pointer(&p, &look, p.shaped + Duration::from_millis(ms), 1.5).unwrap();
+                    assert_eq!(drawn(&pixmap), (true, false), "{look:?}");
+                    let tip = pixmap.pixel((300 - x) as u32, (200 - y) as u32).unwrap();
+                    assert!(tip.alpha() > 200, "{look:?} is drawn at the exact place");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_effect_but_none_draws_something() {
+        for effect in [Effect::Ripple, Effect::Ring, Effect::Spark, Effect::None] {
+            for part in [0., 0.5, 0.9] {
+                let mut pixmap = Pixmap::new(70, 70).unwrap();
+                draw_effect(&mut pixmap, effect, (35., 35.), 1., part);
+                assert_eq!(drawn(&pixmap), (effect != Effect::None, false), "{effect:?} at {part}");
+            }
+        }
     }
 
     #[test]
@@ -724,7 +980,7 @@ mod tests {
                 p.speed = (1.5, 0.6);
             }
             let now = p.shaped + Duration::from_millis(400);
-            let (x, y, pixmap) = paint_pointer(&p, now, 1.).unwrap();
+            let (x, y, pixmap) = paint_pointer(&p, &LOOK, now, 1.).unwrap();
             let seen = |f: fn(&tiny_skia::PremultipliedColorU8) -> bool| pixmap.pixels().iter().filter(|p| f(p)).count();
             assert!(seen(|p| p.alpha() == 255 && p.red() > 215 && p.green() < 70) > 20, "{shape:?} pink");
             assert!(seen(|p| p.alpha() == 255 && p.green() > 240) > 10, "{shape:?} white");

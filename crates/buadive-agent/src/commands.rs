@@ -145,18 +145,23 @@ pub(crate) fn find(cmd: &str) -> Option<Action> {
         .or_else(|| chord(cmd).map(|keys| ("hotkey", json!({"keys": keys}))))
 }
 
-/// Every part of "minimize this and open Notepad" as its own step, or `None` when one part needs the AI.
-pub(crate) fn chain(text: &str, one: impl Fn(&str) -> Option<Action>) -> Option<Vec<LocalLaunch>> {
-    let text = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
-    let mut parts = vec![text.as_str()];
+/// The parts of a request in lower case, without the words that join them.
+pub(crate) fn clauses(text: &str) -> Vec<&str> {
+    let mut parts = vec![text];
     for between in [". ", ", ", " and then ", " then ", " and "] {
         parts = parts.into_iter().flat_map(|p| p.split(between)).collect();
     }
-    let parts: Vec<&str> = parts
+    parts
         .into_iter()
         .map(|p| p.trim().trim_start_matches("and ").trim_start_matches("then ").trim())
         .filter(|p| !matches!(*p, "" | "and" | "then"))
-        .collect();
+        .collect()
+}
+
+/// Every part of "minimize this and open Notepad" as its own step, or `None` when one part needs the AI.
+pub(crate) fn chain(text: &str, one: impl Fn(&str) -> Option<Action>) -> Option<Vec<LocalLaunch>> {
+    let text = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
+    let parts = clauses(&text);
     if !(2..=MOST_CLAUSES).contains(&parts.len()) {
         return None;
     }
