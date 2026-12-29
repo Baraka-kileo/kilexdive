@@ -800,7 +800,7 @@ impl AgentHarness {
         let mut page_still_opening = false;
         let mut progress = Progress::default();
         // Parts from an earlier run were read off pages that this one has not seen.
-        let mut proof = Proof { pictures: !task_record.todo.is_empty(), ..Proof::default() };
+        let mut proof = Proof::new(!task_record.todo.is_empty());
         let mut tries = Tries::default();
         let mut left_at = None;
         let mut hands = buadive_cursor::Hands::default();

@@ -36,7 +36,7 @@ pub(crate) struct Proof {
     /// Every number that was on the screen or in a result.
     numbers: HashSet<u64>,
     /// A picture may hold what no list of controls does.
-    pub pictures: bool,
+    pictures: bool,
     /// The page or file that was read last.
     place: String,
     /// All steps, and how many parts were accepted so far.
@@ -92,6 +92,11 @@ fn path_in(fact: &str) -> Option<&str> {
 }
 
 impl Proof {
+    /// `goes_on` when parts were found in an earlier run, on pages that this one cannot know.
+    pub fn new(goes_on: bool) -> Self {
+        Self { pictures: goes_on, ..Self::default() }
+    }
+
     fn read(&mut self, text: &str) {
         if self.numbers.len() < MOST_NUMBERS {
             self.numbers.extend(amounts(text).iter().map(|a| a.value.to_bits()));
