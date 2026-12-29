@@ -2789,6 +2789,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             .w_full()
             .gap(10.0)
             .child(toggle_row(
+                "Full control",
+                "Does everything without asking first. It still asks before paying, or deleting for good.",
+                !s.cfg_snapshot.confirm_dialog_enabled,
+                "sw-confirm-dlg",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
                 s.cfg_snapshot.close_to_tray,
@@ -2876,17 +2887,6 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 "sw-som",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.set_of_mark_enabled = !s.cfg_snapshot.set_of_mark_enabled;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Do not ask before sending or deleting",
-                "Leave this off to be asked first. You can answer yes or no by voice.",
-                !s.cfg_snapshot.confirm_dialog_enabled,
-                "sw-confirm-dlg",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;
                     s.commit_config(true);
                 },
                 k,

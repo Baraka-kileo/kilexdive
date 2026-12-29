@@ -215,9 +215,7 @@ async fn dispatch_tool_call(
                     );
                 }
             }
-            if cfg.confirm_dialog_enabled
-                && buadive_providers::is_consequential_step(tool, &tool_args)
-            {
+            if buadive_providers::needs_a_yes(tool, &tool_args, !cfg.confirm_dialog_enabled) {
                 let req = crate::confirm::ConfirmRequest {
                     action: format!("Another app asks for: {}", tool.replace('_', " ")),
                     target: snap

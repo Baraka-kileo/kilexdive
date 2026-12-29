@@ -695,6 +695,11 @@ pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
                     | "buy now"
                     | "place order"
                     | "pay"
+                    | "pay now"
+                    | "confirm and pay"
+                    | "confirm payment"
+                    | "complete purchase"
+                    | "complete order"
                     | "delete"
                     | "delete permanently"
                     | "remove"
@@ -728,6 +733,30 @@ pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// What needs a yes even with full control: money, and what cannot be brought back.
+pub fn always_needs_a_yes(tool: &str, args: &Value) -> bool {
+    let word = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_lowercase();
+    match tool {
+        "repeat" => args.get("do").and_then(|v| v.as_array()).is_some_and(|steps| steps.iter().any(|step| {
+            always_needs_a_yes(step.get("tool").and_then(|v| v.as_str()).unwrap_or(""), &step["args"])
+        })),
+        "click" => {
+            let name = word("name");
+            is_consequential_step(tool, args)
+                && (["buy", "pay", "order", "purchase", "payment", "money", "delete"].iter().any(|w| {
+                    name.split(|c: char| !c.is_alphanumeric()).any(|part| part == *w)
+                }))
+        }
+        "hotkey" => matches!(word("keys").as_str(), "shift+delete" | "cmd+option+delete"),
+        _ => false,
+    }
+}
+
+/// Whether the user has to say yes to this step. `full_control` is their choice not to be asked.
+pub fn needs_a_yes(tool: &str, args: &Value, full_control: bool) -> bool {
+    if full_control { always_needs_a_yes(tool, args) } else { is_consequential_step(tool, args) }
 }
 
 fn find_complete_json_object(s: &str) -> Option<usize> {
@@ -780,6 +809,23 @@ fn extract_thought_field(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_control_still_asks_about_money_and_lost_files() {
+        use serde_json::json;
+        let click = |name: &str, full| super::needs_a_yes("click", &json!({"name": name}), full);
+        for name in ["Send", "Post", "Comment", "Send to Ana"] {
+            assert!(click(name, false) && !click(name, true), "{name}");
+        }
+        for name in ["Pay", "Buy now", "Place order", "Delete permanently", "Delete", "Send money", "Confirm and pay"] {
+            assert!(click(name, false) && click(name, true), "{name}");
+        }
+        assert!(!click("Next", false) && !click("Order by date", true));
+        assert!(!super::needs_a_yes("recycle_files", &json!({"paths": ["a"]}), true), "the Recycle Bin gives it back");
+        assert!(super::needs_a_yes("hotkey", &json!({"keys": "shift+delete"}), true));
+        let many = json!({"do": [{"tool": "click", "args": {"name": "Delete"}}]});
+        assert!(super::needs_a_yes("repeat", &many, true));
+    }
+
     use super::*;
 
     #[test]

@@ -180,6 +180,9 @@ Compress the session log into 4-6 crisp bullet points (<=120 words total, plain 
 Preserve exact proper nouns, numbers, filenames, and URLs. Drop chatter and retries."#;
 
 /// Added when replies are written over the user's screen, where every extra word covers something.
+/// Added only when the user switched it on.
+pub const FULL_CONTROL: &str = "\n- FULL CONTROL: the user does not want to be asked. Choose the most likely meaning yourself and go on.\n";
+
 pub const ON_SCREEN_ANSWERS: &str = r#"
 - QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"GitHub is open."}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"..."}}. The notch says it, the screen stays free. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
 - LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background or offer more help. Write more only when asked for detail, a list or steps, or when a short answer would mislead: then a `# ` title, `- ` or `1. ` lines (at most 6, a few words each) and **bold** key words. Always say so if something failed or is unfinished."#;

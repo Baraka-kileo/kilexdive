@@ -995,6 +995,10 @@ fn draw_line(picture: &mut Pixmap, line: &Line, progress: f32, from: (f32, f32),
     picture.stroke_path(&path, &color, &stroke, Transform::identity(), None);
 }
 
+fn is_light((r, g, b): (u8, u8, u8)) -> bool {
+    u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) > 900
+}
+
 fn draw_words(picture: &mut Pixmap, words: &Words, letters: usize, from: (f32, f32), k: f32) {
     let (left, top) = (words.left as f32 - from.0, words.top as f32 - from.1);
     if !words.plain {
@@ -1005,7 +1009,9 @@ fn draw_words(picture: &mut Pixmap, words: &Words, letters: usize, from: (f32, f
         }
     }
     let Some(font) = inter(true) else { return };
-    let light = u32::from(words.color.0) + u32::from(words.color.1) + u32::from(words.color.2) > 240;
+    let light = is_light(words.color);
+    // The plate is dark, so dark letters on it would look like an empty box.
+    let color = if light || words.plain { words.color } else { WHITE };
     let rim = if light { INK } else { WHITE };
     for (i, row) in words.rows.iter().enumerate() {
         let text = Words::part(row, letters);
@@ -1020,7 +1026,7 @@ fn draw_words(picture: &mut Pixmap, words: &Words, letters: usize, from: (f32, f
                 draw_text_at(picture, font, text, words.size * k, x + dx as f32, y + dy, rim, 0.7);
             }
         }
-        draw_text_at(picture, font, text, words.size * k, x, y, words.color, 1.);
+        draw_text_at(picture, font, text, words.size * k, x, y, color, 1.);
     }
 }
 

@@ -323,6 +323,11 @@ impl TaskRecord {
         (self.todo.iter().filter(|item| item.done).count(), self.todo.len())
     }
 
+    /// The checklist of this job, with what is done.
+    pub(crate) fn parts(&self) -> Vec<(String, bool)> {
+        self.todo.iter().filter(|item| !item.earlier).map(|item| (item.text.clone(), item.done)).collect()
+    }
+
     /// The open checklist items with their numbers: "2. mail Ana".
     pub(crate) fn open_items(&self) -> Vec<String> {
         self.todo

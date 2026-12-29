@@ -91,6 +91,8 @@ struct NotchRows<'a> {
     listening: bool,
     /// Parts of the job that are done, and all of them.
     steps: (usize, usize),
+    /// Those parts in words, only while the user wants to see them.
+    list: &'a [(String, bool)],
     /// Labels of the answers to the question in `output`. Empty when nothing is asked.
     question: &'a [String],
     /// A job just ended, well or not. `output` says how.
@@ -146,6 +148,8 @@ struct NotchWindowState {
     caption: Option<Instant>,
     /// How much of an unfinished answer has been sent to the screen.
     drafted: usize,
+    /// The user opened the list with the parts of the job.
+    list_open: bool,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -196,6 +200,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         stop_flash_until: None,
         caption: None,
         drafted: 0,
+        list_open: false,
     });
 
     std::thread::Builder::new()
@@ -369,7 +374,13 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
             }
             NotchHit::Body => {
                 // While something is shown, a click on the words must not start or change anything.
-                let running = st.shared.harness.status().running;
+                let live = st.shared.harness.status();
+                let running = live.running;
+                if running && live.parts.len() > 1 {
+                    st.list_open = !st.list_open;
+                    st.last_tick = Instant::now();
+                    ensure_timer(hwnd, st, true);
+                }
                 let view = View::new(st);
                 let nothing = !running && !view.asking && !view.drawer && !view.ending && !view.listening;
                 if nothing {
@@ -410,6 +421,7 @@ struct View {
     ending: bool,
     on_card: bool,
     stopped: bool,
+    list_open: bool,
     look: (f32, f32),
 }
 
@@ -444,6 +456,7 @@ impl View {
         Self {
             drawer: !on_screen && unread && !asking,
             voice, live, cli_startup, booting, listening, speaking, asking, ending, on_card, stopped, look,
+            list_open: st.list_open,
         }
     }
 
@@ -462,6 +475,7 @@ impl View {
             running: live.running,
             listening: self.listening,
             steps: live.steps,
+            list: if self.list_open && live.running { &live.parts } else { &[] },
             question: if self.asking { &live.question } else { &[] },
             finished: self.ending && live.succeeded,
             failed: self.ending && !live.succeeded,
@@ -481,6 +495,9 @@ fn tick_notch_animation(hwnd: Window) {
         update_caption(st);
         let view = View::new(st);
         let live = &view.live;
+        if !live.running {
+            st.list_open = false;
+        }
         if !live.running && live.output_updated_at != st.spoken {
             st.spoken = live.output_updated_at;
             let cancelled = !is_compact_output_visible(&live.output_text, live.output_updated_at, None);

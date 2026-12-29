@@ -388,9 +388,9 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
-        .with_confirm_handler(move |action, target, detail| {
-            // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
+        .with_confirm_handler(move |action, target, detail, always| {
+            // Full control may have been switched on during the job.
+            if !always && !confirm_cfg.read().confirm_dialog_enabled {
                 return buadive_agent::Consent::Yes;
             }
             match confirm::request_human_confirmation_live(

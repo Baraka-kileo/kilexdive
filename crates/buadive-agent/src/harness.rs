@@ -39,6 +39,9 @@ pub enum Activity {
     Verifying,
 }
 
+/// Gets the action, the window, the details, and whether even full control has to ask.
+pub type ConfirmHandler = dyn Fn(&str, &str, &str, bool) -> Consent + Send + Sync;
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
     pub activity: Activity,
@@ -70,6 +73,8 @@ pub struct LiveStatus {
     pub network_prompt: Option<String>,
     /// Checklist items done, and how many there are. (0, 0) without a checklist.
     pub steps: (usize, usize),
+    /// The checklist itself, for the list in the notch.
+    pub parts: Vec<(String, bool)>,
     /// Buttons that answer the question the last job ended with. Empty if there is none.
     pub question: Vec<String>,
     /// The last job really did what was asked. False while it runs, and after a stop, question or problem.
@@ -77,6 +82,11 @@ pub struct LiveStatus {
 }
 
 impl LiveStatus {
+    fn show_parts(&mut self, task: &TaskRecord) {
+        self.steps = task.steps();
+        self.parts = task.parts();
+    }
+
     fn publish_reply(&mut self, text: &str) {
         self.output_text = text.to_owned();
         self.output_clock = chrono::Local::now().format("%H:%M:%S").to_string();
@@ -229,7 +239,7 @@ pub struct AgentHarness {
     /// What the last answer was about.
     named: Arc<parking_lot::Mutex<Vec<String>>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
-    pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> Consent + Send + Sync>>,
+    pub confirm_handler: Option<Arc<ConfirmHandler>>,
 }
 
 impl AgentHarness {
@@ -257,7 +267,7 @@ impl AgentHarness {
 
     pub fn with_confirm_handler<F>(mut self, f: F) -> Self
     where
-        F: Fn(&str, &str, &str) -> Consent + Send + Sync + 'static,
+        F: Fn(&str, &str, &str, bool) -> Consent + Send + Sync + 'static,
     {
         self.confirm_handler = Some(Arc::new(f));
         self
@@ -391,6 +401,7 @@ impl AgentHarness {
             status.action_flash = None;
             status.output_updated_at = None;
             status.steps = (0, 0);
+            status.parts.clear();
             status.question.clear();
             status.succeeded = false;
         }
@@ -485,6 +496,28 @@ impl AgentHarness {
                 },
             },
         };
+
+        let mut mouse_note = String::new();
+        if pinned_hwnd.is_none() && continuation.is_none() && let Some(snap) = &last_snap {
+            if buadive_uia::is_self_window(&snap.window) {
+                // Our own window is never what a request is about.
+                let theirs = window_in_use(&snap.open_windows, buadive_cursor::cursor_pos());
+                if theirs.is_some_and(|w| self.executor.focus_hwnd(w.hwnd).is_ok()) {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    last_snap = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => None,
+                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    };
+                }
+            } else {
+                let under = window_under(&snap.open_windows, buadive_cursor::cursor_pos());
+                if let Some(w) = under.filter(|w| w.hwnd != snap.window.hwnd && !cfg.is_app_excluded(&w.process_name, &w.title)) {
+                    let title: String = w.title.chars().take(60).collect();
+                    mouse_note = format!("[MOUSE]: The user's mouse is on another window, \"{title}\". \"This\" or \"here\" may mean that one.\n");
+                }
+            }
+        }
 
         // Structured TaskRecord preserving constraints, target bindings, pending draft slots,
         // and recent canvas shape geometry across consecutive turns in the same session!
@@ -623,7 +656,7 @@ impl AgentHarness {
         let mut last_action_report = String::new();
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
-        let mut recovery_note = String::new();
+        let mut recovery_note = mouse_note;
         let mut needs_visual_verify = false;
         let mut verify_passes = 0usize;
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
@@ -1009,7 +1042,7 @@ impl AgentHarness {
                 };
                 if self.hub.is_cancelled() { continue; }
             }
-            self.live_status.write().steps = task_record.steps();
+            self.live_status.write().show_parts(&task_record);
             round += 1;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
@@ -2786,7 +2819,7 @@ impl AgentHarness {
 
             let checklist = extract_checklist(&resp.raw_text);
             let ticked = task_record.apply_checklist(checklist.todo, &checklist.finished);
-            self.live_status.write().steps = task_record.steps();
+            self.live_status.write().show_parts(&task_record);
 
             // A CLI may mistake the absence of an in-process canvas for a missing
             // renderer. Recover once, without repeating any already executed action.
@@ -3391,9 +3424,8 @@ impl AgentHarness {
                             });
                             match verdict {
                                 GateVerdict::Allow => {
-                                    if cfg.confirm_dialog_enabled
-                                        && pinned_hwnd.is_none()
-                                        && buadive_providers::is_consequential_step(&planned.tool, &planned.args)
+                                    if pinned_hwnd.is_none()
+                                        && buadive_providers::needs_a_yes(&planned.tool, &planned.args, !cfg.confirm_dialog_enabled)
                                     {
                                         if let Some(ref handler) = self.confirm_handler {
                                             let h = Arc::clone(handler);
@@ -3403,8 +3435,9 @@ impl AgentHarness {
                                                 .map(|s| s.window.title.clone())
                                                 .unwrap_or_default();
                                             let detail = planned.args.to_string();
+                                            let always = buadive_providers::always_needs_a_yes(&planned.tool, &planned.args);
                                             let consent = tokio::task::spawn_blocking(move || {
-                                                h(&action_lbl, &win_title, &detail)
+                                                h(&action_lbl, &win_title, &detail, always)
                                             })
                                             .await
                                             .unwrap_or(Consent::No);
@@ -5911,14 +5944,22 @@ pub(crate) fn mentions_problem(summary: &str) -> bool {
     })
 }
 
+/// The topmost window at a point. The list goes from front to back.
+fn window_under(windows: &[buadive_uia::WindowInfo], mouse: Option<(i32, i32)>) -> Option<&buadive_uia::WindowInfo> {
+    let (x, y) = mouse?;
+    windows.iter().find(|w| !w.is_minimized && !buadive_uia::is_self_window(w) && w.rect.contains_point(x, y))
+}
+
+/// What the user works in while our own window is in front: the one under the mouse, or the topmost one.
+fn window_in_use(windows: &[buadive_uia::WindowInfo], mouse: Option<(i32, i32)>) -> Option<&buadive_uia::WindowInfo> {
+    window_under(windows, mouse).or_else(|| windows.iter().find(|w| !w.is_minimized && !buadive_uia::is_self_window(w)))
+}
+
 pub fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
         .build_system_prompt(system_prompt());
-    if cfg.shows_answers_on_screen() {
-        base + crate::prompt::ON_SCREEN_ANSWERS
-    } else {
-        base
-    }
+    let base = if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base };
+    if cfg.confirm_dialog_enabled { base } else { base + crate::prompt::FULL_CONTROL }
 }
 
 fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_turn: usize) -> bool {
@@ -5943,6 +5984,35 @@ fn is_clarification_or_incomplete(summary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn our_own_window_is_never_the_one_in_use() {
+        let window = |hwnd, title: &str, left: i32, is_minimized| buadive_uia::WindowInfo {
+            hwnd,
+            title: title.into(),
+            process_name: "app.exe".into(),
+            class_name: String::new(),
+            rect: buadive_uia::Rect { left, top: 0, right: left + 800, bottom: 600 },
+            is_minimized,
+            is_maximized: false,
+            is_foreground: false,
+        };
+        let windows = [window(1, "BUA Dive", 0, false), window(2, "Hidden", 0, true), window(3, "Notes", 0, false), window(4, "Mail", -1000, false)];
+        let used = |mouse| super::window_in_use(&windows, mouse).map(|w| w.hwnd);
+        assert_eq!(used(Some((100, 100))), Some(3));
+        assert_eq!(used(Some((-500, 100))), Some(4), "also on the second screen");
+        assert_eq!(used(Some((5000, 100))), Some(3));
+        assert_eq!(super::window_under(&windows, None).map(|w| w.hwnd), None);
+    }
+
+    #[test]
+    fn full_control_is_told_to_the_ai_only_when_it_is_on() {
+        let mut cfg = buadive_core::AppConfig::default();
+        let told = |cfg: &buadive_core::AppConfig| super::build_turn_system_prompt(cfg, "m", buadive_core::ReasoningEffort::Low).contains("FULL CONTROL");
+        assert!(!told(&cfg));
+        cfg.confirm_dialog_enabled = false;
+        assert!(told(&cfg));
+    }
+
     #[test]
     fn readiness_and_status_are_distinct() {
         assert!(super::ready_reply(r#"{"done":"READY"}"#));

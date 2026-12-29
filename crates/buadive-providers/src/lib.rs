@@ -17,7 +17,7 @@ pub use discovery::{clean_provider_env, discover_provider, probe_all_providers, 
 pub use engine::ProviderEngine;
 pub use readiness::{ReadinessCache, ReadinessKey};
 pub use stream_parser::{
-    is_allowed_tool, is_consequential_step, is_navigation_tool, validate_tool_schema,
+    always_needs_a_yes, is_allowed_tool, is_consequential_step, needs_a_yes, is_navigation_tool, validate_tool_schema,
     StreamParseEvent, StreamedAction, StreamingActionParser,
 };
 pub use types::{
