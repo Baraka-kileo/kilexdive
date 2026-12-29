@@ -657,6 +657,7 @@ impl AgentHarness {
                 && p.provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
         });
         let mut needs_session = !same_acp_context;
+        let mut told_guides = Vec::new();
         let mut used_provider = same_acp_context;
         let mut provider_turns_in_session = if same_acp_context {
             resume.map_or(0, |p| p.provider_turns_in_session)
@@ -2105,6 +2106,11 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("[DRAG] Screen positions found for this drag:\n{places}Drag now from the middle of the item. For a column such as a day, use the middle of the column's x and keep the item's own y, unless a time is given. Several places can share a name: pick the one in the same grid as the item, not a small side calendar. No screenshot first.\n"));
                 }
             }
+            let window = last_snap.as_ref().map_or("", |s| s.window.title.as_str());
+            if needs_session {
+                told_guides.clear();
+            }
+            turn_prompt.push_str(&crate::prompt::guides(&format!("{}  {window}", input.text), &mut told_guides));
             if input.text.to_lowercase().contains("krillion")
                 || last_snap.as_ref().is_some_and(|s| s.window.title.to_lowercase().contains("krillion"))
             {

@@ -887,9 +887,10 @@ for line in sys.stdin:
         assert_eq!(first.tokens, Some(TokensUsed { new: 42, cached: 900, out: 7 }));
 
         for (word, answer) in [("write to Ann", "3:write to Ann"), ("send it", "5:send it")] {
+            let hang = request("HANG", false);
             let (tx, mut rx) = mpsc::unbounded_channel();
             tokio::select! {
-                _ = client.send_turn(&request("HANG", false), Some(tx)) => panic!("the mock never answers this"),
+                _ = client.send_turn(&hang, Some(tx)) => panic!("the mock never answers this"),
                 received = rx.recv() => assert!(received.is_some()),
             }
             // Same process, nothing told twice.
