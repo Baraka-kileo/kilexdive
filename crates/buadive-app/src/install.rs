@@ -162,6 +162,102 @@ async fn natural_voice_samples() -> Result<()> {
     Ok(())
 }
 
+/// The time to the first sound, the old way and the new way, with different use of the processor.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "Downloads the natural voice (383 MB)"]
+async fn natural_voice_speed() -> Result<()> {
+    use buadive_voice::{Engine, Flow, NaturalVoice};
+    use std::time::Instant;
+    /// Words a model writes in a second.
+    const WRITES: f64 = 30.;
+    const RATE: f32 = 1.35;
+    let dir = std::env::temp_dir().join("buadive-natural-voice-test");
+    download_natural_voice_to(&dir, |_| {}).await?;
+    unpack(&fetch(&reqwest::Client::new(), &dir, ONNX, |_| {}).await?, &dir)?;
+    let runtime = dir.join("LICENSE");
+    let answers = [
+        "The shop closes at nine.",
+        "The last train to the coast leaves at half past nine, from platform four this evening.",
+        "The museum is open today, and the last visitors go in at five in the afternoon. Tickets cost twelve euros, or eight for students with a card. On Mondays it is closed, but the garden behind it can be visited every day for free. The bus stops in front of the door, and the walk from the station takes about fifteen minutes in good weather.",
+    ];
+    let cores = std::thread::available_parallelism()?.get();
+    println!("{cores} logical processors");
+    let usual = Engine::usual();
+    let quiet = Engine { spin: false, ..usual };
+    let settings = [
+        ("as before", Engine { spin: true, fine: false, ..usual }),
+        ("no spinning", Engine { fine: false, ..quiet }),
+        ("no spinning, fine", Engine { fine: true, ..quiet }),
+        ("no spinning, fine, more threads", Engine { threads: cores.min(6), fine: true, ..quiet }),
+        ("spinning, more threads", Engine { threads: cores.min(6), spin: true, fine: false }),
+    ];
+    let seconds = |wav: &[u8]| (wav.len() - 44) as f64 / 88_200.;
+    for (name, engine) in settings {
+        let since = Instant::now();
+        let mut voice = NaturalVoice::load_with(&dir, "F1", &runtime, engine)?;
+        let load = since.elapsed().as_secs_f64();
+        let since = Instant::now();
+        voice.say("I am ready now.", 1.)?;
+        let first = since.elapsed().as_secs_f64();
+        let since = Instant::now();
+        voice.use_voice("F4")?;
+        println!("{name} ({engine:?}): load {load:.2} s, first words ever {first:.2} s, change of voice {:?}", since.elapsed());
+        for text in answers {
+            let words = text.split_whitespace().count();
+            // The old way: the whole answer is written, then the first sentence is made.
+            let sentence = text.split_inclusive(". ").next().unwrap_or(text).trim();
+            let mut make = |text: &str| -> Result<(f64, f64, f64)> {
+                let mut all = Vec::new();
+                let mut long = 0.;
+                let busy = processor_seconds();
+                for _ in 0..5 {
+                    let since = Instant::now();
+                    long = seconds(&voice.say(text, RATE)?);
+                    all.push(since.elapsed().as_secs_f64());
+                }
+                let busy = (processor_seconds() - busy) / 5.;
+                all.sort_by(f64::total_cmp);
+                Ok((all[2], long, busy))
+            };
+            let (old, _, _) = make(sentence)?;
+            let written = words as f64 / WRITES;
+            // The new way: pieces of the answer while it is written.
+            let mut flow = Flow::default();
+            let (mut free, mut ends, mut heard, mut gaps, mut work, mut sound) = (0f64, 0f64, None, 0f64, 0f64, 0f64);
+            let mut shown = Vec::new();
+            for n in 1..=words + 1 {
+                let whole = n > words;
+                let so_far = if whole { text.to_owned() } else { text.split_whitespace().take(n).collect::<Vec<_>>().join(" ") + " " };
+                for piece in flow.more(&so_far, whole).context("the text only grows")? {
+                    let (took, long, busy) = make(&piece)?;
+                    let at = (n.min(words) as f64 / WRITES).max(free) + took;
+                    free = at;
+                    if heard.is_some() { gaps += (at - ends).max(0.) }
+                    heard.get_or_insert(at);
+                    ends = ends.max(at) + long;
+                    work += busy;
+                    sound += long;
+                    shown.push(piece.split_whitespace().count());
+                }
+            }
+            println!("  {words} words: before {:.2} s ({:.2} s when not loaded), now {:.2} s, waiting between pieces {gaps:.2} s, pieces of {shown:?} words, {:.0}% of one core while speaking",
+                written + old, written + load + first + old, heard.unwrap_or(0.), work / sound * 100.);
+        }
+    }
+    Ok(())
+}
+
+/// How long all processors together worked for this program.
+#[cfg(all(test, windows))]
+fn processor_seconds() -> f64 {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+    let mut t = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut t;
+    let _ = unsafe { GetProcessTimes(GetCurrentProcess(), made, ended, kernel, user) };
+    [t[2], t[3]].iter().map(|t| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7).sum()
+}
+
 #[cfg(windows)]
 const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, ONNX_LIB, "ggml.dll", "ggml-cpu-x64.dll"];
 #[cfg(target_os = "macos")]

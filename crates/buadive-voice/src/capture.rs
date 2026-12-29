@@ -709,6 +709,8 @@ fn run_continuous_listening(
     let mut own_voice: Option<String> = None;
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
+    #[cfg(windows)]
+    let mut over_voice = 0usize;
     let mut exit_reason = ListenExit::Muted;
     let silence_limit = vad.silence_limit_frames();
     let fuzzy_names = stt.allows_fuzzy_names();
@@ -792,6 +794,14 @@ fn run_continuous_listening(
             // A video played by this computer is not the user.
             #[cfg(windows)]
             let voiced = voiced && heard_now.who != Who::Speakers;
+            // Somebody talks while the app speaks. It is silent before the first word is understood.
+            #[cfg(windows)]
+            {
+                over_voice = if voiced && heard_now.who == Who::User { over_voice + 1 } else { 0 };
+                if over_voice >= if heard_now.surely { 1 } else { 3 } {
+                    crate::speak::hold();
+                }
+            }
             #[cfg(windows)]
             let lead_frames = if heard_now.playing { 6 } else { 14 };
             #[cfg(not(windows))]
@@ -1022,6 +1032,8 @@ fn run_continuous_listening(
                 };
                 if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
                     crate::speak::stop_speaking();
+                } else {
+                    crate::speak::release();
                 }
 
                 let asking = confirm_intercept.load(Ordering::Relaxed);

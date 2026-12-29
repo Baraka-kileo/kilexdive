@@ -163,17 +163,19 @@ pub fn apply_look(cfg: &AppConfig) {
     buadive_cursor::style::set_look(&cfg.accent, cfg.large_answers);
     buadive_cursor::style::set_pointer_look(cfg.pointer_size, cfg.pointer_shape, cfg.click_effect);
     buadive_voice::set_speaking_rate(cfg.voice.speaking_rate);
-    let folder = crate::install::natural_voice_folder().filter(|_| !cfg.voice.natural_voice.is_empty());
-    buadive_voice::set_natural_voice(folder.map(|folder| buadive_voice::NaturalSetup {
+    buadive_voice::set_natural_voice(crate::install::natural_voice_folder().map(|folder| buadive_voice::NaturalSetup {
         folder,
         voice: cfg.voice.natural_voice.clone(),
         beside_runtime: cfg.voice.vad_model_path.clone().into(),
     }));
+    buadive_voice::get_ready(cfg.voice.speak_answers);
 }
 
 /// Spawns the native MacBook Pro–style Dynamic Notch overlay on a dedicated UI thread.
 /// Uses zero idle CPU/GPU when collapsed and idle.
 pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
+    let working = Arc::clone(&shared);
+    buadive_voice::get_ready_when(move || !working.harness.status().running);
     apply_look(&shared.config.read());
     *state_slot().lock() = Some(NotchWindowState {
         shared: Arc::clone(&shared),
@@ -280,6 +282,31 @@ fn update_caption(st: &mut NotchWindowState) {
         Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
         None => buadive_cursor::clear_caption(),
     }
+}
+
+/// Says an answer from its first words on, while the rest is still being written. A confirmation of
+/// something the user can see is not said.
+fn say_answer(live: &LiveStatus, spoken: &mut Option<Instant>, on: bool) {
+    if !live.draft_text.is_empty() {
+        if on && !buadive_agent::is_receipt(&live.draft_text) {
+            buadive_voice::speak_draft(&live.draft_text);
+        }
+    } else if !live.running && live.output_updated_at != *spoken {
+        *spoken = live.output_updated_at;
+        if on && is_worth_saying(live) {
+            buadive_voice::speak_reply(&live.output_text);
+        } else {
+            buadive_voice::end_draft();
+        }
+    } else {
+        buadive_voice::end_draft();
+    }
+}
+
+fn is_worth_saying(live: &LiveStatus) -> bool {
+    is_compact_output_visible(&live.output_text, live.output_updated_at, None)
+        && !buadive_agent::is_receipt(&live.output_text)
+        && (!live.output_quiet || !live.question.is_empty())
 }
 
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
@@ -498,13 +525,8 @@ fn tick_notch_animation(hwnd: Window) {
         if !live.running {
             st.list_open = false;
         }
-        if !live.running && live.output_updated_at != st.spoken {
-            st.spoken = live.output_updated_at;
-            let cancelled = !is_compact_output_visible(&live.output_text, live.output_updated_at, None);
-            if !cancelled && st.shared.config.read().voice.speak_answers {
-                buadive_voice::speak(&live.output_text);
-            }
-        }
+        let speaks = st.shared.config.read().voice.speak_answers;
+        say_answer(live, &mut st.spoken, speaks);
         if !buadive_cursor::is_synthetic_escape_active() && escape_down() {
             buadive_voice::stop_speaking();
             if live.running {
@@ -614,6 +636,25 @@ fn draw_mic(frame: &mut Pixmap, x: f32, y: f32, scale: f32, alpha: u8, on: bool)
         let stroke = Stroke { width: 1.45, line_cap: LineCap::Round, ..Stroke::default() };
         frame.stroke_path(&p, &paint, &stroke, tr, None);
     }
+}
+
+#[test]
+fn answers_and_questions_are_said_but_not_confirmations() {
+    let live = |text: &str, quiet| LiveStatus {
+        output_text: text.into(), output_updated_at: Some(Instant::now()), output_quiet: quiet, ..Default::default()
+    };
+    for (text, quiet, said) in [
+        ("The shop closes at nine.", false, true),
+        ("Shall I send it to Ana?", false, true),
+        ("Opened YouTube", false, false),
+        ("The tab is there", true, false),
+        ("Cancelled by user.", false, false),
+        ("", false, false),
+    ] {
+        assert_eq!(is_worth_saying(&live(text, quiet)), said, "{text}");
+    }
+    let asks = LiveStatus { question: vec!["Yes".into()], ..live("Shall I send it?", true) };
+    assert!(is_worth_saying(&asks));
 }
 
 #[test]

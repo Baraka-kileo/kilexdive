@@ -1,9 +1,12 @@
 //! Says short results aloud, free and offline: with a voice already on the computer, or with the natural
 //! one that the user can download.
-//! It never waits, never reads out more than about two sentences, and goes quiet the moment the user
-//! talks, presses Esc or says stop.
+//! It never makes anybody wait, starts while the answer is still being written, never reads out more than
+//! about two sentences, and goes quiet the moment the user talks, presses Esc or says stop.
 use buadive_core::SteeringHub;
+use maker::Ask;
 use parking_lot::Mutex;
+use sound::Sound;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
@@ -15,15 +18,22 @@ mod platform;
 #[path = "speak/macos.rs"]
 mod platform;
 
+mod flow;
+mod line;
+mod maker;
 mod natural;
-pub use natural::NaturalVoice;
+mod sound;
+pub use flow::Flow;
+pub use natural::{Engine, NaturalVoice};
 
-const MOST_SENTENCES: usize = 2;
-const MOST_CHARS: usize = 220;
 /// Speakers and rooms are a little late.
 const TAIL: Duration = Duration::from_millis(400);
-/// No answer this short takes longer. Ends a voice that got stuck.
+/// Nothing takes this long. Ends a voice that got stuck.
 const LONGEST: Duration = Duration::from_secs(30);
+/// The voice waits this long for the words of somebody who seems to talk.
+const HELD: Duration = Duration::from_millis(1500);
+/// The speakers stay open this long after the last word.
+const OPEN: Duration = Duration::from_secs(3);
 
 struct Said {
     text: String,
@@ -31,82 +41,54 @@ struct Said {
     ended: Option<Instant>,
 }
 
-static SPEAKING: AtomicBool = AtomicBool::new(false);
+/// The turn that is being said.
+static SPEAKING: AtomicU64 = AtomicU64::new(0);
 /// Goes up when earlier speech is no longer wanted.
 static TURN: AtomicU64 = AtomicU64::new(0);
+/// Somebody seems to talk, so the voice waits.
+static HOLD: AtomicBool = AtomicBool::new(false);
+/// The turn in which that was a mistake once. It does not wait again then.
+static MISHEARD: AtomicU64 = AtomicU64::new(0);
 static SAID: Mutex<Option<Said>> = Mutex::new(None);
 /// Bits of the speed from Settings.
 static RATE: AtomicU32 = AtomicU32::new(1.12f32.to_bits());
 static HUB: Mutex<Option<SteeringHub>> = Mutex::new(None);
 static NATURAL: Mutex<Option<NaturalSetup>> = Mutex::new(None);
+/// The answer that is being written now.
+static TELLING: Mutex<Option<Telling>> = Mutex::new(None);
 
-/// The downloaded voice to use.
+#[derive(Default)]
+struct Telling {
+    flow: Flow,
+    /// 0 until the first piece.
+    turn: u64,
+    len: usize,
+}
+
+/// The downloaded voice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NaturalSetup {
     pub folder: std::path::PathBuf,
-    /// "F1" to "F5" or "M1" to "M5".
+    /// "F1" to "F5" or "M1" to "M5". Empty uses the voice that came with the computer.
     pub voice: String,
     /// A file that the speech runtime lies beside.
     pub beside_runtime: std::path::PathBuf,
 }
 
-/// Used from the next answer on. `None` is the voice that came with the computer.
+/// Used from the next piece on. `None` when it was not downloaded.
 pub fn set_natural_voice(setup: Option<NaturalSetup>) {
     *NATURAL.lock() = setup;
 }
 
-/// Makes sentences on a thread of its own, so that a stop is never late.
-struct Maker(mpsc::Sender<(Vec<String>, NaturalSetup, mpsc::Sender<Vec<u8>>)>);
+/// Loads the voice a little later and makes the samples for Settings, whenever `idle` says that nothing
+/// else is going on.
+pub fn get_ready_when(idle: impl Fn() -> bool + Send + 'static) {
+    maker::set_idle(Box::new(idle));
+}
 
-impl Maker {
-    /// The model takes a few hundred megabytes, so it is let go after this long without a word.
-    const KEPT: Duration = Duration::from_secs(600);
-
-    fn new() -> Self {
-        let (tx, rx) = mpsc::channel::<(Vec<String>, NaturalSetup, mpsc::Sender<Vec<u8>>)>();
-        let started = std::thread::Builder::new().name("buadive-natural-voice".into()).spawn(move || {
-            let mut ready: Option<(NaturalSetup, NaturalVoice)> = None;
-            loop {
-                let (sentences, setup, out) = match rx.recv_timeout(Self::KEPT) {
-                    Ok(job) => job,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        ready = None;
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                };
-                if ready.as_ref().is_none_or(|(now, _)| *now != setup) {
-                    ready = None;
-                    match NaturalVoice::load(&setup.folder, &setup.voice, &setup.beside_runtime) {
-                        Ok(voice) => ready = Some((setup, voice)),
-                        Err(e) => tracing::warn!("The natural voice could not start: {e:#}"),
-                    }
-                }
-                let Some((_, voice)) = &mut ready else { continue };
-                for sentence in sentences {
-                    match voice.say(&sentence, speaking_rate()) {
-                        // Nobody waits for it any more.
-                        Ok(sound) => if out.send(sound).is_err() { break },
-                        Err(e) => {
-                            tracing::warn!("The natural voice could not say an answer: {e:#}");
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        if let Err(e) = started {
-            tracing::warn!("The natural voice could not start: {e}");
-        }
-        Self(tx)
-    }
-
-    /// The sounds arrive one by one. The end without any means that it did not work.
-    fn make(&self, text: &str, setup: NaturalSetup) -> mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.0.send((natural::sentences(text), setup, tx));
-        rx
-    }
+/// `on`: answers are spoken, so the voice should be ready. Costs nothing if it already is.
+pub fn get_ready(on: bool) {
+    maker::ask(Ask::Ready(on));
 }
 
 /// Lets a cancel silence the voice, and gets it ready so that the first answer is not late.
@@ -117,18 +99,99 @@ pub(crate) fn prepare(on: bool, hub: &SteeringHub) {
     }
 }
 
+/// What a turn consists of.
+enum Piece {
+    Words(String),
+    /// One voice of Settings, "" for the one that came with the computer.
+    Sample(String),
+    /// The text changed, so what is not playing yet is not said.
+    Forget,
+    End,
+}
+
+fn new_turn() -> u64 {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    HOLD.store(false, Ordering::SeqCst);
+    SPEAKING.store(turn, Ordering::SeqCst);
+    turn
+}
+
+fn send(turn: u64, pieces: impl IntoIterator<Item = Piece>) {
+    for piece in pieces {
+        let _ = worker().send((turn, piece));
+    }
+}
+
 /// Says a short text and returns at once. A newer text replaces an older one. The caller checks
 /// `voice.speak_answers` first.
 pub fn speak(text: &str) {
-    let words = to_say(text);
-    if words.is_empty() {
-        return;
+    let pieces = Flow::default().more(text, true).unwrap_or_default();
+    if !pieces.is_empty() {
+        send(new_turn(), pieces.into_iter().map(Piece::Words).chain([Piece::End]));
     }
-    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = worker().send((turn, words));
 }
 
-/// Used from the next answer on.
+/// Lets the user hear a voice of Settings at the speed of Settings.
+pub fn play_sample(voice: &str) {
+    send(new_turn(), [Piece::Sample(voice.to_owned()), Piece::End]);
+}
+
+/// The answer so far, while it is being written. Says each piece as soon as it is there.
+pub fn speak_draft(text: &str) {
+    let mut telling = TELLING.lock();
+    let now = telling.get_or_insert_with(Telling::default);
+    if now.len == text.len() {
+        return;
+    }
+    now.len = text.len();
+    now.go_on(text, false);
+}
+
+/// The finished answer. Goes on where the draft was, or says it from the beginning.
+pub fn speak_reply(text: &str) {
+    let telling = TELLING.lock().take();
+    match telling {
+        Some(mut now) if now.turn != 0 => {
+            now.go_on(text, true);
+            send(now.turn, [Piece::End]);
+        }
+        _ => speak(text),
+    }
+}
+
+/// The answer was withdrawn. The piece that is playing is finished, nothing else is said.
+pub fn end_draft() {
+    if let Some(now) = TELLING.lock().take()
+        && now.turn != 0
+    {
+        send(now.turn, [Piece::Forget, Piece::End]);
+    }
+}
+
+impl Telling {
+    fn go_on(&mut self, text: &str, whole: bool) {
+        if self.turn != 0 && TURN.load(Ordering::SeqCst) != self.turn {
+            // The user stopped it.
+            return;
+        }
+        let pieces = self.flow.more(text, whole).unwrap_or_else(|| {
+            if self.turn != 0 {
+                send(self.turn, [Piece::Forget]);
+            }
+            self.flow = Flow::default();
+            self.flow.more(text, whole).unwrap_or_default()
+        });
+        if pieces.is_empty() {
+            return;
+        }
+        if self.turn == 0 {
+            self.turn = new_turn();
+        }
+        send(self.turn, pieces.into_iter().map(Piece::Words));
+    }
+}
+
+/// Used from the next piece on.
 pub fn set_speaking_rate(rate: f32) {
     RATE.store(rate.clamp(0.5, 2.).to_bits(), Ordering::Relaxed);
 }
@@ -139,11 +202,27 @@ fn speaking_rate() -> f32 {
 
 pub fn stop_speaking() {
     TURN.fetch_add(1, Ordering::SeqCst);
-    SPEAKING.store(false, Ordering::SeqCst);
+    HOLD.store(false, Ordering::SeqCst);
 }
 
 pub fn is_speaking() -> bool {
-    SPEAKING.load(Ordering::SeqCst)
+    let turn = TURN.load(Ordering::SeqCst);
+    turn != 0 && SPEAKING.load(Ordering::SeqCst) == turn
+}
+
+/// Somebody seems to talk: silent at once, until their words show what they want.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn hold() {
+    if is_speaking() && MISHEARD.load(Ordering::SeqCst) != TURN.load(Ordering::SeqCst) {
+        HOLD.store(true, Ordering::SeqCst);
+    }
+}
+
+/// It was a cough or the app's own voice, so it goes on. After words it was stopped, and stays silent.
+pub(crate) fn release() {
+    if HOLD.swap(false, Ordering::SeqCst) {
+        MISHEARD.store(TURN.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
 }
 
 /// What the microphone may be hearing from the speakers now.
@@ -153,142 +232,152 @@ pub(crate) fn in_the_air() -> Option<String> {
     said.ended.is_none_or(|end| end.elapsed() <= TAIL).then(|| said.text.clone())
 }
 
-fn worker() -> &'static mpsc::Sender<(u64, String)> {
-    static WORKER: OnceLock<mpsc::Sender<(u64, String)>> = OnceLock::new();
+fn now_saying(text: &str) {
+    let before = in_the_air().map_or(String::new(), |before| before + " ");
+    *SAID.lock() = Some(Said { text: before + text, ended: None });
+}
+
+fn silent_now() {
+    if let Some(said) = SAID.lock().as_mut() {
+        said.ended.get_or_insert_with(Instant::now);
+    }
+}
+
+type Orders = mpsc::Receiver<(u64, Piece)>;
+
+fn worker() -> &'static mpsc::Sender<(u64, Piece)> {
+    static WORKER: OnceLock<mpsc::Sender<(u64, Piece)>> = OnceLock::new();
     WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
-        if let Err(e) = std::thread::Builder::new().name("buadive-speak".into()).spawn(move || run(rx)) {
+        if let Err(e) = std::thread::Builder::new().name("buadive-speak".into()).spawn(move || run(&rx)) {
             tracing::warn!("Spoken answers could not start: {e}");
         }
         tx
     })
 }
 
-fn run(rx: mpsc::Receiver<(u64, String)>) {
-    let mut voice = match platform::Voice::new() {
-        Ok(voice) => voice,
-        Err(e) => {
-            tracing::warn!("No voice for spoken answers: {e:#}");
-            return;
-        }
-    };
-    let mut maker: Option<Maker> = None;
-    while let Ok((turn, text)) = rx.recv() {
-        let wanted = || TURN.load(Ordering::SeqCst) == turn;
-        if !wanted() {
-            continue;
-        }
-        let hub = HUB.lock().clone();
-        let epoch = hub.as_ref().map(SteeringHub::cancel_epoch);
-        *SAID.lock() = Some(Said { text: text.clone(), ended: None });
-        SPEAKING.store(true, Ordering::SeqCst);
-        let since = Instant::now();
-        let go_on = || since.elapsed() < LONGEST && wanted() && !platform::escape_down()
-            && hub.as_ref().map(SteeringHub::cancel_epoch) == epoch;
-        let setup = NATURAL.lock().clone().filter(|_| platform::PLAYS_SOUND);
-        let natural = setup.is_some_and(|setup| {
-            say_naturally(&mut voice, &maker.get_or_insert_with(Maker::new).make(&text, setup), &go_on)
-        });
-        // Without the natural voice the usual one still answers.
-        if !natural && go_on() {
-            match voice.start(&text) {
-                Ok(()) => wait_for(&mut voice, &go_on),
-                Err(e) => tracing::warn!("Could not say an answer: {e:#}"),
-            }
-        }
-        voice.stop();
-        if let Some(said) = SAID.lock().as_mut() {
-            said.ended = Some(Instant::now());
-        }
-        SPEAKING.store(false, Ordering::SeqCst);
-    }
+/// What plays the sounds. A test has its own.
+trait Plays {
+    fn begin(&mut self, turn: u64);
+    /// Another sound can be handed over, and follows the one that plays now.
+    fn has_room(&mut self) -> bool;
+    fn play(&mut self, sound: Sound) -> anyhow::Result<()>;
+    /// For a voice that makes its own sound.
+    fn say(&mut self, text: &str) -> anyhow::Result<()>;
+    fn busy(&mut self) -> bool;
+    fn stop(&mut self);
 }
 
-fn wait_for(voice: &mut platform::Voice, go_on: &impl Fn() -> bool) {
-    while voice.busy() && go_on() {
-        std::thread::sleep(Duration::from_millis(15));
-    }
-}
+/// The sound arrives once. The end without any means that it did not work.
+type Coming = mpsc::Receiver<Sound>;
 
-/// Plays the sentences as they are made. False when there was no sound at all.
-fn say_naturally(voice: &mut platform::Voice, sounds: &mpsc::Receiver<Vec<u8>>, go_on: &impl Fn() -> bool) -> bool {
-    let mut any = false;
-    while go_on() {
-        match sounds.recv_timeout(Duration::from_millis(15)) {
-            Ok(sound) => match voice.play(&sound) {
-                Ok(()) => {
-                    any = true;
-                    wait_for(voice, go_on);
+fn run(orders: &Orders) {
+    let mut player = line::Player::default();
+    let mut make = |turn, piece: &Piece| maker::order(turn, piece);
+    let mut next = None;
+    loop {
+        let order = match next.take() {
+            Some(order) => order,
+            None if player.is_open() => match orders.recv_timeout(OPEN) {
+                Ok(order) => order,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    player.close();
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!("Could not play an answer: {e:#}");
-                    return any;
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             },
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return any,
+            None => match orders.recv() {
+                Ok(order) => order,
+                Err(_) => return,
+            },
+        };
+        if TURN.load(Ordering::SeqCst) == order.0 {
+            next = one_turn(order, orders, &mut player, &mut make);
         }
     }
-    // Stopped by the user, so nothing else should start.
-    true
 }
 
-/// The part of an answer worth hearing, without markdown, addresses and lists.
-fn to_say(text: &str) -> String {
-    let mut words: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim().trim_start_matches(['#', '-', '*', '>', '•']).trim();
-        for word in line.split_whitespace() {
-            // "[the report](https://...)" keeps its words.
-            let word = word.split_once("](").map_or(word, |(name, rest)| {
-                if rest.contains(')') { name } else { word }
-            });
-            let word: String = word.chars().filter(|c| !matches!(c, '*' | '`' | '_' | '[' | ']' | '#')).collect();
-            if word.contains("://") || word.starts_with("www.") {
-                continue;
-            }
-            if word.chars().any(char::is_alphanumeric) {
-                words.push(word);
-            } else if let Some(last) = words.last_mut()
-                && !last.ends_with(['.', '!', '?', ',', ':', ';'])
-                && word.chars().any(|c| matches!(c, '-' | '–' | '—'))
-            {
-                // A dash is a short pause.
-                last.push(',');
-            }
-        }
-        // A new line is a pause too.
-        if let Some(last) = words.last_mut()
-            && !last.ends_with(['.', '!', '?', ',', ':', ';'])
-        {
-            last.push('.');
-        }
-    }
-
-    let mut out = String::new();
-    let mut sentences = 0;
-    let mut sentence_end = 0;
-    for word in &words {
-        if out.chars().count() + word.chars().count() + 1 > MOST_CHARS {
-            // Ends at the last full sentence, or at a word if the first one is this long.
-            if sentence_end > 0 {
-                out.truncate(sentence_end);
-            }
-            break;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-        if word.ends_with(['.', '!', '?']) {
-            sentences += 1;
-            sentence_end = out.len();
-            if sentences == MOST_SENTENCES {
+/// Makes and plays the pieces of one turn, the next one while the one before plays. Returns an order of
+/// a newer turn.
+fn one_turn(
+    first: (u64, Piece), orders: &Orders, player: &mut impl Plays, make: &mut impl FnMut(u64, &Piece) -> Coming,
+) -> Option<(u64, Piece)> {
+    let turn = first.0;
+    let hub = HUB.lock().clone();
+    let epoch = hub.as_ref().map(SteeringHub::cancel_epoch);
+    let mut moved = Instant::now();
+    let mut held: Option<Instant> = None;
+    let mut coming: VecDeque<(String, Coming)> = VecDeque::new();
+    let mut open = true;
+    let mut order = Some(first);
+    let mut newer = None;
+    player.begin(turn);
+    loop {
+        while let Some((of, piece)) = order.take().or_else(|| orders.try_recv().ok()) {
+            if of != turn {
+                newer = Some((of, piece));
                 break;
             }
+            moved = Instant::now();
+            match piece {
+                Piece::End => open = false,
+                Piece::Forget => coming.clear(),
+                Piece::Words(_) | Piece::Sample(_) => {
+                    let sound = make(turn, &piece);
+                    let text = if let Piece::Words(text) = piece { text } else { maker::SAMPLE.to_owned() };
+                    coming.push_back((text, sound));
+                }
+            }
+        }
+        let stopped = TURN.load(Ordering::SeqCst) != turn || platform::escape_down()
+            || hub.as_ref().map(SteeringHub::cancel_epoch) != epoch;
+        if stopped || newer.is_some() || moved.elapsed() > LONGEST {
+            // The rest of this answer is not wanted either.
+            let _ = TURN.compare_exchange(turn, turn + 1, Ordering::SeqCst, Ordering::SeqCst);
+            break;
+        }
+        if HOLD.load(Ordering::SeqCst) {
+            if held.get_or_insert_with(Instant::now).elapsed() > HELD {
+                release();
+            }
+        } else {
+            held = None;
+        }
+        let busy = player.busy();
+        if let Some((text, sound)) = coming.front() {
+            if player.has_room() {
+                let ready = match sound.try_recv() {
+                    Ok(sound) => Some(player.play(sound)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) if platform::PLAYS_SOUND => Some(Ok(())),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(player.say(text)),
+                };
+                if let Some(played) = ready {
+                    match played {
+                        Ok(()) => now_saying(text),
+                        Err(e) => tracing::warn!("Could not say an answer: {e:#}"),
+                    }
+                    moved = Instant::now();
+                    coming.pop_front();
+                    continue;
+                }
+            }
+        } else if !busy && !open {
+            break;
+        }
+        if !busy {
+            silent_now();
+        }
+        match orders.recv_timeout(Duration::from_millis(10)) {
+            Ok(new) => order = Some(new),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => open = false,
         }
     }
-    out
+    player.stop();
+    silent_now();
+    let _ = SPEAKING.compare_exchange(turn, 0, Ordering::SeqCst, Ordering::SeqCst);
+    newer
 }
 
 /// Who a transcript heard during a spoken answer belongs to.
@@ -388,28 +477,114 @@ pub(crate) fn without_own_voice<'a>(said: &str, heard: &'a str) -> &'a str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_words_worth_hearing_are_said() {
-        for (text, said) in [
-            ("**YouTube** is `open`", "YouTube is open."),
-            ("See [the report](https://a.example/x?y=1) now.", "See the report now."),
-            ("Done. More at https://example.com/a/b", "Done. More at."),
-            ("# Result\n- Milk\n- Eggs\n- Flour", "Result. Milk."),
-            ("Ready - shall I send it?", "Ready, shall I send it?"),
-            ("It costs 3.50 today. It was 4 before. It may drop.", "It costs 3.50 today. It was 4 before."),
-            ("  \n ** ", ""),
-        ] {
-            assert_eq!(to_say(text), said, "{text}");
+    /// The statics belong to one test at a time.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    /// Plays 40 ms for every sound, and writes down what it was told.
+    #[derive(Default)]
+    struct Pretend {
+        until: Vec<Instant>,
+        played: Vec<usize>,
+    }
+
+    impl Plays for Pretend {
+        fn begin(&mut self, _turn: u64) {}
+        fn has_room(&mut self) -> bool {
+            self.until.iter().filter(|t| **t > Instant::now()).count() < 2
+        }
+        fn play(&mut self, sound: Sound) -> anyhow::Result<()> {
+            let from = self.until.last().copied().unwrap_or_else(Instant::now).max(Instant::now());
+            self.until.push(from + Duration::from_millis(40));
+            self.played.push(sound.samples.len());
+            Ok(())
+        }
+        fn say(&mut self, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn busy(&mut self) -> bool {
+            self.until.last().is_some_and(|t| *t > Instant::now())
+        }
+        fn stop(&mut self) {
+            self.until.clear();
         }
     }
 
+    /// A sound as long as its text, made after `wait`.
+    fn made(wait: u64) -> impl FnMut(u64, &Piece) -> Coming {
+        move |_, piece| {
+            let (tx, rx) = mpsc::channel();
+            if let Piece::Words(text) = piece {
+                let samples = vec![0.; text.len()];
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    let _ = tx.send(Sound { rate: 48_000, samples });
+                });
+            }
+            rx
+        }
+    }
+
+    fn words(text: &str) -> Piece {
+        Piece::Words(text.into())
+    }
+
     #[test]
-    fn long_answers_are_cut_at_a_sentence_or_a_word() {
-        let long = format!("Short one. {}", "word ".repeat(100));
-        assert_eq!(to_say(&long), "Short one.");
-        let endless = to_say(&"word ".repeat(100));
-        assert!(endless.len() <= MOST_CHARS && endless.ends_with("word"));
-        assert!(to_say(&"é".repeat(500)).is_empty(), "one endless word is not said");
+    fn pieces_are_played_in_order_and_a_changed_text_is_left_out() {
+        let _alone = ALONE.lock();
+        let (tx, rx) = mpsc::channel();
+        let turn = new_turn();
+        for piece in [words("12"), words("123"), Piece::End] {
+            tx.send((turn, piece)).unwrap();
+        }
+        let mut player = Pretend::default();
+        assert!(is_speaking());
+        assert!(one_turn((turn, words("1")), &rx, &mut player, &mut made(5)).is_none());
+        assert!(player.played == [1, 2, 3] && !is_speaking(), "{:?}", player.played);
+
+        let turn = new_turn();
+        for piece in [Piece::Forget, words("1234"), Piece::End] {
+            tx.send((turn, piece)).unwrap();
+        }
+        let mut player = Pretend::default();
+        one_turn((turn, words("1")), &rx, &mut player, &mut made(5));
+        assert_eq!(player.played, [4]);
+    }
+
+    #[test]
+    fn a_stop_or_a_newer_answer_ends_it_at_once() {
+        let _alone = ALONE.lock();
+        let (tx, rx) = mpsc::channel();
+        let turn = new_turn();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(60));
+            stop_speaking();
+        });
+        let since = Instant::now();
+        let mut player = Pretend::default();
+        // The text never ends, as when an answer is still being written.
+        assert!(one_turn((turn, words("1")), &rx, &mut player, &mut made(5)).is_none());
+        assert!(since.elapsed() < Duration::from_millis(160), "{:?}", since.elapsed());
+
+        let turn = new_turn();
+        let later = new_turn();
+        tx.send((later, words("new"))).unwrap();
+        let next = one_turn((turn, words("1")), &rx, &mut player, &mut made(5));
+        assert!(next.is_some_and(|(turn, _)| turn == later) && is_speaking(), "the new one is still to come");
+        stop_speaking();
+    }
+
+    #[test]
+    fn a_cough_holds_the_voice_only_once() {
+        let _alone = ALONE.lock();
+        new_turn();
+        hold();
+        assert!(HOLD.load(Ordering::SeqCst));
+        release();
+        hold();
+        assert!(!HOLD.load(Ordering::SeqCst), "it would stutter");
+        stop_speaking();
+        release();
+        assert!(!is_speaking());
     }
 
     #[test]

@@ -1,9 +1,23 @@
 //! The voice chosen in System Settings, through the `say` command that comes with macOS.
+use super::sound::Sound;
 use anyhow::Result;
 use std::process::{Child, Command, Stdio};
 
 /// Only the voice of the system for now.
 pub(super) const PLAYS_SOUND: bool = false;
+
+/// `say` plays its sound itself.
+pub(super) struct Basic;
+
+impl Basic {
+    pub fn new() -> Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn sound(&mut self, _text: &str, _rate: f32) -> Result<Sound> {
+        anyhow::bail!("not on a Mac yet")
+    }
+}
 
 pub(super) struct Voice(Option<Child>);
 
@@ -41,6 +55,12 @@ impl Voice {
             let _ = child.wait();
         }
     }
+}
+
+pub(super) fn low_priority(_on: bool) {}
+
+pub(super) fn memory_is_short() -> bool {
+    true
 }
 
 /// Esc during a job already arrives as a cancel.

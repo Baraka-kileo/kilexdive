@@ -1,12 +1,13 @@
 //! A natural voice that runs on this computer: Supertonic 3 (code MIT, model OpenRAIL-M), downloaded
 //! by the user in Settings. The steps follow Supertone's own Rust example.
+use super::sound::Sound;
 use crate::silero::ensure_ort_env;
 use anyhow::{Result, anyhow, ensure};
 use ort::session::Session;
 use ort::value::Tensor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const RATE: usize = 44_100;
+const RATE: u32 = 44_100;
 /// Samples that one step of the model stands for, and the numbers it uses for each.
 const FRAME: usize = 512 * 6;
 const DEPTH: usize = 24 * 6;
@@ -42,12 +43,31 @@ impl Style {
     }
 }
 
+/// How the model uses the processor.
+#[derive(Debug, Clone, Copy)]
+pub struct Engine {
+    pub threads: usize,
+    /// Threads stay awake between two parts of the work. Faster on an idle computer, but it takes the
+    /// processor away from everybody else.
+    pub spin: bool,
+    /// Splits the work finer, so that fast cores do not wait for slow ones.
+    pub fine: bool,
+}
+
+impl Engine {
+    pub fn usual() -> Self {
+        Self { threads: std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6), spin: true, fine: false }
+    }
+}
+
 pub struct NaturalVoice {
     lengths: Session,
     words: Session,
     sound: Session,
     wave: Session,
     letters: Vec<i64>,
+    folder: PathBuf,
+    voice: String,
     tone: Style,
     pace: Style,
 }
@@ -56,27 +76,53 @@ impl NaturalVoice {
     /// `folder` holds the downloaded files, `voice` is "F1" to "F5" or "M1" to "M5". The runtime lies
     /// beside `beside_runtime`.
     pub fn load(folder: &Path, voice: &str, beside_runtime: &Path) -> Result<Self> {
+        Self::load_with(folder, voice, beside_runtime, Engine::usual())
+    }
+
+    pub fn load_with(folder: &Path, voice: &str, beside_runtime: &Path, engine: Engine) -> Result<Self> {
         let env = ensure_ort_env(beside_runtime)?;
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6);
         let open = |name: &str| -> Result<Session> {
-            Session::builder(&env).map_err(|e| anyhow!("Session::builder: {e}"))?
-                .with_intra_threads(threads).map_err(|e| anyhow!("with_intra_threads: {e}"))?
-                .commit_from_file(folder.join(name)).map_err(|e| anyhow!("{name}: {e}"))
+            let mut builder = Session::builder(&env).map_err(|e| anyhow!("Session::builder: {e}"))?
+                .with_intra_threads(engine.threads).map_err(|e| anyhow!("with_intra_threads: {e}"))?
+                .with_intra_op_spinning(engine.spin).map_err(|e| anyhow!("with_intra_op_spinning: {e}"))?;
+            if engine.fine {
+                builder = builder.with_dynamic_block_base(4).map_err(|e| anyhow!("with_dynamic_block_base: {e}"))?;
+            }
+            builder.commit_from_file(folder.join(name)).map_err(|e| anyhow!("{name}: {e}"))
         };
-        let style: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join(format!("{voice}.json")))?)?;
+        let (tone, pace) = styles(folder, voice)?;
         Ok(Self {
             lengths: open("duration_predictor.onnx")?,
             words: open("text_encoder.onnx")?,
             sound: open("vector_estimator.onnx")?,
             wave: open("vocoder.onnx")?,
             letters: serde_json::from_slice(&std::fs::read(folder.join("unicode_indexer.json"))?)?,
-            tone: Style::read(&style, "style_ttl")?,
-            pace: Style::read(&style, "style_dp")?,
+            folder: folder.to_owned(),
+            voice: voice.to_owned(),
+            tone,
+            pace,
         })
     }
 
-    /// One sentence as a WAV file. `rate` is the speed from Settings.
+    /// Another voice is only another small file. The model stays.
+    pub fn use_voice(&mut self, voice: &str) -> Result<()> {
+        if self.voice != voice {
+            (self.tone, self.pace) = styles(&self.folder, voice)?;
+            self.voice = voice.to_owned();
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_in(&self, folder: &Path) -> bool {
+        self.folder == folder
+    }
+
+    /// One piece as a WAV file. `rate` is the speed from Settings.
     pub fn say(&mut self, text: &str, rate: f32) -> Result<Vec<u8>> {
+        Ok(self.sound(text, rate)?.to_wav())
+    }
+
+    pub(super) fn sound(&mut self, text: &str, rate: f32) -> Result<Sound> {
         let ids: Vec<i64> = prepared(text).chars()
             .map(|c| self.letters.get(c as usize).copied().unwrap_or(-1))
             .filter(|id| *id >= 0)
@@ -121,7 +167,7 @@ impl NaturalVoice {
             "latent" => Tensor::from_array(([1usize, DEPTH, frames], latent))?,
         ])?;
         let (_, wave) = out[0].try_extract_tensor::<f32>()?;
-        Ok(wav(&wave[..samples.min(wave.len())]))
+        Ok(Sound { rate: RATE, samples: wave[..samples.min(wave.len())].to_vec() })
     }
 }
 
@@ -159,20 +205,9 @@ fn prepared(text: &str) -> String {
     format!("<en>{out}</en>")
 }
 
-/// Sentences, so that the first one can be heard while the next is made.
-pub(super) fn sentences(text: &str) -> Vec<String> {
-    let mut all: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        match all.last_mut() {
-            // A very short one ("Done.") sounds better together with the next.
-            Some(now) if !(now.ends_with(['.', '!', '?']) && now.len() > 12) => {
-                now.push(' ');
-                now.push_str(word);
-            }
-            _ => all.push(word.to_owned()),
-        }
-    }
-    all
+fn styles(folder: &Path, voice: &str) -> Result<(Style, Style)> {
+    let style: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join(format!("{voice}.json")))?)?;
+    Ok((Style::read(&style, "style_ttl")?, Style::read(&style, "style_dp")?))
 }
 
 /// The same noise every time, so that a sentence always sounds the same.
@@ -187,25 +222,6 @@ fn noise(count: usize) -> Vec<f32> {
     (0..count).map(|_| ((-2. * unit().ln()).sqrt() * (std::f64::consts::TAU * unit()).cos()) as f32).collect()
 }
 
-fn wav(samples: &[f32]) -> Vec<u8> {
-    let size = samples.len() as u32 * 2;
-    let mut out = Vec::with_capacity(44 + size as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + size).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&[1, 0, 1, 0]);
-    out.extend_from_slice(&(RATE as u32).to_le_bytes());
-    out.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
-    out.extend_from_slice(&[2, 0, 16, 0]);
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&size.to_le_bytes());
-    for s in samples {
-        out.extend_from_slice(&((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,17 +231,13 @@ mod tests {
         assert_eq!(prepared("Ready – shall I send it ?"), "<en>Ready - shall I send it?</en>");
         assert_eq!(prepared("YouTube is open"), "<en>YouTube is open.</en>");
         assert_eq!(prepared("Café"), "<en>Cafe\u{301}.</en>");
-        assert_eq!(sentences("Done. YouTube is open. Shall I play it?"), ["Done. YouTube is open.", "Shall I play it?"]);
-        assert!(sentences(" ").is_empty());
     }
 
     #[test]
-    fn noise_is_even_and_a_wav_has_its_size() {
+    fn noise_is_even() {
         let n = noise(20_000);
         let mean = n.iter().sum::<f32>() / n.len() as f32;
         let spread = n.iter().map(|v| v * v).sum::<f32>() / n.len() as f32;
         assert!(mean.abs() < 0.03 && (spread - 1.).abs() < 0.05, "{mean} {spread}");
-        let file = wav(&[0., 1., -1.]);
-        assert!(file.len() == 50 && file[40..44] == 6u32.to_le_bytes());
     }
 }
