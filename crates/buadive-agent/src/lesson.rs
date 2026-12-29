@@ -440,9 +440,10 @@ impl Voice {
         spoken::stop();
     }
 
-    /// Says this step now. If the voice has come here by itself, it simply goes on.
-    fn say(&mut self, step: usize, text: &str) -> u64 {
-        if let Some(id) = self.part(step) && (spoken_part() == Some(id) || part_ended(id)) {
+    /// Says this step now. If the voice has come here by itself, it simply goes on. `again` is for a mark
+    /// that only moved, so what was said is not repeated.
+    fn say(&mut self, step: usize, text: &str, again: bool) -> u64 {
+        if let Some(id) = self.part(step) && (spoken_part() == Some(id) || again && part_ended(id)) {
             return id;
         }
         self.hush();
@@ -456,6 +457,10 @@ async fn told(words: usize, voice: Option<u64>, next: Option<u64>) {
     let Some(id) = voice else { return tokio::time::sleep(pace(words)).await };
     while since.elapsed() < VOICE_ENDS && !goes_on(spoken_part(), next, part_ended, id) {
         tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    // The user spoke, which silences the voice. What they say comes before the next part.
+    if next.is_some_and(|n| spoken_part() != Some(n)) || since.elapsed() < Duration::from_millis(100) * words as u32 {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
     }
 }
 
@@ -524,7 +529,7 @@ impl ToolExecutor {
         }
         notch_line(live, "Click a number, or say it");
         let mut voice = Voice::default();
-        if cfg.voice.speak_answers { stage.spoke = true; voice.say(0, sentence); }
+        if cfg.voice.speak_answers { stage.spoke = true; voice.say(0, sentence, false); }
         let mut course = Course::new(Way::Choose, stops.len());
         let end = tokio::time::Instant::now() + CHOOSING;
         loop {
@@ -543,7 +548,7 @@ impl ToolExecutor {
                 }
                 Do::Repeat => {
                     touches = show_guide(marks(), look)?;
-                    if cfg.voice.speak_answers { voice.hush(); voice.say(0, sentence); }
+                    if cfg.voice.speak_answers { voice.hush(); voice.say(0, sentence, false); }
                 }
                 Do::Stop => return give_up(hub).await,
                 _ => {}
@@ -587,7 +592,7 @@ impl ToolExecutor {
             let mut spoken = None;
             if way != Way::Lesson && aloud && !stop.say.is_empty() {
                 stage.spoke = true;
-                let id = voice.say(i, &stop.say);
+                let id = voice.say(i, &stop.say, std::mem::take(&mut hush));
                 begins(id).await;
                 let next = stops.get(i + 1).filter(|n| way == Way::Parts && !n.say.is_empty())
                     .map(|n| voice.part(i + 1).unwrap_or_else(|| voice.add(i + 1, &n.say)));
