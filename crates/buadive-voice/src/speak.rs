@@ -22,9 +22,11 @@ mod flow;
 mod line;
 mod maker;
 mod natural;
+mod parts;
 mod sound;
 pub use flow::Flow;
 pub use natural::{Engine, NaturalVoice};
+pub use parts::{part_ended, say_part, spoken_part};
 
 /// Speakers and rooms are a little late.
 const TAIL: Duration = Duration::from_millis(400);
@@ -88,6 +90,7 @@ pub fn get_ready_when(idle: impl Fn() -> bool + Send + 'static) {
 
 /// `on`: answers are spoken, so the voice should be ready. Costs nothing if it already is.
 pub fn get_ready(on: bool) {
+    parts::ON.store(on, Ordering::SeqCst);
     maker::ask(Ask::Ready(on));
 }
 
@@ -104,9 +107,21 @@ enum Piece {
     Words(String),
     /// One voice of Settings, "" for the one that came with the computer.
     Sample(String),
+    /// Nothing that can be said, so only the time to read it.
+    Quiet(Duration),
+    PartStart(u64),
+    PartEnd(u64),
     /// The text changed, so what is not playing yet is not said.
     Forget,
     End,
+}
+
+/// What was handed to the player or waits for it, in order.
+enum Next {
+    Sound(String, Coming),
+    Quiet(Duration),
+    /// A part begins or ends here.
+    Mark(u64, bool),
 }
 
 fn new_turn() -> u64 {
@@ -127,7 +142,8 @@ fn send(turn: u64, pieces: impl IntoIterator<Item = Piece>) {
 pub fn speak(text: &str) {
     let pieces = Flow::default().more(text, true).unwrap_or_default();
     if !pieces.is_empty() {
-        send(new_turn(), pieces.into_iter().map(Piece::Words).chain([Piece::End]));
+        let turn = parts::turn().unwrap_or_else(new_turn);
+        send(turn, pieces.into_iter().map(Piece::Words).chain([Piece::End]));
     }
 }
 
@@ -185,7 +201,7 @@ impl Telling {
             return;
         }
         if self.turn == 0 {
-            self.turn = new_turn();
+            self.turn = parts::turn().unwrap_or_else(new_turn);
         }
         send(self.turn, pieces.into_iter().map(Piece::Words));
     }
@@ -265,6 +281,8 @@ trait Plays {
     /// For a voice that makes its own sound.
     fn say(&mut self, text: &str) -> anyhow::Result<()>;
     fn busy(&mut self) -> bool;
+    /// Seconds of what it was given that were not heard yet.
+    fn left(&mut self) -> f32;
     fn stop(&mut self);
 }
 
@@ -307,7 +325,13 @@ fn one_turn(
     let epoch = hub.as_ref().map(SteeringHub::cancel_epoch);
     let mut moved = Instant::now();
     let mut held: Option<Instant> = None;
-    let mut coming: VecDeque<(String, Coming)> = VecDeque::new();
+    let mut coming: VecDeque<Next> = VecDeque::new();
+    // Seconds handed over in this turn, and where in them parts begin and end.
+    let mut given = 0f32;
+    let mut marks: VecDeque<(f32, u64, bool)> = VecDeque::new();
+    // Silence in place of a sound, and whether a part is being handed over.
+    let mut quiet: Option<Instant> = None;
+    let mut in_part = false;
     let mut open = true;
     let mut order = Some(first);
     let mut newer = None;
@@ -321,11 +345,18 @@ fn one_turn(
             moved = Instant::now();
             match piece {
                 Piece::End => open = false,
-                Piece::Forget => coming.clear(),
+                // Parts are not the answer that changed.
+                Piece::Forget => {
+                    let last = coming.iter().rposition(|n| matches!(n, Next::Mark(..))).map_or(0, |i| i + 1);
+                    coming.truncate(last);
+                }
+                Piece::Quiet(time) => coming.push_back(Next::Quiet(time)),
+                Piece::PartStart(id) => coming.push_back(Next::Mark(id, true)),
+                Piece::PartEnd(id) => coming.push_back(Next::Mark(id, false)),
                 Piece::Words(_) | Piece::Sample(_) => {
                     let sound = make(turn, &piece);
                     let text = if let Piece::Words(text) = piece { text } else { maker::SAMPLE.to_owned() };
-                    coming.push_back((text, sound));
+                    coming.push_back(Next::Sound(text, sound));
                 }
             }
         }
@@ -343,26 +374,57 @@ fn one_turn(
         } else {
             held = None;
         }
-        let busy = player.busy();
-        if let Some((text, sound)) = coming.front() {
-            if player.has_room() {
-                let ready = match sound.try_recv() {
-                    Ok(sound) => Some(player.play(sound)),
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) if platform::PLAYS_SOUND => Some(Ok(())),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(player.say(text)),
-                };
-                if let Some(played) = ready {
-                    match played {
-                        Ok(()) => now_saying(text),
-                        Err(e) => tracing::warn!("Could not say an answer: {e:#}"),
-                    }
-                    moved = Instant::now();
-                    coming.pop_front();
-                    continue;
-                }
+        quiet = quiet.filter(|end| *end > Instant::now());
+        let still = quiet.map_or(0., |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
+        let heard = given - still.max(player.left());
+        while let Some((_, id, begins)) = marks.pop_front_if(|m| m.0 <= heard + 0.005) {
+            parts::heard(turn, id, begins);
+        }
+        let busy = player.busy() || quiet.is_some();
+        let next = match coming.front() {
+            Some(Next::Mark(id, begins)) => {
+                (in_part, _) = (*begins, marks.push_back((given, *id, *begins)));
+                true
             }
-        } else if !busy && !open {
+            Some(Next::Quiet(time)) if !busy => {
+                (given, quiet) = (given + time.as_secs_f32(), Some(Instant::now() + *time));
+                true
+            }
+            Some(Next::Sound(text, sound)) if quiet.is_none() && player.has_room() => {
+                let played = match sound.try_recv() {
+                    Ok(sound) => {
+                        let long = sound.samples.len() as f32 / sound.rate.max(1) as f32;
+                        Some(player.play(sound).map(|()| long))
+                    }
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) if platform::PLAYS_SOUND => Some(Err(anyhow::anyhow!("no sound was made"))),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(player.say(text).map(|()| parts::reading_time(text).as_secs_f32())),
+                };
+                match &played {
+                    Some(Ok(long)) => {
+                        given += long;
+                        now_saying(text);
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!("Could not say an answer: {e:#}");
+                        if in_part {
+                            // The marks of this part still need their time.
+                            let time = parts::reading_time(text);
+                            (given, quiet) = (given + time.as_secs_f32(), Some(Instant::now() + time));
+                        }
+                    }
+                    None => {}
+                }
+                played.is_some()
+            }
+            _ => false,
+        };
+        if next {
+            moved = Instant::now();
+            coming.pop_front();
+            continue;
+        }
+        if coming.is_empty() && !busy && !open {
             break;
         }
         if !busy {
@@ -495,11 +557,14 @@ mod tests {
         fn play(&mut self, sound: Sound) -> anyhow::Result<()> {
             let from = self.until.last().copied().unwrap_or_else(Instant::now).max(Instant::now());
             self.until.push(from + Duration::from_millis(40));
-            self.played.push(sound.samples.len());
+            self.played.push(sound.samples.len() - 1920);
             Ok(())
         }
         fn say(&mut self, _text: &str) -> anyhow::Result<()> {
             Ok(())
+        }
+        fn left(&mut self) -> f32 {
+            self.until.last().map_or(0., |t| t.saturating_duration_since(Instant::now()).as_secs_f32())
         }
         fn busy(&mut self) -> bool {
             self.until.last().is_some_and(|t| *t > Instant::now())
@@ -514,7 +579,7 @@ mod tests {
         move |_, piece| {
             let (tx, rx) = mpsc::channel();
             if let Piece::Words(text) = piece {
-                let samples = vec![0.; text.len()];
+                let samples = vec![0.; 1920 + text.len()];
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(wait));
                     let _ = tx.send(Sound { rate: 48_000, samples });
@@ -571,6 +636,51 @@ mod tests {
         let next = one_turn((turn, words("1")), &rx, &mut player, &mut made(5));
         assert!(next.is_some_and(|(turn, _)| turn == later) && is_speaking(), "the new one is still to come");
         stop_speaking();
+    }
+
+    #[test]
+    fn parts_begin_and_end_with_the_voice() {
+        let _alone = ALONE.lock();
+        let (tx, rx) = mpsc::channel();
+        let turn = new_turn();
+        for piece in [
+            words("a"), words("b"), Piece::PartEnd(1), Piece::PartStart(2), words("c"), Piece::PartEnd(2), Piece::End,
+        ] {
+            tx.send((turn, piece)).unwrap();
+        }
+        parts::pretend(turn, &[1, 2]);
+        assert!(!part_ended(1) && !part_ended(2) && spoken_part().is_none());
+        let watch = std::thread::spawn(|| {
+            let since = Instant::now();
+            let mut seen = Vec::new();
+            while !part_ended(2) && since.elapsed() < Duration::from_secs(3) {
+                let now = spoken_part();
+                if now.is_some() && seen.last().is_none_or(|(id, _)| Some(*id) != now) {
+                    seen.extend(now.map(|id| (id, part_ended(1))));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            (seen, since.elapsed())
+        });
+        one_turn((turn, Piece::PartStart(1)), &rx, &mut Pretend::default(), &mut made(5));
+        let (seen, took) = watch.join().unwrap();
+        assert_eq!(seen, [(1, false), (2, true)]);
+        assert!(took >= Duration::from_millis(110) && spoken_part().is_none() && part_ended(1), "{took:?}");
+    }
+
+    #[test]
+    fn without_a_voice_parts_last_as_long_as_reading_and_stop_ends_them() {
+        let _alone = ALONE.lock();
+        parts::ON.store(false, Ordering::SeqCst);
+        stop_speaking();
+        say_part(7, "This is the coil.");
+        say_part(8, "");
+        assert!(spoken_part() == Some(7) && !part_ended(8) && part_ended(99));
+        assert!(!is_speaking());
+        std::thread::sleep(parts::reading_time("This is the coil.") + Duration::from_millis(50));
+        assert!(part_ended(7) && spoken_part() == Some(8));
+        stop_speaking();
+        assert!(part_ended(8) && spoken_part().is_none());
     }
 
     #[test]

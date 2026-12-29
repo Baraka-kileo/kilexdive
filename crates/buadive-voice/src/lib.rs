@@ -9,7 +9,7 @@ pub mod ffi;
 pub mod resampler;
 pub mod ring;
 pub mod silero;
-mod speak;
+pub mod speak;
 pub mod speaker;
 pub mod speech_out;
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -20,6 +20,8 @@ pub struct Flow {
     chars: usize,
     sentences: usize,
     done: bool,
+    /// Says all of it, however long.
+    long: bool,
 }
 
 fn sentence_ends(word: &str) -> bool {
@@ -50,6 +52,11 @@ fn same(a: &str, b: &str) -> bool {
 }
 
 impl Flow {
+    /// All pieces of a text that somebody chose to have explained.
+    pub(super) fn whole_part(text: &str) -> Vec<String> {
+        Self { long: true, ..Self::default() }.more(text, true).unwrap_or_default()
+    }
+
     /// The pieces that can be said now and were not given before. `text` is the answer so far, and
     /// `whole` means that it is all there. `None`: it no longer begins with what was already said.
     pub fn more(&mut self, text: &str, whole: bool) -> Option<Vec<String>> {
@@ -69,7 +76,7 @@ impl Flow {
             self.chars += length(&rest[..take]);
             self.sentences += usize::from(ends && self.chars > SHORT);
             self.said.extend_from_slice(&rest[..take]);
-            self.done |= self.sentences >= MOST_SENTENCES;
+            self.done |= self.sentences >= MOST_SENTENCES && !self.long;
             out.push(piece);
         }
         // A question at the end of a long answer is what the user has to know.
@@ -90,7 +97,7 @@ impl Flow {
         let mut full = None;
         for (i, word) in rest.iter().enumerate() {
             len += word.chars().count() + 1;
-            if self.chars + len > MOST_CHARS + 1 {
+            if self.chars + len > MOST_CHARS + 1 && !self.long {
                 full = Some(i);
                 break;
             }
@@ -118,7 +125,7 @@ impl Flow {
             let left = reach - i - 1;
             let cut = pauses(&rest[i]) && len > least
                 || len > LONG && left > 3 && joins(&rest[i + 1]) && !joins(&rest[i]);
-            if i + 1 < reach && cut && (sure || self.chars + len <= SAFE) {
+            if cut && (sure || self.chars + len <= SAFE) {
                 return Some(i + 1);
             }
         }

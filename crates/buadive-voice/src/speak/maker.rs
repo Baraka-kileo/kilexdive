@@ -59,7 +59,7 @@ pub(super) fn order(turn: u64, piece: &Piece) -> Coming {
             }
             None => ask(Ask::Sample(turn, voice.clone(), tx)),
         },
-        Piece::Forget | Piece::End => {}
+        _ => {}
     }
     rx
 }

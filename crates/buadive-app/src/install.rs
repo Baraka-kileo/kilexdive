@@ -174,7 +174,10 @@ async fn natural_voice_speed() -> Result<()> {
     const RATE: f32 = 1.35;
     let dir = std::env::temp_dir().join("buadive-natural-voice-test");
     download_natural_voice_to(&dir, |_| {}).await?;
-    unpack(&fetch(&reqwest::Client::new(), &dir, ONNX, |_| {}).await?, &dir)?;
+    // The other test may be using it already.
+    if !dir.join(ONNX_LIB).is_file() {
+        unpack(&fetch(&reqwest::Client::new(), &dir, ONNX, |_| {}).await?, &dir)?;
+    }
     let runtime = dir.join("LICENSE");
     let answers = [
         "The shop closes at nine.",

@@ -89,6 +89,8 @@ pub(super) struct Player {
     line: Option<Line>,
     spare: Option<platform::Voice>,
     last_sound: Option<Instant>,
+    /// Until when the spare one plays, about.
+    spare_until: Option<Instant>,
 }
 
 impl Player {
@@ -124,6 +126,8 @@ impl Plays for Player {
 
     fn has_room(&mut self) -> bool {
         match &self.line {
+            // Unplugged: the next sound goes another way.
+            Some(line) if line.shared.broken.load(Ordering::Relaxed) => true,
             Some(line) => (line.shared.queue.lock().len() as f32) < line.rate as f32 * AHEAD,
             None => !self.busy(),
         }
@@ -138,11 +142,16 @@ impl Plays for Player {
             return Ok(());
         }
         self.line = None;
-        self.spare()?.play(&sound.to_wav())
+        let long = Duration::from_secs_f32(sound.samples.len() as f32 / sound.rate.max(1) as f32);
+        self.spare()?.play(&sound.to_wav())?;
+        self.spare_until = Some(Instant::now() + long);
+        Ok(())
     }
 
     fn say(&mut self, text: &str) -> Result<()> {
-        self.spare()?.start(text)
+        self.spare()?.start(text)?;
+        self.spare_until = Some(Instant::now() + super::parts::reading_time(text));
+        Ok(())
     }
 
     fn busy(&mut self) -> bool {
@@ -153,6 +162,16 @@ impl Plays for Player {
             self.last_sound = Some(Instant::now());
         }
         self.last_sound.is_some_and(|at| at.elapsed() < LATE) || self.spare.as_mut().is_some_and(platform::Voice::busy)
+    }
+
+    fn left(&mut self) -> f32 {
+        if let Some(line) = &self.line {
+            let gone = line.shared.broken.load(Ordering::Relaxed);
+            return if gone { 0. } else { line.shared.queue.lock().len() as f32 / line.rate as f32 };
+        }
+        // It may take longer than expected, and is over when it says so.
+        let left = self.spare_until.map_or(0., |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
+        if self.busy() { left.max(0.05) } else { 0. }
     }
 
     fn stop(&mut self) {
