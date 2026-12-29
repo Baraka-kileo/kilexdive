@@ -1,5 +1,5 @@
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{ChatImage, TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ChatImage, TokensUsed, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
@@ -28,6 +28,7 @@ struct ClaudeTurnDone {
     is_error: bool,
     result_text: String,
     fallback_text: String,
+    tokens: Option<TokensUsed>,
 }
 
 struct ActiveClaudeTurn {
@@ -126,7 +127,7 @@ impl LiveClaudeProcess {
                             }
                         }
                     }
-                    ClaudeStreamEvent::Result { is_error, text } => {
+                    ClaudeStreamEvent::Result { is_error, text, tokens } => {
                         let finished = active_bg.lock().await.take();
                         if let Some(mut active) = finished {
                             if let Some(done_tx) = active.done_tx.take() {
@@ -134,6 +135,7 @@ impl LiveClaudeProcess {
                                     is_error,
                                     result_text: text,
                                     fallback_text: active.fallback_text,
+                                    tokens,
                                 });
                             }
                         }
@@ -148,6 +150,7 @@ impl LiveClaudeProcess {
                         is_error: true,
                         result_text: "Claude stream-json process exited before result".into(),
                         fallback_text: active.fallback_text,
+                        tokens: None,
                     });
                 }
             }
@@ -174,9 +177,53 @@ impl LiveClaudeProcess {
         }
     }
 
+    /// Stops the answer in progress and keeps the conversation, which then costs nothing to go on with.
+    /// `None` when the process did not stop in time.
+    async fn interrupted(self) -> Option<Self> {
+        if self.active_turn.lock().await.is_some() {
+            let stop = json!({"type": "control_request", "request_id": uuid::Uuid::new_v4().to_string(),
+                "request": {"subtype": "interrupt"}});
+            let stopped = async {
+                {
+                    let mut stdin = self.stdin.lock().await;
+                    stdin.write_all(format!("{stop}\n").as_bytes()).await.ok()?;
+                    stdin.flush().await.ok()?;
+                }
+                // It ends the turn with a result of its own, usually within 50 ms.
+                while self.active_turn.lock().await.is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Some(())
+            };
+            if !matches!(tokio::time::timeout(Duration::from_millis(700), stopped).await, Ok(Some(()))) {
+                self.shutdown().await;
+                return None;
+            }
+        }
+        self.is_alive().await.then_some(self)
+    }
+
     async fn shutdown(&self) {
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
+        }
+    }
+}
+
+type Stopping = Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<Option<LiveClaudeProcess>>>>>;
+
+/// Holds the process while it answers. When the turn is dropped halfway, because the user said something
+/// else, only the answer is stopped.
+struct Answering {
+    proc: Option<LiveClaudeProcess>,
+    stopping: Stopping,
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if let (Some(proc), Ok(runtime)) = (self.proc.take(), tokio::runtime::Handle::try_current()) {
+            let task = runtime.spawn(proc.interrupted());
+            *self.stopping.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         }
     }
 }
@@ -192,8 +239,9 @@ pub struct WarmClaudeClient {
     use_env: bool,
     active: Arc<Mutex<Option<LiveClaudeProcess>>>,
     standby: Arc<Mutex<Option<LiveClaudeProcess>>>,
-    /// The conversation lives in the process, which is killed when a turn is cancelled.
-    /// Its replacement gets these turns.
+    /// A process whose answer is being stopped.
+    stopping: Stopping,
+    /// The conversation lives in the process. Should it end, its replacement gets these turns.
     history: Mutex<Vec<PastTurn>>,
     /// The model that answered last, unless it has failed since.
     answered: Mutex<Option<(String, ReasoningEffort)>>,
@@ -210,6 +258,7 @@ impl WarmClaudeClient {
             use_env: true,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            stopping: Stopping::default(),
             history: Mutex::new(Vec::new()),
             answered: Mutex::new(None),
         })
@@ -223,6 +272,7 @@ impl WarmClaudeClient {
             use_env: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            stopping: Stopping::default(),
             history: Mutex::new(Vec::new()),
             answered: Mutex::new(None),
         }
@@ -354,7 +404,14 @@ impl WarmClaudeClient {
             return Err(err);
         }
 
+        // From here on the conversation holds this request, whether or not it is answered.
+        proc.turns_sent += 1;
+        if include_sys {
+            proc.last_system_prompt = req.system_prompt.clone();
+        }
+        let mut answering = Answering { proc: Some(proc), stopping: self.stopping.clone() };
         let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
+        let mut proc = answering.proc.take().expect("only taken here");
         let done = match wait_res {
             Ok(Ok(d)) => d,
             Ok(Err(_)) => {
@@ -396,10 +453,6 @@ impl WarmClaudeClient {
             turn.1 = Some(text.clone());
         }
         *self.answered.lock().await = Some((clean_model.to_string(), req.effort));
-        proc.turns_sent += 1;
-        if include_sys {
-            proc.last_system_prompt = req.system_prompt.clone();
-        }
         if proc.is_alive().await {
             *self.active.lock().await = Some(proc);
         } else {
@@ -410,6 +463,7 @@ impl WarmClaudeClient {
             raw_text: text,
             thoughts,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            tokens: done.tokens,
         })
     }
 
@@ -420,7 +474,11 @@ impl WarmClaudeClient {
         new_session: bool,
         system_prompt: &str,
     ) -> Result<LiveClaudeProcess> {
-        let existing = self.active.lock().await.take();
+        let stopping = self.stopping.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let existing = match stopping {
+            Some(task) if !new_session => task.await.ok().flatten(),
+            _ => self.active.lock().await.take(),
+        };
         if let Some(proc) = existing {
             if !new_session
                 && proc.model == model
@@ -442,16 +500,6 @@ impl WarmClaudeClient {
         }
 
         LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, system_prompt, self.use_env).await
-    }
-
-    /// Stops the answer in progress, and gives the model and instructions that a fresh process should be ready for.
-    pub async fn cancel_active_turn(&self) -> Option<(String, ReasoningEffort, String)> {
-        let proc = self.active.lock().await.take()?;
-        let ran = (proc.model.clone(), proc.effort, proc.last_system_prompt.clone());
-        tokio::spawn(async move {
-            proc.shutdown().await;
-        });
-        Some(ran)
     }
 
     pub async fn shutdown(&self) {
@@ -542,7 +590,7 @@ enum ClaudeStreamEvent {
     ThinkingDelta(String),
     TextDelta(String),
     AssistantFallback(String),
-    Result { is_error: bool, text: String },
+    Result { is_error: bool, text: String, tokens: Option<TokensUsed> },
     Other,
 }
 
@@ -592,7 +640,15 @@ fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            ClaudeStreamEvent::Result { is_error, text }
+            let tokens = evt.get("usage").map(|usage| {
+                let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+                TokensUsed {
+                    new: count("input_tokens") + count("cache_creation_input_tokens"),
+                    cached: count("cache_read_input_tokens"),
+                    out: count("output_tokens"),
+                }
+            });
+            ClaudeStreamEvent::Result { is_error, text, tokens }
         }
         _ => ClaudeStreamEvent::Other,
     }
@@ -736,7 +792,7 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Correcting the user's request mid-turn kills the process that holds the conversation.
+    /// This process does not stop when asked to, so it is replaced.
     #[tokio::test]
     async fn a_cancelled_turn_does_not_lose_the_earlier_steps() {
         let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
@@ -747,6 +803,7 @@ for line in sys.stdin:
             &script,
             r#"import sys, json
 for line in sys.stdin:
+    if "control_request" in line: continue
     text = json.loads(line)["message"]["content"][-1]["text"]
     print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"received"}}}), flush=True)
     if "HANG" not in text.split("CURRENT:")[-1]:
@@ -773,7 +830,6 @@ for line in sys.stdin:
             _ = client.send_turn(&interrupted, Some(tx)) => panic!("the mock never answers this"),
             received = rx.recv() => assert!(received.is_some()),
         }
-        client.cancel_active_turn().await;
 
         let r = client.send_turn(&request("write to Ann", false), None).await.unwrap().raw_text;
         assert!(!r.contains("SYS_CONTRACT"), "the new process already has them: {r}");
@@ -786,10 +842,59 @@ for line in sys.stdin:
         assert_eq!(r, "REPLY<CURRENT:send it>");
 
         // A new session starts without them.
-        client.cancel_active_turn().await;
         let r = client.send_turn(&request("open maps", true), None).await.unwrap().raw_text;
         assert!(!r.contains("mail") && !r.contains("Ann"), "{r}");
 
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_answer_keeps_the_conversation_and_its_process() {
+        let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock_claude.py");
+        // Counts the requests of this process, and stops an answer the way Claude does.
+        std::fs::write(
+            &script,
+            r#"import sys, json
+n = 0
+for line in sys.stdin:
+    if "control_request" in line:
+        print(json.dumps({"type":"control_response","response":{"subtype":"success"}}), flush=True)
+        print(json.dumps({"type":"result","subtype":"error_during_execution","is_error":True}), flush=True)
+        continue
+    n += 1
+    text = json.loads(line)["message"]["content"][-1]["text"]
+    print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"received"}}}), flush=True)
+    if "HANG" not in text:
+        print(json.dumps({"type":"result","is_error":False,"result":str(n) + ":" + text,
+            "usage":{"input_tokens":2,"cache_creation_input_tokens":40,"cache_read_input_tokens":900,"output_tokens":7}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let client = WarmClaudeClient::for_test_exe(python_shim(&script));
+        let request = |prompt: &str, new_session| TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: prompt.into(),
+            images: vec![],
+            model: "claude-sonnet-5-6".into(),
+            effort: ReasoningEffort::Low,
+            new_session,
+        };
+        let first = client.send_turn(&request("open mail", true), None).await.unwrap();
+        assert_eq!(first.raw_text, "1:open mail");
+        assert_eq!(first.tokens, Some(TokensUsed { new: 42, cached: 900, out: 7 }));
+
+        for (word, answer) in [("write to Ann", "3:write to Ann"), ("send it", "5:send it")] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tokio::select! {
+                _ = client.send_turn(&request("HANG", false), Some(tx)) => panic!("the mock never answers this"),
+                received = rx.recv() => assert!(received.is_some()),
+            }
+            // Same process, nothing told twice.
+            assert_eq!(client.send_turn(&request(word, false), None).await.unwrap().raw_text, answer);
+        }
         client.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -61,6 +61,13 @@ pub struct RunMetrics {
     pub streamed_actions: usize,
     #[serde(default)]
     pub screenshot_bytes: u64,
+    /// What the AI read for the first time, read again from its conversation, and wrote.
+    #[serde(default)]
+    pub tokens_new: u64,
+    #[serde(default)]
+    pub tokens_cached: u64,
+    #[serde(default)]
+    pub tokens_out: u64,
     #[serde(default)]
     pub stale_rejected: usize,
     #[serde(default)]
@@ -280,6 +287,9 @@ impl RunTrace {
             if let Some(v) = m.verification_ms { parts.push(format!("verify={}ms", v)); }
             if let Some(v) = m.cancel_ack_ms { parts.push(format!("cancel_ack={}ms", v)); }
             parts.push(format!("calls={}", m.model_calls));
+            if m.tokens_new + m.tokens_cached > 0 {
+                parts.push(format!("tokens: new={} reused={} written={}", m.tokens_new, m.tokens_cached, m.tokens_out));
+            }
             if m.local_actions > 0 { parts.push(format!("local={}", m.local_actions)); }
             if m.streamed_actions > 0 { parts.push(format!("streamed={}", m.streamed_actions)); }
             if m.screenshot_bytes > 0 { parts.push(format!("screenshots={}B", m.screenshot_bytes)); }

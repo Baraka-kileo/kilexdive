@@ -2706,6 +2706,13 @@ impl AgentHarness {
                 None => break,
             };
 
+            if let Some(used) = resp.tokens {
+                self.traces.update_metrics(&run_id, |m| {
+                    m.tokens_new += used.new;
+                    m.tokens_cached += used.cached;
+                    m.tokens_out += used.out;
+                });
+            }
             if !resp.thoughts.trim().is_empty() {
 
                 self.traces.push_event(

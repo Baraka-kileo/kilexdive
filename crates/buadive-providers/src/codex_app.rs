@@ -659,6 +659,7 @@ impl WarmCodexClient {
                 raw_text: text,
                 thoughts,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                tokens: None,
             });
         }
     }

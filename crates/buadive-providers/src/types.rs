@@ -64,6 +64,16 @@ pub struct TurnResponse {
     pub raw_text: String,
     pub thoughts: String,
     pub elapsed_ms: u64,
+    /// When the provider tells.
+    pub tokens: Option<TokensUsed>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokensUsed {
+    pub new: u64,
+    /// Read again from the conversation so far, at a fraction of the price.
+    pub cached: u64,
+    pub out: u64,
 }
 
 /// Capabilities advertised by a provider transport (DIVE2.md §3).
