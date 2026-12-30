@@ -313,15 +313,19 @@ async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCas
     let mut all = vec![result("A finished job is saved without the AI", kept == 4 && !saved.needs_ai(), kept, began,
         saved.steps.iter().map(buadive_core::shortcuts::label).collect::<Vec<_>>().join("; "))];
 
-    for missing in [false, true] {
+    for (missing, already_on) in [(false, false), (false, true), (true, false)] {
         let Ok(window) = SandboxHandle::spawn() else { continue };
         let _ = harness.executor.focus_hwnd(window.hwnd);
         tokio::time::sleep(Duration::from_millis(200)).await;
         if missing && let Some(last) = saved.steps.last_mut() {
             last.item = Some(Item { name: "A button that is gone".into(), role: "btn".into(), nth: 0, of: 1 });
         }
-        let began = Instant::now();
         let mut snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
+        if already_on {
+            let _ = harness.executor.execute("toggle", &serde_json::json!({"name": "Enable Turbo"}), snap.as_ref(), cfg).await;
+            snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
+        }
+        let began = Instant::now();
         let mut later = harness.hub.subscribe();
         let (count, end) = harness.replay(&saved, "saved-job-test", 1, cfg, &mut snap, &mut buadive_cursor::Hands::default(), &mut later).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -336,7 +340,7 @@ async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCas
         all.push(if missing {
             result("A saved job gives the rest to the AI when a button is gone", count == 3 && how == "to the AI" && written && st.counter == 0, count, began, details)
         } else {
-            result("A saved job repeats itself in a new window", count == 4 && how == "done" && written && st.counter == 1, count, began, details)
+            result(if already_on { "A switch that is already on stays on" } else { "A saved job repeats itself in a new window" }, count == 4 && how == "done" && written && st.counter == 1, count, began, details)
         });
         window.close();
     }

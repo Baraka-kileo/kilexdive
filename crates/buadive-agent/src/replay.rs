@@ -15,6 +15,13 @@ const APPEARS: Duration = Duration::from_secs(8);
 /// After this long the window is asked for the name, because the usual list leaves some items out.
 const ASK_FOR_IT: Duration = Duration::from_millis(700);
 
+enum Did {
+    Refused,
+    /// The switch was already as it should be.
+    Already,
+    Step(Box<crate::executor::ExecutedAction>),
+}
+
 pub(crate) enum End {
     Done,
     Refused,
@@ -54,15 +61,22 @@ pub(crate) fn with_item(args: Value, snap: Option<&UiSnapshot>) -> Value {
     let text = |key: &str| map.get(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty());
     let node = (text("id").is_some() || text("name").is_some())
         .then(|| snap.find_node(text("id"), text("name"))).flatten()
-        .filter(|n| !n.is_protected && !n.name.trim().is_empty());
+        // A box to write in often has no name. It is known by its order among the others like it.
+        .filter(|n| !n.is_protected && (!n.name.trim().is_empty() || text("text").is_some()));
     let mut out = map.clone();
     out.insert("in_app".into(), json!(snap.window.process_name));
     if let Some(node) = node {
         let same: Vec<_> = usable(&snap.nodes, &node.name, &node.role).collect();
         let nth = same.iter().position(|n| n.id == node.id).unwrap_or(0);
         out.insert("on".into(), json!({"name": node.name, "role": node.role, "nth": nth, "of": same.len()}));
+        if let Some(on) = is_on(node) { out.insert("turn".into(), json!(!on)); }
     }
     Value::Object(out)
+}
+
+/// Whether a switch or checkbox is on. `None` for everything else.
+fn is_on(node: &UiNode) -> Option<bool> {
+    node.state.as_deref()?.split(',').find_map(|s| match s { "checked" => Some(true), "unchecked" => Some(false), _ => None })
 }
 
 fn in_app(snap: &UiSnapshot, step: &Step) -> bool {
@@ -155,6 +169,16 @@ impl AgentHarness {
             }
             let work = async {
                 let Some(args) = self.ready(step, snap).await else { return Err(format!("\"{}\" was not possible, because the screen looks different.", label(step))) };
+                let now = snap.as_ref().and_then(|s| s.find_node(args["id"].as_str(), None)).and_then(is_on);
+                if now.is_some() && now == args["turn"].as_bool() {
+                    // Kept in the list all the same, so that this run can be saved too.
+                    let mut kept = args.clone();
+                    kept["on"] = json!(step.item);
+                    kept["in_app"] = json!(step.app);
+                    self.traces.push_event(run_id, TraceEvent::new(at, TraceEventKind::ToolCall, format!("Shortcut · {}", label(step)), "").with_tool(&step.tool, kept));
+                    self.traces.push_event(run_id, TraceEvent::new(at, TraceEventKind::ToolResult, "It was already so", ""));
+                    return Ok(Did::Already);
+                }
                 if asks(step, &args, &saved.goal, !cfg.confirm_dialog_enabled)
                     && let Some(handler) = &self.confirm_handler
                 {
@@ -163,7 +187,7 @@ impl AgentHarness {
                     let ask = crate::ask::Ask::new(&step.tool, &args, snap.as_ref(), now.as_ref());
                     match tokio::task::spawn_blocking(move || handler(&ask)).await.unwrap_or(Consent::No) {
                         Consent::Yes => {}
-                        Consent::No => return Ok(None),
+                        Consent::No => return Ok(Did::Refused),
                         Consent::Talking => return Err("The user was still talking, so the next step was not done yet.".into()),
                     }
                 }
@@ -173,7 +197,7 @@ impl AgentHarness {
                 let last = i + 1 == saved.steps.len();
                 let look = if last { Look::Settled } else { Look::Arrived };
                 self.executor.execute_observed(&step.tool, &args, snap.as_ref(), cfg, look, Some(self.hub.clone())).await
-                    .map(Some).map_err(|e| format!("\"{}\" did not work: {e:#}.", label(step)))
+                    .map(|a| Did::Step(Box::new(a))).map_err(|e| format!("\"{}\" did not work: {e:#}.", label(step)))
             };
             let result = tokio::select! {
                 biased;
@@ -189,8 +213,9 @@ impl AgentHarness {
                     let _ = buadive_cursor::emergency_release_all_inputs();
                     return (done.len(), End::Stopped);
                 }
-                Some(Ok(None)) => return (done.len(), End::Refused),
-                Some(Ok(Some(action))) => {
+                Some(Ok(Did::Refused)) => return (done.len(), End::Refused),
+                Some(Ok(Did::Already)) => done.push(label(step)),
+                Some(Ok(Did::Step(action))) => {
                     hands.rest();
                     self.traces.push_event(run_id, TraceEvent::new(at, TraceEventKind::ToolResult, &action.summary, &action.output)
                         .with_duration(action.duration_ms));
@@ -250,6 +275,24 @@ mod tests {
         assert_eq!(args["in_app"], "chrome.exe");
         assert!(with_item(json!({"text": "hi"}), Some(&snap)).get("on").is_none());
         assert_eq!(with_item(Value::Null, Some(&snap)), Value::Null);
+    }
+
+    #[test]
+    fn a_switch_and_a_box_without_a_name_can_be_done_again() {
+        let mut snap = UiSnapshot::default();
+        let mut switch = node("e1", "Dark mode");
+        switch.state = Some("unchecked".into());
+        let mut first = node("e2", "");
+        first.role = "edit".into();
+        let mut second = first.clone();
+        second.id = "e3".into();
+        snap.nodes = vec![switch, first, second];
+        assert_eq!(with_item(json!({"id": "e1"}), Some(&snap))["turn"], true);
+        let typed = with_item(json!({"id": "e3", "text": "hi"}), Some(&snap));
+        assert_eq!(typed["on"], json!({"name": "", "role": "edit", "nth": 1, "of": 2}));
+        let item: Item = serde_json::from_value(typed["on"].clone()).unwrap();
+        assert_eq!(pick(&snap.nodes, &item).unwrap().id, "e3");
+        assert!(with_item(json!({"id": "e3"}), Some(&snap)).get("on").is_none(), "only for writing");
     }
 
     #[test]

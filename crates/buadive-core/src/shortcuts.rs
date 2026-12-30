@@ -152,7 +152,11 @@ fn step_of(tool: &str, raw: &Value, goal: &[String]) -> Option<Step> {
         "switch_tab" => step(keep(&["target", "query", "title", "fallback_url", "fallback_app"]), None),
         "hotkey" => step(keep(&["keys"]), None),
         "scroll" => step(keep(&["direction", "amount"]), None),
+        // "turn" is how a switch was left, so that doing it again never turns it back.
+        "click" if item.is_some() && raw.get("right").and_then(Value::as_bool) != Some(true) => step(keep(&["double", "turn"]), item),
         "click" | "select" if item.is_some() => step(keep(&["double", "right"]), item),
+        "toggle" if item.is_some() => step(keep(&["turn"]), item),
+        "expand" if item.is_some() => step(keep(&["expand"]), item),
         "type_text" => {
             let text = raw.get("text").and_then(Value::as_str).unwrap_or("");
             // Only what the user asked for by name. Everything else is private or new every time.
@@ -209,7 +213,12 @@ pub fn label(step: &Step) -> String {
         "switch_tab" => format!("Go to {}", short([arg("target"), arg("query"), arg("title")].into_iter().find(|t| !t.is_empty()).unwrap_or("the tab"))),
         "hotkey" => format!("Press {}", short(arg("keys"))),
         "scroll" => format!("Scroll {}", arg("direction")),
-        "click" => format!("Click “{}”", short(name)),
+        "click" | "toggle" => match step.args.get("turn").and_then(Value::as_bool) {
+            Some(true) => format!("Turn on “{}”", short(name)),
+            Some(false) => format!("Turn off “{}”", short(name)),
+            None => format!("Click “{}”", short(name)),
+        },
+        "expand" => format!("{} “{}”", if step.args.get("expand") == Some(&Value::Bool(false)) { "Close" } else { "Open" }, short(name)),
         "select" => format!("Choose “{}”", short(name)),
         "type_text" => format!("Type “{}”", short(arg("text"))),
         _ => "The AI does the rest".into(),
@@ -349,6 +358,10 @@ mod tests {
         assert!(steps_from(&events, "open notepad", &"long ".repeat(60)).last().unwrap().ai);
         // Only a place was known, so it cannot be found again.
         assert!(steps_from(&did("click", json!({"px": [1, 2]})), "x", "").last().unwrap().ai);
+        let on = json!({"name": "Dark mode", "role": "chk"});
+        let switch = &steps_from(&did("toggle", json!({"id": "e1", "on": on, "turn": true})), "x", "")[0];
+        assert_eq!((label(switch).as_str(), switch.ai), ("Turn on “Dark mode”", false));
+        assert_eq!(steps_from(&did("click", json!({"id": "e1", "on": on, "turn": true, "right": true})), "x", "")[0].args, json!({"right": true}));
     }
 
     #[test]
