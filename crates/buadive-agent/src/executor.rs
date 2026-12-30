@@ -106,7 +106,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "show_numbers" => "Showing numbers",
         "hide_numbers" => "Hiding numbers",
         "click_number" => "Clicking number",
-        "app_control" => "Updating BUA Dive",
+        "app_control" => "Changing itself",
         "inspect" => "Reading controls",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
@@ -158,12 +158,12 @@ pub(crate) fn file_list(args: &Value) -> Vec<String> {
 fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> {
     let action = args["action"].as_str().unwrap_or("");
     let command = AppCommand::from_id(action).ok_or_else(|| anyhow!("unknown app_control action '{action}'"))?;
-    anyhow::ensure!(hub.is_some_and(|hub| hub.send_app_commands(&[command])), "BUA Dive's window and notch are not running");
+    anyhow::ensure!(hub.is_some_and(|hub| hub.send_app_commands(&[command])), "Doable's window and notch are not running");
     Ok(match command {
         AppCommand::StopListening => "Listening stops when the user finishes this sentence.",
         AppCommand::HideNotch => "Hid the notch.",
         AppCommand::ShowNotch => "The notch is visible.",
-        AppCommand::OpenWindow => "Opened the BUA Dive window.",
+        AppCommand::OpenWindow => "Opened the Doable window.",
     })
 }
 
@@ -3079,7 +3079,7 @@ fn is_self_target_query(q: &str) -> bool {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer")
+    matches!(compact.as_str(), "buadive" | "buadiveexe" | "buadivecomputer" | "doable")
 }
 
 /// Returns a site-matching query when `open_url` targets a root app/site homepage that should

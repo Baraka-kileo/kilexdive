@@ -2,7 +2,6 @@ mod app_control;
 mod dependencies;
 mod updates;
 mod package;
-mod art;
 mod confirm;
 mod connect;
 mod install;
@@ -324,12 +323,7 @@ fn main() -> Result<()> {
         Commands::Snap { out, tab } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
-            let t = match tab.to_ascii_lowercase().as_str() {
-                "models" => companion::ActiveTab::Models,
-                "tests" => companion::ActiveTab::Tests,
-                _ => companion::ActiveTab::Timeline,
-            };
-            companion::render_headless_snap(&out, t, &tab)?;
+            companion::render_headless_snap(&out, &tab)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }

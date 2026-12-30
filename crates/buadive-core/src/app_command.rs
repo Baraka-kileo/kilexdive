@@ -79,9 +79,9 @@ static PHRASES: LazyLock<Vec<(String, AppCommand)>> = LazyLock::new(|| {
     add(ShowNotch, &["buka"], &exact, "");
 
     add(OpenWindow, &["open", "show", "show me"],
-        &["bua dive", "buadive", "your window", "your settings", "the app window", "bua dive settings"], "");
+        &["doable", "bua dive", "buadive", "your window", "your settings", "the app window", "bua dive settings"], "");
     add(OpenWindow, &["buka", "tampilkan"],
-        &["bua dive", "buadive", "aplikasi bua dive", "jendela bua dive", "jendela aplikasi", "pengaturan bua dive"], "");
+        &["doable", "bua dive", "buadive", "aplikasi bua dive", "jendela bua dive", "jendela aplikasi", "pengaturan bua dive"], "");
     out
 });
 
@@ -187,6 +187,7 @@ mod tests {
             ("Bring the notch back", vec![ShowNotch]),
             ("Show the notch again.", vec![ShowNotch]),
             ("Open BUA Dive.", vec![OpenWindow]),
+            ("Open Doable.", vec![OpenWindow]),
             ("Could you ask the app to stop listening and hide the notch?", vec![StopListening, HideNotch]),
             ("Stop listening and hide the note.", vec![StopListening, HideNotch]),
             ("Hide the notch, then stop listening", vec![HideNotch, StopListening]),

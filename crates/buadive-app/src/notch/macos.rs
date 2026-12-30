@@ -113,11 +113,11 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
     panel.setIgnoresMouseEvents(false);
 
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
-    let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
-        .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
+    let spec = TraySpec::new("buadive", "Doable", TrayIcon::rgba(256, 256, logo))
+        .tooltip("Doable · Click to toggle the mic · Right-click to open or quit")
         .menu(vec![
-            TrayItem::action(TrayCommand::Open.id().to_string(), "Open BUA Dive"),
-            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit BUA Dive"),
+            TrayItem::action(TrayCommand::Open.id().to_string(), "Open Doable"),
+            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit Doable"),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),

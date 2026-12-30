@@ -151,7 +151,7 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<buadive_core
             install_package(id).await?;
             ensure!(
                 resolve_executable(command).is_some(),
-                "Installed. Restart BUA Dive to find it."
+                "Installed. Restart Doable to find it."
             );
             return Ok(format!(
                 "{} installed. Choose Sign in to connect your account.",

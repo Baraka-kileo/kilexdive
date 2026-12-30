@@ -260,7 +260,7 @@ fn add_tray_icon(hwnd: HWND) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUA Dive · Click to toggle the mic · Right-click to open or quit";
+        let tip = "Doable · Click to toggle the mic · Right-click to open or quit";
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
@@ -281,9 +281,9 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         let Ok(menu) = CreatePopupMenu() else {
             return Some(TrayCommand::Open);
         };
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open Doable"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit Doable"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.

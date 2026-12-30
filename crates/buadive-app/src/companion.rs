@@ -1,8 +1,8 @@
 mod accounts;
-use buadive_agent::{
-    run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
-    TestMode,
-};
+mod pages;
+mod parts;
+mod settings;
+use buadive_agent::{AgentHarness, LiveStatus};
 use buadive_core::{
     AppConfig, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
     SteerEvent, SteeringHub, TraceEventKind,
@@ -19,7 +19,7 @@ use rune::{
     KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
-    Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Slider, Switch,
+    Button, ButtonVariant, ControlSize, Kit, Slider, Switch,
     TextInput,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,32 +27,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 // Crisp 16x16 minimal Lucide-style vector icons
-static ICON_TIMELINE: Icon = Icon {
-    name: "buadive-timeline",
-    view: 16.0,
-    body: r#"<path d="M3 4.5H13M3 8H10.5M3 11.5H12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
-};
-static ICON_MODELS: Icon = Icon {
-    name: "buadive-models",
-    view: 16.0,
-    body: r#"<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.25" fill="none"/>"#,
-};
-#[allow(dead_code)]
-static ICON_TESTS: Icon = Icon {
-    name: "buadive-tests",
-    view: 16.0,
-    body: r#"<path d="M5.5 3H10.5M6.5 3V6.5L3.4 11.6C2.9 12.4 3.5 13.4 4.4 13.4H11.6C12.5 13.4 13.1 12.4 12.6 11.6L9.5 6.5V3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-static ICON_MIC: Icon = Icon {
-    name: "buadive-mic",
-    view: 16.0,
-    body: r#"<rect x="6" y="2.2" width="4" height="6.8" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M3.8 7.6A4.2 4.2 0 0 0 12.2 7.6M8 11.8V14M5.8 14H10.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
-};
-static ICON_COPY: Icon = Icon {
-    name: "buadive-copy",
-    view: 16.0,
-    body: r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M3.5 10.5H3A1.2 1.2 0 0 1 1.8 9.3V3A1.2 1.2 0 0 1 3 1.8H9.3A1.2 1.2 0 0 1 10.5 3V3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
-};
 static ICON_STOP: Icon = Icon {
     name: "buadive-stop",
     view: 16.0,
@@ -74,35 +48,44 @@ static ICON_WIN_CLOSE: Icon = Icon {
     body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
-// Extra-dark pure black canvas with a slightly lighter charcoal sidebar.
-fn bg_void() -> Color { Color::srgb(0x0B1113) }
-fn bg_sidebar() -> Color { Color::srgb(0x10181A) }
-fn bg_surface() -> Color { Color::srgb(0x0F1618) }
-fn bg_elevated() -> Color { Color::srgb(0x182325) }
-fn bg_hover() -> Color { Color::srgb(0x223033) }
-fn bg_code() -> Color { Color::srgb(0x0A1012) }
-fn border_subtle() -> Color { Color::srgb(0x1E2B2E) }
-fn border_strong() -> Color { Color::srgb(0x304145) }
+static DARK: AtomicBool = AtomicBool::new(true);
+fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
+fn shade(dark: u32, light: u32) -> Color { Color::srgb(if is_dark() { dark } else { light }) }
+fn bg_void() -> Color { shade(0x151116, 0xFFFFFF) }
+fn bg_sidebar() -> Color { shade(0x0F0C10, 0xF6F4F6) }
+fn bg_surface() -> Color { shade(0x1F1A21, 0xF8F6F8) }
+fn bg_elevated() -> Color { shade(0x2B252D, 0xECE8ED) }
+fn bg_hover() -> Color { shade(0x383039, 0xE2DCE3) }
+/// The chosen one of a few small buttons.
+fn bg_chosen() -> Color { shade(0x4A404C, 0xFFFFFF) }
+fn bg_code() -> Color { shade(0x100D11, 0xF1EEF2) }
+fn border_subtle() -> Color { shade(0x352E38, 0xE2DCE3) }
+fn border_strong() -> Color { shade(0x4A414D, 0xCFC7D1) }
+fn text_primary() -> Color { shade(0xF7F3F6, 0x1B151C) }
+fn text_muted() -> Color { shade(0xAEA5AE, 0x675E69) }
+fn text_dim() -> Color { shade(0x8D838F, 0x7D737F) }
+fn good() -> Color { shade(0x4ADE80, 0x15803D) }
+fn bad() -> Color { shade(0xF87171, 0xB91C1C) }
+/// The chosen colour, light enough on dark and dark enough on white.
 fn accent() -> Color {
-    let (r, g, b) = buadive_cursor::style::accent().main;
-    Color::srgb(u32::from_be_bytes([0, r, g, b]))
+    let a = buadive_cursor::style::accent();
+    let (r, g, b) = if is_dark() { a.light } else { a.main };
+    Color::srgb_u8(r, g, b)
 }
-fn text_primary() -> Color { Color::srgb(0xFAFAFA) }
-fn text_muted() -> Color { Color::srgb(0xA9B9BB) }
-fn text_dim() -> Color { Color::srgb(0x7F9093) }
-
-fn logo(size: f32) -> El {
-    static IMAGE: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
-    let pixels = IMAGE.get_or_init(|| rune::Pixels::from_rgba(256, 256,
-        include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec()));
-    el().size(size,size).pixels(pixels)
+fn on_accent() -> Color { shade(0x1F0812, 0xFFFFFF) }
+/// Small words in the chosen colour.
+fn link() -> Color {
+    let (r, g, b) = buadive_cursor::style::accent().deep;
+    if is_dark() { accent().mix(Color::srgb(0xFFFFFF), 0.25) } else { Color::srgb_u8(r, g, b) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
-    Timeline,
-    Models,
-    Tests,
+    Home,
+    Activity,
+    Shortcuts,
+    Learn,
+    Settings,
 }
 
 pub struct AppDeps {
@@ -124,7 +107,6 @@ pub struct CompanionState {
 
     tab: ActiveTab,
     goal_edit: TextEdit,
-    custom_test_edit: TextEdit,
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
     openai_key_edit: TextEdit,
@@ -185,8 +167,8 @@ pub struct CompanionState {
     runs: Vec<RunTrace>,
     providers: Vec<ProviderStatus>,
     discovering_providers: bool,
-    test_results: Vec<TestCaseResult>,
-    test_running: bool,
+    /// What the pages remember.
+    p: pages::Pages,
 }
 
 impl CompanionState {
@@ -194,9 +176,8 @@ impl CompanionState {
         let cfg = deps.config.read().clone();
         let stride = cfg.voice.steer_word_stride;
         Self {
-            tab: ActiveTab::Timeline,
+            tab: ActiveTab::Home,
             goal_edit: TextEdit::new(""),
-            custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
             openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
@@ -248,8 +229,7 @@ impl CompanionState {
             runs: deps.harness.traces.runs(),
             providers: Vec::new(),
             discovering_providers: true,
-            test_results: Vec::new(),
-            test_running: false,
+            p: pages::Pages::new(buadive_core::activity::list(), buadive_core::shortcuts::list()),
             cfg_snapshot: cfg,
             deps: Some(deps),
             app_handle: handle,
@@ -330,9 +310,8 @@ impl CompanionState {
         Self {
             deps: None,
             app_handle: None,
-            tab: ActiveTab::Timeline,
+            tab: ActiveTab::Home,
             goal_edit: TextEdit::new(""),
-            custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
             openai_key_edit: TextEdit::new(""),
@@ -491,27 +470,7 @@ impl CompanionState {
                 },
             ],
             discovering_providers: false,
-            test_results: vec![
-                TestCaseResult {
-                    name: "Live Calculator (57 * 8 = 456)".into(),
-                    mode: TestMode::Live,
-                    passed: true,
-                    steps: 2,
-                    duration_ms: 11720,
-                    details: "Batched Clear + 57*8 + Enter, verified Display is 456 via UIA DOM.".into(),
-                    run_id: Some(rid.clone()),
-                },
-                TestCaseResult {
-                    name: "3-Word Mid-Flight Voice Steer (YouTube -> MrBeast)".into(),
-                    mode: TestMode::Live,
-                    passed: true,
-                    steps: 3,
-                    duration_ms: 16610,
-                    details: "Steered mid-flight after 1.2s; Chromium UIA woke Dia.exe and navigated to @MrBeast/videos.".into(),
-                    run_id: Some(rid.clone()),
-                },
-            ],
-            test_running: false,
+            p: pages::Pages::new(Vec::new(), Vec::new()),
             cfg_snapshot: cfg,
         }
     }
@@ -539,6 +498,36 @@ impl CompanionState {
                 self.selected_run_id = Some(last.run_id.clone());
             }
         }
+        self.refresh_pages();
+    }
+
+    /// Dark, light, or the same as Windows.
+    fn show_theme(&self) {
+        if let Some(app) = &self.app_handle {
+            app.set_color_scheme(match self.cfg_snapshot.theme.as_str() {
+                "light" => ColorScheme::Light,
+                "windows" => ColorScheme::System,
+                _ => ColorScheme::Dark,
+            });
+        }
+    }
+
+    /// Takes a message away after a while. The next one starts anew.
+    fn fade_toast(&self) {
+        static SHOWN: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+        let (Some(toast), Some(deps), Some(app)) = (&self.toast, &self.deps, &self.app_handle) else { return };
+        let mut shown = SHOWN.lock();
+        if shown.as_ref() == Some(toast) { return; }
+        *shown = Some(toast.clone());
+        let (toast, app) = (toast.clone(), app.clone());
+        deps.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(3500 + 45 * toast.chars().count().min(160) as u64)).await;
+            app.update(move |s, _| {
+                if s.toast.as_ref() == Some(&toast) { s.toast = None; }
+                let mut shown = SHOWN.lock();
+                if shown.as_ref() == Some(&toast) { *shown = None; }
+            });
+        });
     }
 
     fn copy_text(&mut self, payload: &str, label: &str) {
@@ -586,19 +575,18 @@ impl CompanionState {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
             }
         }
-        self.tab = ActiveTab::Timeline;
+        self.tab = ActiveTab::Home;
         self.text_session = buadive_voice::next_session();
         self.goal_edit = TextEdit::new("");
     }
 
-    fn finish_setup(&mut self, settings: bool) {
+    fn finish_setup(&mut self) {
         let path = welcome_marker();
         if let Err(err) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, "1")) {
             self.toast = Some(format!("Could not remember setup: {err}"));
         }
         self.setup_page = None;
-        self.tab = if settings { ActiveTab::Models } else { ActiveTab::Timeline };
-        self.settings_page = 0;
+        self.tab = ActiveTab::Home;
     }
 
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
@@ -666,7 +654,7 @@ impl CompanionState {
 
     fn restart_for_update(&mut self) {
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {return;}
+            if deps.harness.status().running || deps.voice.is_listening() || self.connecting.is_some() || self.installing.is_some() {return;}
             crate::updates::restart();
             app.quit();
         }
@@ -825,7 +813,7 @@ impl CompanionState {
         self.recording_hotkey = !self.recording_hotkey;
         self.hotkey_error = None;
         if self.recording_hotkey {
-            self.toast = Some("Press your new shortcut combination (Esc to cancel)".into());
+            self.toast = Some("Press your new keys now. Esc to cancel.".into());
         }
     }
 
@@ -843,7 +831,7 @@ impl CompanionState {
         self.cfg_snapshot.hotkeys.toggle_notch = chord.clone();
         self.hotkey_edit = TextEdit::new(&chord);
         self.commit_config(true);
-        self.toast = Some(format!("Shortcut updated · {}", chord));
+        self.toast = Some(format!("Your keys are now {chord}"));
     }
 
     fn prewarm_selected_provider(&self) {
@@ -862,8 +850,8 @@ impl CompanionState {
 
     fn toggle_voice(&mut self) {
         if !self.voice_ui.ready {
-            self.tab = ActiveTab::Models;
-            self.settings_page = 1;
+            self.tab = ActiveTab::Settings;
+            self.settings_page = settings::VOICE;
             return;
         }
         if let Some(ref deps) = self.deps {
@@ -899,7 +887,7 @@ impl CompanionState {
             deps.hub.request_cancel();
             deps.voice.stop_listening();
             crate::notch::wake();
-            self.toast = Some("Stopped execution and muted microphone".into());
+            self.toast = Some("Stopped".into());
         }
     }
 
@@ -910,7 +898,7 @@ impl CompanionState {
                 if let Some(ref deps) = self.deps {
                     deps.new_session_signal.store(true, Ordering::SeqCst);
                 }
-                self.toast = Some("Cleared saved memory, scratchpad, session log, and recent tabs".into());
+                self.toast = Some("Forgotten".into());
             }
             Err(e) => {
                 self.toast = Some(format!("Could not clear memory: {e:#}"));
@@ -923,7 +911,7 @@ impl CompanionState {
             deps.harness.lens.clear();
         }
         self.active_lens_label = None;
-        self.toast = Some("Cleared Dive Lens selection".into());
+        self.toast = Some("Cleared".into());
     }
 
     fn check_network_now(&mut self) {
@@ -999,8 +987,8 @@ impl CompanionState {
         }
         if save_to_disk {
             match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = Some("Saved settings".into()),
-                Err(e) => self.toast = Some(format!("Save error: {}", e)),
+                Ok(_) => {}
+                Err(e) => self.toast = Some(format!("It was not saved: {e}")),
             }
         }
     }
@@ -1012,7 +1000,7 @@ impl CompanionState {
         let version = self.discovery_version;
         self.discovering_providers = true;
         if live {
-            self.toast = Some("Probing installed CLIs via ACP / app-server...".into());
+            self.toast = Some("Asking each AI what it has".into());
         }
         deps.runtime.spawn(async move {
             let list = probe_all_providers(live).await;
@@ -1022,45 +1010,8 @@ impl CompanionState {
                 s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
-                    s.toast = Some("Discovered live subscription models".into());
+                    s.toast = Some("The models are up to date".into());
                 }
-            });
-        });
-    }
-
-    fn run_deterministic_sandbox(&mut self) {
-        let Some(deps) = self.deps.clone() else { return };
-        let Some(handle) = self.app_handle.clone() else { return };
-        if self.test_running {
-            return;
-        }
-        self.test_running = true;
-        let cfg = deps.config.read().clone();
-        let rt = deps.runtime.clone();
-        rt.spawn(async move {
-            let res = run_sandbox_deterministic_tests(&deps.harness, &cfg).await;
-            handle.update(move |s, _| {
-                s.test_results.extend(res);
-                s.test_running = false;
-            });
-        });
-    }
-
-    fn run_single_test(&mut self, name: &'static str, goal: String, mode: TestMode) {
-        let Some(deps) = self.deps.clone() else { return };
-        let Some(handle) = self.app_handle.clone() else { return };
-        if self.test_running {
-            return;
-        }
-        self.test_running = true;
-        let cfg = deps.config.read().clone();
-        let rt = deps.runtime.clone();
-        rt.spawn(async move {
-            let res = run_test_case(&deps.harness, &cfg, name, goal, mode).await;
-            handle.update(move |s, _| {
-                s.test_results.push(res);
-                s.test_running = false;
-                s.sync_from_live();
             });
         });
     }
@@ -1071,7 +1022,7 @@ fn inter_style(size: f32, weight: f32) -> TextStyle {
 }
 
 fn zinc_kit() -> Kit {
-    let mut k = rune_theme_opencode::kit(true).clone();
+    let mut k = rune_theme_opencode::kit(is_dark()).clone();
     let ty = &mut k.ty;
     for style in [&mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small,
         &mut ty.small_medium, &mut ty.body, &mut ty.body_medium, &mut ty.text_small,
@@ -1084,23 +1035,23 @@ fn zinc_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x33464A);
+    k.c.layer_04 = bg_chosen();
     k.c.bg_button_neutral = bg_elevated();
-    k.c.bg_contrast = Color::srgb(0xFAFAFA);
-    k.c.text_contrast = Color::srgb(0x0A0A0A);
-    k.c.icon_contrast = Color::srgb(0x0A0A0A);
-    k.c.border_muted = Color::srgb(0x223033);
+    k.c.bg_contrast = text_primary();
+    k.c.text_contrast = bg_void();
+    k.c.icon_contrast = bg_void();
+    k.c.border_muted = border_subtle();
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
-    k.c.border_focus = text_primary();
+    k.c.border_focus = accent();
     k.c.text_base = text_primary();
     k.c.text_muted = text_muted();
     k.c.text_faint = text_dim();
-    k.c.bg_accent = text_primary();
+    k.c.bg_accent = accent();
     k.c.text_accent = text_primary();
     k.c.icon_base = text_primary();
     k.c.icon_muted = text_muted();
-    k.c.icon_accent = text_primary();
+    k.c.icon_accent = accent();
     k
 }
 
@@ -1108,84 +1059,27 @@ fn welcome_marker() -> std::path::PathBuf {
     AppConfig::config_path().with_file_name("welcome-v1")
 }
 
-fn welcome(s: &CompanionState, page: usize, k: &Kit) -> El {
-    let mut center = col().w_full().grow(1.).center().gap(14.);
-    let heading = |title: &str| text(title.to_owned()).font(inter_style(34., 600.).lh(46.)).color(text_primary());
-    let note = |line: &str| text(line.to_owned()).font(inter_style(14., 420.).lh(21.)).color(text_muted());
-    let next = |label: &'static str, id: &'static str, page| Button::new(label)
-        .control_size(ControlSize::Large).variant(if page == 2 && !s.voice_ui.ready { ButtonVariant::GhostMuted } else { ButtonVariant::Contrast })
-        .on_press(move |s: &mut CompanionState| s.setup_page = Some(page)).build(k).key(id);
-    match page {
-        0 => {
-            let t = s.intro_seconds;
-            let light = 1. - (1. - (t / 1.25).clamp(0., 1.)).powi(4);
-            let write = ((t - 0.16) / 1.18).clamp(0., 1.);
-            let fade = ((t - 0.84) / 0.52).clamp(0., 1.);
-            center = center.child(crate::art::light(770., light))
-                .child(crate::art::signature(write))
-                .child(text("BUA Dive").font(inter_style(60., 630.).lh(72.)).color(text_primary()).opacity(fade))
-                .child(note("Speak a task. Watch it happen. Change your mind as you go.").opacity(fade))
-                .child(el().h(16.))
-                .child(next("Get started", "intro-go", 1));
-        }
-        1 => {
-            center = center.child(crate::art::light(470., 1.))
-                .child(heading("Give your computer a voice command."))
-                .child(note("Speech is transcribed locally on this computer. Cohere Transcribe 2 Nano (14 languages) is the recommended default."))
-                .child(note("Commands and screen context go to your chosen model for planning."))
-                .child(el().h(6.))
-                .child(
-                    SegmentedControl::new(
-                        &SpeechModel::ALL.map(SpeechModel::languages),
-                        SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
-                    )
-                    .key("welcome-speech-model")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
-                    .build(k),
-                )
-                .child(el().h(6.))
-                .child(voice_setup(s, k))
-                .child(el().h(8.))
-                .child(next(if s.voice_ui.ready { "Continue" } else { "Continue with text" }, "voice-next", 2));
-        }
-        _ => {
-            let mut choices = row().gap(10.).items_center();
-            for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
-                choices = choices.child(provider_button(s, provider, k, "welcome"));
-            }
-            let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
-            center = center.child(logo(84.)).child(heading("You’re in control."))
-                .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
-                    if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
-                .child(note("Try saying “Open YouTube” or type a command below the timeline."))
-                .child(el().h(12.))
-                .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
-                    if available { "Provider detected" } else { "Choose one provider to get started" })))
-                .child(choices)
-                .child(text(s.connection_note.clone().unwrap_or_else(||
-                    format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
-                    .w(560.).wrap().font(inter_style(12., 400.).lh(17.)).color(text_muted()))
-                .child(row().gap(12.).items_center()
-                    .child(Button::new("Choose model").variant(ButtonVariant::Neutral).control_size(ControlSize::Large)
-                        .on_press(|s: &mut CompanionState| s.finish_setup(true)).build(k).key("choose-model"))
-                    .child(Button::new("Open BUA Dive").variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
-                        .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("finish")));
-        }
-    }
-    let mut dots = row().w_full().h(68.).center().gap(6.);
-    for i in 0..3 {
-        dots = dots.child(el().size(if page == i { 20. } else { 6. }, 6.).radius(3.)
-            .fill(if page == i { text_primary() } else { border_strong() }));
-    }
+pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
+    DARK.store(match s.cfg_snapshot.theme.as_str() { "light" => false, "windows" => cx.system_dark(), _ => true }, Ordering::Relaxed);
+    s.fade_toast();
+    let k = zinc_kit();
+    let inner = match s.setup_page {
+        Some(page) => pages::setup(s, page, &k),
+        None => row().w_full().fill(bg_void()).child(pages::menu(s)).child(col().grow(1.).shrink().min_w(0.).h_full().child(match s.tab {
+            ActiveTab::Home => pages::home(s, &k),
+            ActiveTab::Activity => pages::activity_page(s, &k),
+            ActiveTab::Shortcuts => pages::shortcuts_page(s, &k),
+            ActiveTab::Learn => pages::learn(s),
+            ActiveTab::Settings => settings::page(s, &k),
+        })),
+    };
+    let toast = s.toast.as_ref().map(|words| row().w_full().justify_center().px(40.)
+        .child(row().px(18.).py(11.).radius(13.).fill(text_primary()).child(parts::say(words.clone(), 13.5, 540., bg_void()).wrap().shrink().min_w(0.)))
+        .pin(Some(0.), None, Some(0.), Some(22.)));
     col().w_full().h_full().fill(bg_void())
-        .child(row().w_full().h(68.).px(24.).justify_between().items_center()
-            .child(Button::new("Back").variant(ButtonVariant::GhostMuted).disabled(page == 0)
-                .on_press(move |s: &mut CompanionState| s.setup_page = Some(page.saturating_sub(1)))
-                .build(k).key("intro-back").opacity(if page == 0 { 0. } else { 1. }))
-            .child(Button::new("Skip setup").variant(ButtonVariant::GhostMuted)
-                .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("intro-skip")))
-        .child(center).child(dots)
+        .child(build_custom_titlebar(s))
+        .child(inner.grow(1.0).shrink().min_h(0.0))
+        .children(toast)
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -1210,7 +1104,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .fill(text_primary().alpha(0.14))
             .border(1.0, text_primary().alpha(0.55))
             .child(
-                text("Recording shortcut · Press keys (Esc to cancel)")
+                text("Press your new keys. Esc to cancel.")
                     .font(inter_style(10.5, 500.0).lh(13.0))
                     .color(text_primary()),
             )
@@ -1240,7 +1134,7 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
             .items_center()
             .radius(6.0)
             .fill(text_primary())
-            .hover(Color::srgb(0xD4D4D8))
+            .hover(text_muted())
             .role("button")
             .label("Stop execution and mic")
             .on_press(|s: &mut CompanionState| s.stop_active())
@@ -1269,9 +1163,9 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .gap(8.0)
                 .items_center()
                 .window_drag()
-                .child(logo(16.0))
+                .child(parts::face(17., parts::Mood::Calm))
                 .child(
-                    text("BUA Dive")
+                    text(parts::NAME)
                         .font(inter_style(11.5, 550.0).lh(14.0))
                         .color(text_muted()),
                 )
@@ -1299,760 +1193,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         )
 }
 
-fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.speech_installed && s.installing.is_none() {
-        return None;
-    }
-    let model = s.speech_model.label();
-    let content = if let Some(p) = s.installing {
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                text(format!("Installing {model} STT · {p}%"))
-                    .font(inter_style(12.0, 500.0).lh(15.0))
-                    .color(text_primary()),
-            )
-            .child(
-                row()
-                    .w(160.0)
-                    .h(5.0)
-                    .radius(2.5)
-                    .fill(bg_hover())
-                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-            )
-    } else {
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(
-                        text(format!("{model} voice model not installed"))
-                            .font(inter_style(12.5, 600.0).lh(16.0))
-                            .color(text_primary()),
-                    )
-                    .child(
-                        text(
-                            s.setup_error
-                                .clone()
-                                .unwrap_or_else(|| format!("{} speech recognition on this computer ({} MB).",
-                                    s.speech_model.languages(), crate::install::download_mb(s.speech_model, true))),
-                        )
-                        .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_muted())
-                        .truncate(),
-                    ),
-            )
-            .child(
-                Button::new(&format!("Install {model}"))
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut CompanionState| s.install_voice())
-                    .build(k)
-                    .key("banner-install-speech"),
-            )
-    };
-
-    Some(
-        row()
-            .w_full()
-            .px(24.0)
-            .pt(12.0)
-            .child(
-                row()
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
-                    .radius(10.0)
-                    .fill(bg_surface())
-                    .border(1.0, border_strong())
-                    .child(content),
-            ),
-    )
-}
-
-pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
-    let k = zinc_kit();
-
-    let inner = if let Some(page) = s.setup_page {
-        welcome(s, page, &k)
-    } else {
-        let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
-        if let Some(banner) = speech_model_banner(s, &k) {
-            main_col = main_col.child(banner);
-        }
-        main_col = main_col.child(match s.tab {
-            ActiveTab::Timeline => col()
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .child(build_timeline_pane(s, &k))
-                .child(build_top_composer(s, &k)),
-            ActiveTab::Models => build_models_pane(s, &k),
-            ActiveTab::Tests => build_timeline_pane(s, &k),
-        });
-        row()
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .fill(bg_void())
-            .child(build_sidebar(s, &k))
-            .child(main_col)
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .fill(bg_void())
-        .child(build_custom_titlebar(s))
-        .child(inner.grow(1.0).shrink().min_h(0.0))
-}
-
-fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
-    // Brand header: BUA PNG logo + BUA Dive, then Model · Effort on row 1 and Provider on row 2
-    let brand = row()
-        .w_full()
-        .px(16.0)
-        .py(18.0)
-        .gap(11.0)
-        .items_center()
-        .child(logo(36.0))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("BUA Dive")
-                        .font(inter_style(15.5, 640.0).lh(19.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(s.cfg_snapshot.model_effort_label())
-                        .font(inter_style(11.5, 500.0).lh(14.0))
-                        .color(text_muted())
-                        .truncate(),
-                )
-                .child(
-                    text(s.cfg_snapshot.provider.short_name())
-                        .font(inter_style(10.5, 450.0).lh(13.0))
-                        .color(text_dim())
-                        .truncate(),
-                ),
-        );
-
-    let nav_item = |label: &'static str, ic: &'static Icon, tab: ActiveTab, key: &'static str| {
-        let active = s.tab == tab;
-        row()
-            .key(key)
-            .w_full()
-            .h(34.0)
-            .px(12.0)
-            .gap(10.0)
-            .items_center()
-            .radius(7.0)
-            .fill(if active { bg_elevated() } else { Color::TRANSPARENT })
-            .border(1.0, if active { border_strong() } else { Color::TRANSPARENT })
-            .hover(bg_hover())
-            .on_press(move |s: &mut CompanionState| s.tab = tab)
-            .child(icon(ic, 14.0).color(if active { text_primary() } else { text_muted() }))
-            .child(
-                text(label)
-                    .font(inter_style(13.0, if active { 600.0 } else { 400.0 }).lh(16.0))
-                    .color(if active { text_primary() } else { text_muted() }),
-            )
-    };
-
-    // Clean focused navigation (Tests tab hidden)
-    let nav = col()
-        .w_full()
-        .px(10.0)
-        .gap(3.0)
-        .child(nav_item("Timeline", &ICON_TIMELINE, ActiveTab::Timeline, "nav-timeline"))
-        .child(nav_item("Settings", &ICON_MODELS, ActiveTab::Models, "nav-models"));
-
-    // Recent Runs list
-    let mut runs_list = col().w_full().gap(4.0);
-    if s.runs.is_empty() {
-        runs_list = runs_list.child(
-            text("No recent runs")
-                .font(inter_style(11.5, 400.0).lh(16.0))
-                .color(text_dim())
-                .wrap()
-                .px(6.0)
-                .py(8.0),
-        );
-    } else {
-        for run in s.runs.iter().rev().take(24) {
-            let rid = run.run_id.clone();
-            let selected = s.selected_run_id.as_deref() == Some(run.run_id.as_str());
-            let dot = if run.success.is_none() { text_primary() } else { text_dim() };
-            let commands = run.events.iter().filter(|e| e.kind == TraceEventKind::RunStarted).count();
-            let meta = if commands > 1 {
-                format!("{commands} commands  ·  {:.1} s", run.total_ms.unwrap_or(0) as f64 / 1000.)
-            } else {
-                format!("{}  ·  {:.1} s", short_model(&run.model), run.total_ms.unwrap_or(0) as f64 / 1000.)
-            };
-            runs_list = runs_list.child(
-                col()
-                    .key(format!("run-{}", run.run_id))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .gap(3.0)
-                    .radius(7.0)
-                    .fill(if selected { bg_elevated() } else { Color::TRANSPARENT })
-                    .border(
-                        1.0,
-                        if selected {
-                            text_primary().alpha(0.32)
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .hover(bg_hover())
-                    .on_press(move |s: &mut CompanionState| {
-                        s.selected_run_id = Some(rid.clone());
-                        s.tab = ActiveTab::Timeline;
-                    })
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(7.0)
-                            .items_center()
-                            .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
-                            .child(
-                                text(truncate(&run.goal, 26))
-                                    .font(inter_style(12.2, 500.0).lh(15.0))
-                                    .color(if selected { text_primary() } else { text_muted() })
-                                    .truncate()
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0),
-                            ),
-                    )
-                    .child(
-                        text(meta)
-                            .font(inter_style(10.5, 400.0).lh(13.0))
-                            .color(text_dim())
-                            .pl(13.0)
-                            .truncate(),
-                    ),
-            );
-        }
-    }
-
-    // Bottom nav bar: clickable shortcut recorder right from the sidebar footer!
-    let shortcut_pill = row()
-        .key("footer-hotkey-recorder")
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .items_center()
-        .radius(8.0)
-        .fill(if s.recording_hotkey {
-            text_primary().alpha(0.14)
-        } else {
-            bg_elevated()
-        })
-        .border(
-            1.0,
-            if s.recording_hotkey {
-                text_primary().alpha(0.75)
-            } else {
-                border_subtle()
-            },
-        )
-        .hover(bg_hover())
-        .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
-        .child(icon(&ICON_MIC, 14.0).color(if s.recording_hotkey {
-            text_primary()
-        } else {
-            text_muted()
-        }))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(if s.recording_hotkey {
-                        "Press keys…".to_string()
-                    } else {
-                        s.cfg_snapshot.hotkeys.toggle_notch.clone()
-                    })
-                    .font(inter_style(11.5, 550.0).lh(14.0))
-                    .color(if s.recording_hotkey {
-                        text_primary()
-                    } else {
-                        text_muted()
-                    })
-                    .truncate(),
-                )
-                .child(
-                    text(if s.recording_hotkey {
-                        "Esc to cancel"
-                    } else {
-                        "Click to change shortcut"
-                    })
-                    .font(inter_style(9.5, 450.0).lh(12.0))
-                    .color(text_dim()),
-                ),
-        );
-
-    let footer = if crate::updates::ready() {
-        col()
-            .w_full()
-            .px(12.0)
-            .py(12.0)
-            .gap(8.0)
-            .child(
-                Button::new("Update ready")
-                    .on_press(|s: &mut CompanionState| {
-                        s.tab = ActiveTab::Models;
-                        s.settings_page = 4;
-                    })
-                    .build(k)
-                    .key("show-updates"),
-            )
-            .child(shortcut_pill)
-    } else {
-        row().w_full().px(12.0).py(12.0).child(shortcut_pill)
-    };
-
-    let _ = k;
-    col()
-        .w(224.0)
-        .h_full()
-        .fill(bg_sidebar())
-        .border_sides([0.0, 1.0, 0.0, 0.0], border_subtle())
-        .child(brand)
-        .child(nav)
-        .child(el().w_full().h(1.0).my(12.0).fill(border_subtle()))
-        .child(
-            row()
-                .w_full()
-                .px(16.0)
-                .pb(6.0)
-                .items_center()
-                .justify_between()
-                .child(
-                    text("RECENT")
-                        .font(inter_style(10.0, 600.0).lh(12.0))
-                        .color(text_dim()),
-                )
-                .child(
-                    row()
-                        .gap(4.0)
-                        .items_center()
-                        .child(
-                            el()
-                                .key("clear-memory-sidebar-btn")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(bg_hover())
-                                .on_press(|s: &mut CompanionState| s.clear_memory())
-                                .child(
-                                    text("Clear")
-                                        .font(inter_style(10.0, 500.0).lh(12.0))
-                                        .color(text_dim()),
-                                ),
-                        )
-                        .child(
-                            el()
-                                .key("new-session-btn")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(bg_hover())
-                                .on_press(|s: &mut CompanionState| {
-                                    if let Some(ref d) = s.deps {
-                                        d.new_session_signal.store(true, Ordering::SeqCst);
-                                        s.toast = Some("Next command starts a fresh session (memory .md persists)".into());
-                                    }
-                                })
-                                .child(
-                                    text("+ New")
-                                        .font(inter_style(10.0, 500.0).lh(12.0))
-                                        .color(text_muted()),
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            runs_list
-                .px(8.0)
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default()),
-        )
-        .child(footer)
-}
-
-fn build_top_composer(s: &CompanionState, k: &Kit) -> El {
-    let run_skin = ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-        .fill(text_primary())
-        .ink(Color::srgb(0x080808))
-        .icon(Color::srgb(0x080808));
-
-    let mic_skin = if s.voice_ui.listening {
-        ButtonSkin::for_variant(k, ButtonVariant::Contrast)
-            .fill(text_primary().alpha(0.18))
-            .ink(text_primary())
-            .icon(text_primary())
-            .ring(Some((1.0, text_primary())))
-    } else {
-        ButtonSkin::for_variant(k, ButtonVariant::Neutral)
-            .fill(bg_elevated())
-            .ink(text_primary())
-            .icon(text_muted())
-            .ring(Some((1.0, border_subtle())))
-    };
-
-    let input = TextInput::new(&s.goal_edit)
-        .width(None)
-        .height(36.0)
-        .placeholder("What would you like to do?")
-        .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
-        .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
-        .on_submit(|s: &mut CompanionState, _| s.submit_goal())
-        .build(k)
-        .label("Command prompt");
-
-    let run_btn = Button::new("Run")
-        .control_size(ControlSize::Large)
-        .skin(run_skin)
-        .on_press(|s: &mut CompanionState| s.submit_goal())
-        .build(k)
-        .key("btn-run");
-
-    let mic_btn = Button::new(if s.voice_ui.listening { "Listening" } else { "Voice" })
-        .icon(&ICON_MIC)
-        .control_size(ControlSize::Large)
-        .skin(mic_skin)
-        .on_press(|s: &mut CompanionState| s.toggle_voice())
-        .build(k)
-        .key("btn-voice");
-
-    let mut top_row = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(el().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(mic_btn)
-        .child(run_btn);
-
-    if s.live_status.running {
-        let stop_btn = Button::new("Stop")
-            .icon(&ICON_STOP)
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Large)
-            .on_press(|s: &mut CompanionState| s.stop_active())
-            .build(k)
-            .key("btn-stop");
-        top_row = top_row.child(stop_btn);
-    }
-
-    let message = if s.live_status.running { Some(&s.live_status.status_text) }
-        else if !s.voice_ui.partial_transcript.is_empty() { Some(&s.voice_ui.partial_transcript) }
-        else { s.toast.as_ref() };
-    let mut panel = col().w_full().px(24.).pb(22.).pt(10.).gap(10.);
-    if let Some(ref cli_boot) = s.cli_startup {
-        panel = panel.child(
-            row()
-                .w_full()
-                .px(12.)
-                .py(8.)
-                .gap(8.)
-                .items_center()
-                .fill(bg_elevated())
-                .radius(10.)
-                .border(1., border_strong())
-                .child(
-                    text("CLI STARTUP")
-                        .font(inter_style(10.5, 650.))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(format!("{cli_boot} First-time CLI boot takes a few seconds — subsequent turns stay warm."))
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .font(inter_style(12., 450.))
-                        .color(text_muted())
-                        .truncate(),
-                ),
-        );
-    }
-    if let Some(ref net_msg) = s.live_status.network_prompt {
-        let badge = s
-            .live_status
-            .network_badge
-            .as_deref()
-            .unwrap_or("Network notice");
-        panel = panel.child(
-            row()
-                .w_full()
-                .px(12.)
-                .py(8.)
-                .gap(8.)
-                .items_center()
-                .fill(Color::srgb(0x241B08))
-                .radius(10.)
-                .border(1., Color::srgb(0x6B4A0E))
-                .child(
-                    text(badge.to_string())
-                        .font(inter_style(11.5, 650.))
-                        .color(Color::srgb(0xFBBF24)),
-                )
-                .child(
-                    text(net_msg.clone())
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .font(inter_style(12., 450.))
-                        .color(Color::srgb(0xFDE68A))
-                        .truncate(),
-                ),
-        );
-    }
-    if let Some(ref lens_label) = s.active_lens_label {
-        panel = panel.child(
-            row()
-                .w_full()
-                .px(12.)
-                .py(7.)
-                .gap(8.)
-                .items_center()
-                .justify_between()
-                .fill(Color::srgb(0x2B1420))
-                .radius(10.)
-                .border(1., accent())
-                .child(
-                    text(lens_label.clone())
-                        .grow(1.)
-                        .shrink()
-                        .min_w(0.)
-                        .font(inter_style(11.8, 550.))
-                        .color(Color::srgb(0xF9A8D0))
-                        .truncate(),
-                )
-                .child(
-                    Button::new("Clear")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut CompanionState| s.clear_lens())
-                        .build(k)
-                        .key("btn-clear-lens"),
-                ),
-        );
-    }
-    if s.live_status.running && !s.live_status.thinking_text.is_empty() {
-        panel = panel.child(text(format!("Thinking  ·  {}", s.live_status.thinking_text))
-            .font(inter_style(13., 500.)).color(text_primary()).truncate());
-    }
-    if let Some(msg) = message {
-        panel = panel.child(text(msg.clone()).font(inter_style(12., 450.)).color(text_muted()).truncate());
-    }
-    panel.child(top_row.px(12.).py(12.).fill(bg_surface()).radius(18.).border(1.,border_strong()))
-}
-
-fn build_timeline_pane(s: &CompanionState, k: &Kit) -> El {
-    let selected = s
-        .selected_run_id
-        .as_deref()
-        .and_then(|id| s.runs.iter().find(|r| r.run_id == id))
-        .or_else(|| s.runs.last());
-
-    let Some(run) = selected else {
-        return col().grow(1.).w_full().center().gap(12.)
-            .child(crate::art::light(460., 1.))
-            .child(text("What can I do for you?").font(inter_style(25., 560.)).color(text_primary()))
-            .child(field_label(&format!("Type below or press {} to speak.", s.cfg_snapshot.hotkeys.toggle_notch)));
-    };
-
-    let run_id = run.run_id.clone();
-    let json_id = run_id.clone();
-    let state = match run.success { Some(true) => "Completed", Some(false) => "Stopped", None => "Running" };
-    let is_latest = s.runs.last().is_some_and(|l| l.run_id == run.run_id);
-    let shown_model = if is_latest && run.model != s.cfg_snapshot.model {
-        format!("{} (next: {})", short_model(&run.model), s.cfg_snapshot.model_display_name())
-    } else {
-        short_model(&run.model)
-    };
-    let header = row().w_full().px(28.).py(20.).gap(8.).items_center()
-        .child(col().grow(1.).shrink().min_w(0.).gap(6.)
-            .child(text(run.goal.clone()).font(inter_style(20., 600.).lh(26.)).color(text_primary()).truncate())
-            .child(text(format!("{}   ·   {}   ·   {:.2} s", state, shown_model, run.total_ms.unwrap_or(0) as f64 / 1000.))
-                .font(inter_style(12., 450.)).color(text_dim())))
-        .child(Button::new(if s.details {"Summary"} else {"Details"})
-            .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
-        .child(Button::new("Copy").icon(&ICON_COPY).variant(ButtonVariant::GhostMuted)
-            .on_press(move |s: &mut CompanionState| {
-                if let Some(r) = s.runs.iter().find(|r| r.run_id == run_id) { s.copy_text(&r.to_markdown(), "Markdown"); }
-            }).build(k).key("copy-md"))
-        .child(Button::new("JSON").variant(ButtonVariant::GhostMuted)
-            .on_press(move |s: &mut CompanionState| {
-                if let Some(r) = s.runs.iter().find(|r| r.run_id == json_id) { s.copy_text(&r.to_json_pretty(), "JSON"); }
-            }).build(k).key("copy-json"));
-
-    let mut feed = col().w_full().px(24.0).py(16.0).gap(10.0);
-    for (idx, ev) in run.events.iter().enumerate().rev() {
-        if !s.details {
-            let (label, body) = match ev.kind {
-                TraceEventKind::RunStarted => ("You", ev.content.trim_start_matches("Goal: ")),
-                TraceEventKind::ContextHandoff => ("Handoff", ev.content.as_str()),
-                TraceEventKind::WordSteer => ("Update", ev.content.split(" | New:").next()
-                    .unwrap_or_default().trim_start_matches("Full: ").trim_matches('"')),
-                TraceEventKind::ModelThought if ev.title == "Plan Thought" => ("Thinking", ev.content.as_str()),
-                TraceEventKind::ToolResult => ("Action", ev.content.as_str()),
-                TraceEventKind::Error => ("Error", ev.content.as_str()),
-                TraceEventKind::RunCompleted => ("Done", ev.content.as_str()),
-                TraceEventKind::RunCancelled => ("Stopped", ev.content.as_str()),
-                _ => continue,
-            };
-            let mut item = row().w_full().gap(18.).px(6.).py(16.)
-                .border_sides([1.,0.,0.,0.],border_subtle())
-                .child(text(label).w(65.).font(inter_style(13.,550.).lh(21.)).color(text_dim()))
-                .child(text(body.to_owned()).grow(1.).shrink().min_w(0.).wrap()
-                    .font(inter_style(14.,450.).lh(21.)).color(text_primary()));
-            if let Some(ms) = ev.duration_ms {
-                item = item.child(text(format!("{ms} ms")).font(inter_style(11.,450.).lh(21.)).color(text_dim()));
-            }
-            feed = feed.child(item);
-            continue;
-        }
-        let (accent, tag) = match ev.kind {
-            TraceEventKind::ContextHandoff => (text_primary(), "HANDOFF"),
-            TraceEventKind::ReadinessCheck => (text_muted(), "READY"),
-            TraceEventKind::LocalDecision => (text_primary(), "LOCAL"),
-            TraceEventKind::WordSteer | TraceEventKind::UserUtterance => (text_primary(), "3-WORD STEER"),
-            TraceEventKind::DomChangeSteer => (text_primary(), "DOM EVENT"),
-            TraceEventKind::DomSnapshot => (text_muted(), "UIA DOM"),
-            TraceEventKind::ModelThought => (text_primary(), "THOUGHT"),
-            TraceEventKind::StreamAction => (text_primary(), "STREAM"),
-            TraceEventKind::ToolCall => (text_primary(), "TOOL CALL"),
-            TraceEventKind::ToolResult => (text_primary(), "RESULT"),
-            TraceEventKind::Verification => (text_primary(), "VERIFY"),
-            TraceEventKind::LensSelection => (text_primary(), "LENS"),
-            TraceEventKind::Error => (text_primary(), "ERROR"),
-            TraceEventKind::RunCompleted => (text_primary(), "COMPLETED"),
-            TraceEventKind::RunCancelled => (text_primary(), "CANCELLED"),
-            _ => (text_muted(), "INFO"),
-        };
-
-        let event_id = ev.id.clone();
-        let copy_lbl = format!("Step {} {}", ev.step, tag);
-        let time_str = ev.timestamp.format("%H:%M:%S%.3f").to_string();
-
-        let mut card_inner = col()
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .px(14.0)
-            .py(11.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(pill_badge(&format!("S{} · {}", ev.step, tag), accent))
-                    .child(
-                        text(ev.title.clone())
-                            .font(inter_style(13.0, 600.0).lh(17.0))
-                            .color(text_primary())
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(
-                        text(match ev.duration_ms {
-                            Some(ms) => format!("{}ms · {}", ms, time_str),
-                            None => time_str,
-                        })
-                        .font(inter_style(11.0, 400.0).lh(14.0))
-                        .color(text_dim()),
-                    )
-                    .child(
-                        Button::new("Copy")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut CompanionState| {
-                                if let Some(ev) = s.runs.iter().flat_map(|r| &r.events).find(|e| e.id == event_id) {
-                                    s.copy_text(&ev.to_markdown(), &copy_lbl);
-                                }
-                            })
-                            .build(k)
-                            .key(format!("copy-ev-{idx}")),
-                    ),
-            );
-
-        if let Some(ref args) = ev.tool_args {
-            let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
-            card_inner = card_inner.child(code_block(&pretty, text_primary()));
-        }
-
-        if !ev.content.trim().is_empty() {
-            let is_code = matches!(
-                ev.kind,
-                TraceEventKind::DomSnapshot | TraceEventKind::DomChangeSteer
-            );
-            if is_code {
-                card_inner = card_inner.child(code_block(ev.content.trim(), text_muted()));
-            } else {
-                card_inner = card_inner.child(
-                    text(ev.content.trim().to_string())
-                        .font(inter_style(12.5, 400.0).lh(18.0))
-                        .color(text_primary().alpha(0.9))
-                        .wrap(),
-                );
-            }
-        }
-
-        let card = row()
-            .key(format!("ev-card-{}", ev.id))
-            .w_full()
-            .radius(9.0)
-            .fill(bg_surface())
-            .border(1.0, border_subtle())
-            .clip_rounded(9.0)
-            .child(card_inner);
-
-        feed = feed.child(card);
-    }
-
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .child(header)
-        .child(
-            feed.grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec::default()),
-        )
-}
-
 fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str) -> El {
     let kind = p.kind.clone();
     if kind.is_byok() {
@@ -2062,7 +1202,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .on_press(move |s: &mut CompanionState| {
                 let id = s.cfg_snapshot.account_id(&pk);
                 s.choose_account(pk.clone(), id);
-                s.settings_page = 0;
+                s.settings_page = settings::AI;
             })
             .build(k)
             .key(format!("{prefix}-{}", p.id));
@@ -2150,1259 +1290,10 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         )))
 }
 
-fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
-    let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
-    let provider_models: Vec<ModelInfo> = active_provider
-        .map(|p| p.models.clone())
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| fallback_models(&s.cfg_snapshot.provider));
-    let supported_efforts: Vec<ReasoningEffort> = if s.cfg_snapshot.provider.is_byok() {
-        Vec::new()
-    } else {
-        provider_models
-            .iter()
-            .find(|m| m.id == s.cfg_snapshot.model)
-            .map(|m| {
-                m.supported_efforts
-                    .iter()
-                    .filter_map(|e| ReasoningEffort::from_str_loose(e))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_else(|| {
-                active_provider
-                    .map(|p| {
-                        p.effort_levels
-                            .iter()
-                            .filter_map(|e| ReasoningEffort::from_str_loose(e))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        vec![
-                            ReasoningEffort::Low,
-                            ReasoningEffort::Medium,
-                            ReasoningEffort::High,
-                            ReasoningEffort::XHigh,
-                        ]
-                    })
-            })
-    };
-    let effort_labels: Vec<&'static str> = supported_efforts.iter().map(|e| e.label()).collect();
-    let effort_idx = supported_efforts
-        .iter()
-        .position(|e| *e == s.cfg_snapshot.reasoning_effort)
-        .unwrap_or(0);
-
-    let header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("Settings")
-                        .font(inter_style(17.0, 600.0).lh(22.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text("Choose how BUA Dive works on this computer.")
-                        .font(inter_style(12.5, 400.0).lh(17.0))
-                        .color(text_muted()),
-                ),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(
-                    Button::new(if s.discovering_providers {
-                        "Discovering..."
-                    } else {
-                        "Refresh models"
-                    })
-                    .disabled(s.discovering_providers)
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut CompanionState| s.trigger_provider_discovery(true))
-                    .build(k)
-                    .key("btn-discover"),
-                )
-                .child(
-                    Button::new("Save")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut CompanionState| s.commit_config(true))
-                        .build(k)
-                        .key("btn-save"),
-                ),
-        );
-
-    // Active Provider chips
-    let mut prov_chips = row().w_full().flex_wrap().gap(6.0);
-    for p in ProviderKind::all() {
-        let active = s.cfg_snapshot.provider == *p;
-        let pk = p.clone();
-        prov_chips = prov_chips.child(
-            row()
-                .key(format!("prov-{}", p.id()))
-                .px(11.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(if active {
-                    text_primary().alpha(0.14)
-                } else {
-                    bg_elevated()
-                })
-                .border(
-                    1.0,
-                    if active {
-                        text_primary().alpha(0.55)
-                    } else {
-                        border_subtle()
-                    },
-                )
-                .hover(bg_hover())
-                .on_press(move |s: &mut CompanionState| {
-                    let id = s.cfg_snapshot.account_id(&pk);
-                    s.choose_account(pk.clone(), id);
-                })
-                .child(
-                    text(p.short_name())
-                        .font(inter_style(12.0, if active { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if active { text_primary() } else { text_muted() }),
-                ),
-        );
-    }
-
-    // Quick-pick models for active provider (always populated from live catalog or fallback)
-    let mut model_chips = row().w_full().flex_wrap().gap(6.0);
-    for m in provider_models.iter().take(36) {
-            let selected = s.cfg_snapshot.model == m.id;
-            let mid = m.id.clone();
-            let sup_effs = m.supported_efforts.clone();
-            model_chips = model_chips.child(
-                row()
-                    .key(format!("mod-{}", m.id))
-                    .px(9.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(if selected { bg_hover() } else { bg_code() })
-                    .border(
-                        1.0,
-                        if selected {
-                            text_primary().alpha(0.6)
-                        } else {
-                            border_subtle()
-                        },
-                    )
-                    .hover(bg_hover())
-                    .on_press(move |s: &mut CompanionState| {
-                        s.cfg_snapshot.model = mid.clone();
-                        s.model_edit = TextEdit::new(&mid);
-                        if !sup_effs.is_empty()
-                            && !sup_effs
-                                .iter()
-                                .any(|e| e.eq_ignore_ascii_case(s.cfg_snapshot.reasoning_effort.as_str()))
-                        {
-                            if let Some(first) = sup_effs
-                                .first()
-                                .and_then(|e| ReasoningEffort::from_str_loose(e))
-                            {
-                                s.cfg_snapshot.reasoning_effort = first;
-                            }
-                        }
-                        s.commit_config(true);
-                        s.prewarm_selected_provider();
-                    })
-                    .child(
-                        text(m.name.clone())
-                            .font(inter_style(11.5, if selected { 600.0 } else { 400.0 }).lh(14.0))
-                            .color(if selected { text_primary() } else { text_muted() }),
-                    ),
-            );
-        }
-
-    let active_card = section_card(
-        "Model",
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(prov_chips)
-            .child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"))
-            .child(
-                row()
-                    .w_full()
-                    .gap(12.0)
-                    .items_center()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(field_label("Model ID"))
-                            .child(
-                                TextInput::new(&s.model_edit)
-                                    .width(None)
-                                    .on_edit(|s: &mut CompanionState| &mut s.model_edit)
-                                    .on_blur(|s: &mut CompanionState, _| {
-                                        s.commit_config(true);
-                                        s.prewarm_selected_provider();
-                                    })
-                                    .build(k)
-                                    .label("Model ID"),
-                            ),
-                    )
-                    .child(if !effort_labels.is_empty() {
-                        let choices = supported_efforts.clone();
-                        col()
-                            .gap(4.0)
-                            .child(field_label("Reasoning Effort"))
-                            .child(
-                                SegmentedControl::new(&effort_labels, Some(effort_idx))
-                                    .key("seg-effort")
-                                    .fit()
-                                    .on_pick(move |s: &mut CompanionState, idx: usize, _| {
-                                        if let Some(&eff) = choices.get(idx) {
-                                            s.cfg_snapshot.reasoning_effort = eff;
-                                            s.commit_config(true);
-                                            s.prewarm_selected_provider();
-                                        }
-                                    })
-                                    .build(k),
-                            )
-                    } else {
-                        el()
-                    }),
-            )
-            .child(model_chips)
-            .child(if s.cfg_snapshot.provider.is_byok() {
-                build_byok_config_section(s, k)
-            } else if let Some(p) = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider) {
-                row().gap(12.).items_center().child(accounts::controls(s,p,k,"selected"))
-                    .child(field_label(s.connection_note.as_deref().unwrap_or(
-                        if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in and ready on this computer.") }
-                        else if p.signed_in == Some(false) { "Sign in to connect your account." }
-                        else if p.installed { "Installed. Manage access in the provider window." }
-                        else if crate::dependencies::package(&p.kind).is_some() { crate::dependencies::INSTALL_NOTE }
-                        else { "Follow the setup guide, then refresh models." })))
-            } else {el()}),
-    );
-
-    // Subscription CLI roster table (aligned fixed columns, zero overlap)
-    let mut roster = col().w_full().gap(6.0);
-    for p in &s.providers {
-        let badge_color = if p.installed { text_primary() } else { text_dim() };
-        roster = roster.child(
-            row()
-                .key(format!("roster-{}", p.id))
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(bg_code())
-                .border(1.0, border_subtle())
-                .items_center()
-                .gap(12.0)
-                .child(
-                    text(s.cfg_snapshot.account(&p.kind)
-                        .map(|a| format!("{} · {}", p.short_label, a.name))
-                        .unwrap_or_else(|| p.label.clone()))
-                        .font(inter_style(12.5, 500.0).lh(16.0))
-                        .color(text_primary())
-                        .w(168.0)
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .w(86.0)
-                        .child(pill_badge(
-                            if p.kind.is_byok() {
-                                "Built in"
-                            } else if p.signed_in == Some(true) {
-                                "Signed in"
-                            } else if p.installed {
-                                "Installed"
-                            } else {
-                                "Optional"
-                            },
-                            badge_color,
-                        )),
-                )
-                .child(text(format!("{}  ·  {} model{}", p.protocol, p.models.len(), if p.models.len() == 1 { "" } else { "s" }))
-                    .font(inter_style(11.5, 400.).lh(15.)).color(text_muted())
-                    .truncate().grow(1.).shrink().min_w(0.))
-                .child(accounts::controls(s, p, k, "roster")),
-        );
-    }
-    let roster_card = col().w_full().gap(14.)
-        .child(accounts::panel(s, k))
-        .child(section_card("Provider availability", col().w_full().gap(10.)
-            .child(field_label(s.connection_note.as_deref().unwrap_or("Access applies to the selected account for each provider.")))
-            .child(roster)));
-
-    // Microphone & Always-On Voice selector card
-    let mut mic_chips = row().w_full().flex_wrap().gap(6.0);
-    let default_selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, None);
-    mic_chips = mic_chips.child(
-        row()
-            .key("mic-default")
-            .px(11.0)
-            .py(6.0)
-            .radius(7.0)
-            .fill(if default_selected {
-                text_primary().alpha(0.14)
-            } else {
-                bg_elevated()
-            })
-            .border(
-                1.0,
-                if default_selected {
-                    text_primary().alpha(0.55)
-                } else {
-                    border_subtle()
-                },
-            )
-            .hover(bg_hover())
-            .on_press(|s: &mut CompanionState| s.select_microphone(None))
-            .child(
-                text("System default")
-                    .font(inter_style(12.0, if default_selected { 600.0 } else { 400.0 }).lh(15.0))
-                    .color(if default_selected { text_primary() } else { text_muted() }),
-            ),
-    );
-    for (idx, dev) in s.input_devices.iter().enumerate() {
-        let selected = self_mic_matches(&s.cfg_snapshot.voice.input_device, Some(dev.as_str()));
-        let dev_clone = dev.clone();
-        mic_chips = mic_chips.child(
-            row()
-                .key(format!("mic-dev-{idx}"))
-                .px(11.0)
-                .py(6.0)
-                .radius(7.0)
-                .fill(if selected {
-                    text_primary().alpha(0.14)
-                } else {
-                    bg_elevated()
-                })
-                .border(
-                    1.0,
-                    if selected {
-                        text_primary().alpha(0.55)
-                    } else {
-                        border_subtle()
-                    },
-                )
-                .hover(bg_hover())
-                .on_press(move |s: &mut CompanionState| s.select_microphone(Some(dev_clone.clone())))
-                .child(
-                    text(dev.clone())
-                        .font(inter_style(12.0, if selected { 600.0 } else { 400.0 }).lh(15.0))
-                        .color(if selected { text_primary() } else { text_muted() }),
-                ),
-        );
-    }
-
-    let mic_level_pct = (s.voice_ui.rms_level * 1800.0).clamp(4.0, 140.0);
-    let voice_card = section_card(
-        "Microphone",
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(10.0)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .items_center()
-                            .child(pill_badge(
-                                if s.voice_ui.listening { "ALWAYS ON" } else { "MUTED" },
-                                if s.voice_ui.listening { text_primary() } else { text_primary() },
-                            ))
-                            .child(
-                                text(if s.voice_ui.mic_name.is_empty() {
-                                    "Waiting for microphone...".to_string()
-                                } else {
-                                    format!("Active: {}", s.voice_ui.mic_name)
-                                })
-                                .font(inter_style(12.0, 500.0).lh(15.0))
-                                .color(text_primary())
-                                .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .w(140.0)
-                                    .h(6.0)
-                                    .radius(3.0)
-                                    .fill(bg_code())
-                                    .border(1.0, border_subtle())
-                                    .clip_rounded(3.0)
-                                    .child(el().w(mic_level_pct).h_full().fill(text_primary())),
-                            ),
-                    )
-                    .child(
-                        Button::new("Refresh")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut CompanionState| s.refresh_microphones())
-                            .build(k)
-                            .key("btn-refresh-mics"),
-                    ),
-            )
-            .child(mic_chips)
-            .children(cfg!(target_os = "macos").then(|| {
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(10.0)
-                    .child(
-                        text("Sound from this Mac is left out. To leave out other people and noise, start listening and choose Voice Isolation.")
-                            .font(inter_style(12.0, 400.0).lh(15.0))
-                            .color(text_muted()),
-                    )
-                    .child(
-                        Button::new("Voice Isolation")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(|_: &mut CompanionState| {
-                                #[cfg(target_os = "macos")]
-                                buadive_voice::show_microphone_modes();
-                            })
-                            .build(k)
-                            .key("btn-mic-modes"),
-                    )
-            }))
-            .child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        col()
-                            .gap(2.0)
-                            .child(
-                                text("Speech model")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        SegmentedControl::new(
-                            &SpeechModel::ALL.map(SpeechModel::languages),
-                            SpeechModel::ALL.iter().position(|m| *m == s.speech_model),
-                        )
-                        .key("seg-speech-model")
-                        .fit()
-                        .on_pick(|s: &mut CompanionState, idx: usize, _| s.choose_speech_model(SpeechModel::ALL[idx]))
-                        .build(k),
-                    ),
-            )
-            .child(toggle_row(
-                "Listen on startup",
-                "The shortcut toggles listening. Stop cancels the task.",
-                s.cfg_snapshot.voice.always_listening,
-                "sw-always-listen",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.voice.always_listening = !s.cfg_snapshot.voice.always_listening;
-                    if s.cfg_snapshot.voice.always_listening {
-                        if let Some(ref deps) = s.deps {
-                            deps.voice.start_listening();
-                        }
-                    } else if let Some(ref deps) = s.deps {
-                        deps.voice.stop_listening();
-                    }
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text("Unload speech model when idle")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("Frees local STT RAM after inactivity and reloads automatically when you press the shortcut.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
-                    )
-                    .child({
-                        const IDLE_SECS: [u64; 5] = [0, 60, 300, 900, 1800];
-                        let idle_idx = IDLE_SECS
-                            .iter()
-                            .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs)
-                            .unwrap_or(2);
-                        SegmentedControl::new(&["Never", "1m", "5m", "15m", "30m"], Some(idle_idx))
-                            .key("seg-voice-idle-unload")
-                            .fit()
-                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                                s.cfg_snapshot.voice.idle_unload_secs = IDLE_SECS[idx];
-                                s.commit_config(true);
-                                if let Some(ref deps) = s.deps {
-                                    deps.voice.reload(s.cfg_snapshot.voice.clone());
-                                }
-                            })
-                            .build(k)
-                    }),
-            ),
-    );
-
-    let natural_row = if let Some(percent) = s.natural_installing {
-        Some(choice_row("Natural voices", "Downloading. You can go on working.", field_label(&format!("{percent}%"))))
-    } else if !s.natural_ready {
-        Some(choice_row(
-            "Natural voices",
-            "Sound like a person. Free, speak English, and run on this computer without the internet.",
-            Button::new(&format!("Download  ·  {} MB", crate::install::natural_voice_mb()))
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut CompanionState| s.install_natural_voice())
-                .build(k)
-                .key("btn-natural-voice"),
-        ))
-    } else {
-        None
-    };
-    let natural_voices = (s.natural_ready && s.natural_installing.is_none()).then(|| {
-        let voices = |ids: [&'static str; 5], name: &str| {
-            col().grow(1.0).shrink().min_w(0.0).gap(6.0)
-                .children(ids.into_iter().enumerate().map(|(i, id)| voice_row(s, id, &format!("{name} {}", i + 1), k)))
-        };
-        row().w_full().gap(20.0)
-            .child(voices(["F1", "F2", "F3", "F4", "F5"], "Woman"))
-            .child(voices(["M1", "M2", "M3", "M4", "M5"], "Man"))
-    });
-
-    // A number from a newer version shows as the usual choice.
-    let known = |saved: u8, usual: usize| if saved < 4 { usize::from(saved) } else { usual };
-    let look_card = section_card(
-        "Look and voice",
-        col()
-            .w_full()
-            .gap(14.0)
-            .child(toggle_row(
-                "Voice",
-                "It says short answers aloud. Turn it off and it only writes.",
-                s.cfg_snapshot.voice.speak_answers,
-                "sw-speak-answers",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.voice.speak_answers = !s.cfg_snapshot.voice.speak_answers;
-                    if !s.cfg_snapshot.voice.speak_answers {
-                        buadive_voice::stop_speaking();
-                    }
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(voice_row(s, "", "Windows voice", k))
-            .children(natural_voices)
-            .children(natural_row)
-            .child(choice_row(
-                "Voice speed", "How fast it talks. Let go to hear it.",
-                row().items_center().gap(10.0)
-                    .child(field_label(&format!("{:.2}×", s.cfg_snapshot.voice.speaking_rate)))
-                    .child(Slider::new("slider-voice-speed", s.cfg_snapshot.voice.speaking_rate)
-                        .range(0.8..=1.6)
-                        .step(0.05)
-                        .label("Voice speed")
-                        .hide_label()
-                        .value_text(format!("{:.2} times", s.cfg_snapshot.voice.speaking_rate))
-                        .on_change(|s: &mut CompanionState, speed: f32, done: bool| {
-                            s.cfg_snapshot.voice.speaking_rate = speed;
-                            if done {
-                                s.commit_config(true);
-                                buadive_voice::play_sample(&s.cfg_snapshot.voice.natural_voice);
-                            }
-                        })
-                        .build(k)),
-            ))
-            .child(choice_row(
-                "Colour", "The face, the pointer, arrows and marks.",
-                SegmentedControl::new(&buadive_cursor::style::ACCENTS.each_ref().map(|a| a.name),
-                    Some(buadive_cursor::style::accent_index(&s.cfg_snapshot.accent)))
-                    .key("seg-accent")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.accent = buadive_cursor::style::ACCENTS[idx].name.into();
-                        s.commit_config(true);
-                        buadive_cursor::show_pointer_sample();
-                    })
-                    .build(k),
-            ))
-            .child(toggle_row(
-                "Answers on the screen",
-                "Short answers appear beside what they are about, long ones at the side. Turned off, they stay in the notch at the top.",
-                s.cfg_snapshot.answers_on_screen,
-                "sw-answers-on-screen",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.answers_on_screen = !s.cfg_snapshot.answers_on_screen;
-                    s.commit_config(true);
-                    crate::notch::wake();
-                },
-                k,
-            ))
-            .child(choice_row(
-                "Answer text", "How big the letters are.",
-                SegmentedControl::new(&["Normal", "Large"], Some(usize::from(s.cfg_snapshot.large_answers)))
-                    .key("seg-answer-size")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.large_answers = idx == 1;
-                        s.commit_config(true);
-                    })
-                    .build(k),
-            ))
-            .child(row().w_full().child(
-                Button::new("Show me an example")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|_: &mut CompanionState| {
-                        buadive_cursor::show_caption(LOOK_SAMPLE, buadive_cursor::reading_time(LOOK_SAMPLE));
-                    })
-                    .build(k)
-                    .key("btn-look-example"),
-            ))
-            .child(toggle_row(
-                "Large windows",
-                "Windows it opens or works in are made to fill the screen.",
-                s.cfg_snapshot.maximize_windows,
-                "sw-maximize-windows",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.maximize_windows = !s.cfg_snapshot.maximize_windows;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Pointer",
-                "Shows where it is working.",
-                s.cfg_snapshot.animate_cursor,
-                "sw-cursor",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.animate_cursor = !s.cfg_snapshot.animate_cursor;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(choice_row(
-                "Pointer size", "How big the pointer is.",
-                SegmentedControl::new(&buadive_cursor::style::POINTER_SIZES, Some(known(s.cfg_snapshot.pointer_size, 1)))
-                    .key("seg-pointer-size")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.pointer_size = idx as u8;
-                        s.commit_config(true);
-                        buadive_cursor::show_pointer_sample();
-                    })
-                    .build(k),
-            ))
-            .child(choice_row(
-                "Pointer shape", "What it looks like when it points.",
-                SegmentedControl::new(&buadive_cursor::style::POINTER_SHAPES, Some(known(s.cfg_snapshot.pointer_shape, 0)))
-                    .key("seg-pointer-shape")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.pointer_shape = idx as u8;
-                        s.commit_config(true);
-                        buadive_cursor::show_pointer_sample();
-                    })
-                    .build(k),
-            ))
-            .child(choice_row(
-                "Click effect", "What you see when it clicks.",
-                SegmentedControl::new(&buadive_cursor::style::CLICK_EFFECTS, Some(known(s.cfg_snapshot.click_effect, 0)))
-                    .key("seg-click-effect")
-                    .fit()
-                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                        s.cfg_snapshot.click_effect = idx as u8;
-                        s.commit_config(true);
-                        buadive_cursor::show_pointer_sample();
-                    })
-                    .build(k),
-            ))
-            .child(row().w_full().child(
-                Button::new("Try it")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(|_: &mut CompanionState| buadive_cursor::show_pointer_sample())
-                    .build(k)
-                    .key("btn-pointer-sample"),
-            ))
-            .child(toggle_row(
-                "Hide the notch",
-                "Takes the black bar at the top away. Shortcuts and Esc still work.",
-                s.cfg_snapshot.hide_notch,
-                "sw-hide-notch",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.hide_notch = !s.cfg_snapshot.hide_notch;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-    );
-
-    // Clean Controls card (NO BYOK keys here — BYOK lives in OpenAI / Anthropic / Gemini under Model!)
-    let toggles_card = section_card(
-        "Controls",
-        col()
-            .w_full()
-            .gap(10.0)
-            .child(toggle_row(
-                "Full control",
-                "Does everything without asking first. It still asks before paying, or deleting for good.",
-                !s.cfg_snapshot.confirm_dialog_enabled,
-                "sw-confirm-dlg",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.confirm_dialog_enabled = !s.cfg_snapshot.confirm_dialog_enabled;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                &format!("Close to {TRAY}"),
-                &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
-                s.cfg_snapshot.close_to_tray,
-                "sw-close-tray",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.close_to_tray = !s.cfg_snapshot.close_to_tray;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Start with Windows",
-                "Launch quietly in the background (notch + tray) when you sign in to Windows.",
-                s.cfg_snapshot.launch_at_startup,
-                "sw-launch-startup",
-                |s: &mut CompanionState| {
-                    let next = !s.cfg_snapshot.launch_at_startup;
-                    match crate::startup::set_launch_at_startup(next) {
-                        Ok(()) => {
-                            s.cfg_snapshot.launch_at_startup = next;
-                            s.commit_config(true);
-                            s.toast = Some(if next {
-                                "Will launch quietly in the background when Windows starts".into()
-                            } else {
-                                "Removed from Windows startup".into()
-                            });
-                        }
-                        Err(e) => {
-                            s.toast = Some(format!("Startup setting failed: {e:#}"));
-                        }
-                    }
-                },
-                k,
-            ))
-            .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
-                "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
-            .child(toggle_row(
-                "Follow screen changes",
-                "Watch for changes during a task.",
-                s.cfg_snapshot.dom_event_steering,
-                "sw-dom",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.dom_event_steering = !s.cfg_snapshot.dom_event_steering;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Wait for my hands",
-                "Pauses while you use the mouse or type, then goes on.",
-                s.cfg_snapshot.wait_for_my_hands,
-                "sw-override",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.wait_for_my_hands = !s.cfg_snapshot.wait_for_my_hands;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(quick_brain_rows(s, k))
-            .child(toggle_row(
-                "Act while still thinking",
-                "Starts the first step before the whole plan is ready. Faster.",
-                s.cfg_snapshot.streaming_execution,
-                "sw-stream-exec",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.streaming_execution = !s.cfg_snapshot.streaming_execution;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Leave my mouse alone",
-                "Never moves your own mouse. Some jobs will not work.",
-                s.cfg_snapshot.pointer_independent_mode,
-                "sw-ptr-indep",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.pointer_independent_mode = !s.cfg_snapshot.pointer_independent_mode;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Number the buttons for the AI",
-                "Helps small AI models click the right thing.",
-                s.cfg_snapshot.set_of_mark_enabled,
-                "sw-som",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.set_of_mark_enabled = !s.cfg_snapshot.set_of_mark_enabled;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Watch the internet",
-                "Tries again by itself when the connection drops.",
-                s.cfg_snapshot.network_health_monitoring,
-                "sw-net-health",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.network_health_monitoring = !s.cfg_snapshot.network_health_monitoring;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        text(
-                            s.network_summary
-                                .clone()
-                                .or_else(|| s.live_status.network_badge.clone())
-                                .unwrap_or_else(|| "Internet health · ready to check".into()),
-                        )
-                        .font(inter_style(11.5, 450.0).lh(15.0))
-                        .color(if s.live_status.network_badge.is_some() {
-                            Color::srgb(0xFBBF24)
-                        } else {
-                            text_muted()
-                        }),
-                    )
-                    .child(
-                        Button::new(if s.network_checking { "Checking…" } else { "Check network" })
-                            .disabled(s.network_checking)
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut CompanionState| s.check_network_now())
-                            .build(k)
-                            .key("btn-check-network"),
-                    ),
-            )
-            .child(toggle_row(
-                "I only speak English",
-                "Stops short sounds from being heard as another language. Turn off to speak other languages.",
-                s.cfg_snapshot.voice.english_only,
-                "sw-english-only",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.voice.english_only = !s.cfg_snapshot.voice.english_only;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
-                "Correct names I say",
-                "Uses what is on the screen to spell app and channel names.",
-                s.cfg_snapshot.voice.contextual_correction,
-                "sw-ctx-corr",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.voice.contextual_correction =
-                        !s.cfg_snapshot.voice.contextual_correction;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(
-                row()
-                    .w_full()
-                    .pt(8.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text("Saved memory & history")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text("Wipe local scratchpad, long-term memory, recent tabs, and session logs, and start a fresh context.")
-                                    .font(inter_style(11.5, 400.0).lh(15.0))
-                                    .color(text_dim())
-                                    .wrap(),
-                            ),
-                    )
-                    .child(
-                        Button::new("Clear memory")
-                            .variant(ButtonVariant::Neutral)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut CompanionState| s.clear_memory())
-                            .build(k)
-                            .key("btn-clear-memory"),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .pt(8.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text("Microphone shortcut")
-                                    .font(inter_style(13.0, 500.0).lh(16.0))
-                                    .color(text_primary()),
-                            )
-                            .child(
-                                text(
-                                    s.hotkey_error
-                                        .clone()
-                                        .unwrap_or_else(|| {
-                                            if s.recording_hotkey {
-                                                "Press Ctrl/Alt/Shift + key now (Esc to cancel)".into()
-                                            } else if s.deps.is_some() && !crate::notch::registered() {
-                                                "Current shortcut unavailable — record a new one".into()
-                                            } else {
-                                                "Click Record or click the bottom-left shortcut badge anytime".into()
-                                            }
-                                        }),
-                                )
-                                .font(inter_style(11.5, 400.0).lh(15.0))
-                                .color(text_dim()),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .items_center()
-                            .child(pill_badge(
-                                if s.recording_hotkey {
-                                    "Listening for keys…"
-                                } else {
-                                    &s.cfg_snapshot.hotkeys.toggle_notch
-                                },
-                                text_primary(),
-                            ))
-                            .child(
-                                Button::new(if s.recording_hotkey { "Cancel" } else { "Record shortcut" })
-                                    .variant(if s.recording_hotkey {
-                                        ButtonVariant::Contrast
-                                    } else {
-                                        ButtonVariant::Neutral
-                                    })
-                                    .control_size(ControlSize::Regular)
-                                    .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
-                                    .build(k)
-                                    .key("btn-record-hotkey"),
-                            ),
-                    ),
-            ),
-    );
-
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
-        .child(header)
-        .child(SegmentedControl::new(&PAGES.map(|(name, _)| name), PAGES.iter().position(|(_, page)| *page == s.settings_page))
-            .key("settings-section").fit().on_pick(|s: &mut CompanionState, at: usize, _| s.settings_page = PAGES[at].1).build(k))
-        .child(match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
-                .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
-                    .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
-                    .build(k).key("review-setup")),
-            2 => toggles_card,
-            5 => look_card,
-            3 => roster_card,
-            4 => {
-                let ready = crate::updates::ready();
-                let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
-                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
-                    .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
-                    .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "Checks every six hours. Installed copies update when you quit." }))
-                    .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
-                        .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
-                        .build(k).key("check-updates"))))
-            }
-            _ => active_card,
-        })
-        .child(field_label(s.toast.as_deref().unwrap_or("")))
-}
-
-#[allow(dead_code)]
-fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
-    let busy = s.test_running;
-    let header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text("Tests")
-                        .font(inter_style(17.0, 600.0).lh(22.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text("Sandbox tests use a temporary window. Live tests control your desktop.")
-                        .font(inter_style(12.5, 400.0).lh(17.0))
-                        .color(text_muted()),
-                ),
-        )
-        .child(
-            Button::new("Clear Results")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut CompanionState| s.test_results.clear())
-                .build(k)
-                .key("btn-clear-tests"),
-        );
-
-    let suite_row = row()
-        .w_full()
-        .flex_wrap()
-        .gap(8.0)
-        .child(
-            Button::new("Sandbox controls")
-                .disabled(busy)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut CompanionState| s.run_deterministic_sandbox())
-                .build(k)
-                .key("btn-t1"),
-        )
-        .child(
-            Button::new("Sandbox agent")
-                .disabled(busy)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut CompanionState| {
-                    s.run_single_test(
-                        "Sandbox End-to-End (LLM)",
-                        "In the BUADive Sandbox Target window, type 'Hello Rune' into the text box, click Submit Query, toggle Enable Turbo, and click Increment Counter, then call done.".into(),
-                        TestMode::Sandbox,
-                    );
-                })
-                .build(k)
-                .key("btn-t2"),
-        )
-        .child(
-            Button::new("Live calculator")
-                .disabled(busy)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut CompanionState| {
-                    s.run_single_test(
-                        "Live Calculator 57*8",
-                        "Open Calculator and compute 57 * 8, then report the result.".into(),
-                        TestMode::Live,
-                    );
-                })
-                .build(k)
-                .key("btn-t3"),
-        )
-        .child(
-            Button::new("Live YouTube")
-                .disabled(busy)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut CompanionState| {
-                    s.run_single_test(
-                        "Live YouTube MrBeast",
-                        "Open YouTube and go directly to MrBeast's channel videos.".into(),
-                        TestMode::Live,
-                    );
-                })
-                .build(k)
-                .key("btn-t4"),
-        );
-
-    let custom_bar = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            el().grow(1.0).shrink().min_w(0.0).child(
-                TextInput::new(&s.custom_test_edit)
-                    .width(None)
-                    .placeholder("Enter a desktop task")
-                    .on_edit(|s: &mut CompanionState| &mut s.custom_test_edit)
-                    .build(k)
-                    .label("Custom benchmark prompt"),
-            ),
-        )
-        .child(
-            Button::new("Run on desktop")
-                .disabled(busy)
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut CompanionState| {
-                    let p = s.custom_test_edit.text.trim().to_string();
-                    if !p.is_empty() {
-                        s.run_single_test("Desktop task", p, TestMode::Live);
-                    }
-                })
-                .build(k)
-                .key("btn-custom-test"),
-        );
-
-    let mut results_col = col().w_full().gap(8.0);
-    if s.test_results.is_empty() {
-        results_col = results_col.child(
-            text("Your results will appear here.")
-                .font(inter_style(12.5, 400.0).lh(17.0))
-                .color(text_dim())
-                .py(10.0),
-        );
-    } else {
-        for (i, r) in s.test_results.iter().rev().enumerate() {
-            let accent = if r.passed { text_primary() } else { text_primary() };
-            let mut row_top = row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(pill_badge(if r.passed { "PASS" } else { "FAIL" }, accent))
-                .child(
-                    text(r.name.clone())
-                        .font(inter_style(13.0, 600.0).lh(17.0))
-                        .color(text_primary())
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(format!("{:?} · {} steps · {} ms", r.mode, r.steps, r.duration_ms))
-                        .font(inter_style(11.0, 400.0).lh(14.0))
-                        .color(text_muted()),
-                );
-            if let Some(ref rid) = r.run_id {
-                let rid = rid.clone();
-                row_top = row_top.child(
-                    Button::new("Inspect Trace")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut CompanionState| {
-                            s.selected_run_id = Some(rid.clone());
-                            s.tab = ActiveTab::Timeline;
-                        })
-                        .build(k)
-                        .key(format!("btn-tr-{i}")),
-                );
-            }
-            results_col = results_col.child(
-                col()
-                    .key(format!("res-{i}"))
-                    .w_full()
-                    .px(14.0)
-                    .py(11.0)
-                    .gap(5.0)
-                    .radius(8.0)
-                    .fill(bg_code())
-                    .border(1.0, border_subtle())
-                    .child(row_top)
-                    .child(
-                        text(r.details.clone())
-                            .font(inter_style(11.5, 400.0).lh(16.0))
-                            .color(text_muted())
-                            .wrap(),
-                    ),
-            );
-        }
-    }
-
-    col()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .w_full()
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
-        .scroll(ScrollSpec::default())
-        .child(header)
-        .child(section_card("Choose a test", col().w_full().gap(10.0).child(suite_row).child(custom_bar)))
-        .child(section_card("Results", results_col))
-}
-
-fn section_card(title: &str, content: El) -> El {
-    col()
-        .w_full()
-        .px(16.0)
-        .py(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(bg_surface())
-        .border(1.0, border_subtle())
-        .child(
-            text(title.to_string())
-                .font(inter_style(13.0, 600.0).lh(17.0))
-                .color(text_primary()),
-        )
-        .child(content)
-}
-
 fn field_label(label: &str) -> El {
     text(label.to_string())
         .font(inter_style(11.5, 500.0).lh(14.0))
         .color(text_muted())
-}
-
-fn pill_badge(label: &str, color: Color) -> El {
-    row()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(bg_elevated())
-        .border(1.0, border_subtle())
-        .child(
-            text(label.to_string())
-                .font(inter_style(10.5, 600.0).lh(13.0))
-                .color(color),
-        )
 }
 
 fn code_block(content: &str, color: Color) -> El {
@@ -3421,146 +1312,7 @@ fn code_block(content: &str, color: Color) -> El {
         )
 }
 
-/// The pages of Settings as shown, with their numbers.
-const PAGES: [(&str, usize); 6] =
-    [("Look and voice", 5), ("AI", 0), ("Microphone", 1), ("Controls", 2), ("Providers", 3), ("Updates", 4)];
 const LOOK_SAMPLE: &str = "# Your answers look like this\n- **Short** points, one per line\n- The **important words** stand out\n- It goes away by itself, or press Esc";
-
-/// A setting with a few choices.
-/// Who presses simple buttons, with the key it needs and a test.
-fn quick_brain_rows(s: &CompanionState, k: &Kit) -> El {
-    use buadive_core::QuickBrain;
-    let brain = s.cfg_snapshot.quick_brain;
-    let about = match brain {
-        QuickBrain::Off => "No small AI. Talk near you may get into a job.",
-        QuickBrain::Included => "A small Claude, on your Claude sign-in. No other company gets anything.",
-        QuickBrain::Google => "Google gets your short requests, button names, and unclear sentences heard near you, never pictures. With a free key, Google may use them to improve its products.",
-        QuickBrain::Jev => "Jev (TypeSafe) gets your short requests, button names, and unclear sentences heard near you, never pictures. It costs a little per use.",
-    };
-    let rows = col().w_full().gap(8.0).child(choice_row(
-        "Quick brain", "A small, fast AI. It presses simple buttons and tells if talk is meant for the app.",
-        SegmentedControl::new(&["Off", "No key", "Google", "Jev"], QuickBrain::ALL.iter().position(|b| *b == brain))
-            .key("seg-quick-brain")
-            .fit()
-            .on_pick(|s: &mut CompanionState, idx: usize, _| {
-                s.cfg_snapshot.quick_brain = QuickBrain::ALL.get(idx).copied().unwrap_or_default();
-                s.quick_result = None;
-                s.commit_config(true);
-            })
-            .build(k),
-    ));
-    let rows = match brain {
-        QuickBrain::Google => rows.child(
-            TextInput::new(&s.quick_google_edit).secure().width(None).placeholder("Your Google AI Studio key")
-                .on_edit(|s: &mut CompanionState| &mut s.quick_google_edit)
-                .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-                .build(k).label("Google key"),
-        ),
-        QuickBrain::Jev => rows.child(
-            TextInput::new(&s.quick_jev_edit).secure().width(None).placeholder("Your TypeSafe key")
-                .on_edit(|s: &mut CompanionState| &mut s.quick_jev_edit)
-                .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
-                .build(k).label("Jev key"),
-        ),
-        _ => rows,
-    };
-    let (note, color) = match &s.quick_result {
-        Some((true, msg)) => (msg.clone(), Color::srgb(0x4ADE80)),
-        Some((false, msg)) => (msg.clone(), Color::srgb(0xF87171)),
-        None => (about.to_string(), text_muted()),
-    };
-    let line = row().w_full().items_center().justify_between().gap(12.0).child(
-        text(note).font(inter_style(11.5, 450.0).lh(15.0)).color(color).grow(1.0).shrink().min_w(0.0),
-    );
-    let rows = match &s.deps {
-        Some(deps) if brain != QuickBrain::Off => rows.child(
-            text(deps.harness.providers.quick.report(&s.cfg_snapshot)).font(inter_style(11.5, 550.0).lh(15.0)).color(text_primary()).wrap(),
-        ),
-        _ => rows,
-    };
-    rows.child(if brain == QuickBrain::Off { line } else {
-        line.child(
-            Button::new(if s.quick_testing { "Testing…" } else { "Test speed" })
-                .disabled(s.quick_testing)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut CompanionState| s.test_quick_brain())
-                .build(k)
-                .key("btn-test-quick"),
-        )
-    })
-}
-
-fn choice_row(title: &str, subtitle: &str, choices: El) -> El {
-    row().w_full().py(4.0).items_center().justify_between().gap(12.0)
-        .child(
-            col().grow(1.0).shrink().min_w(0.0).gap(2.0)
-                .child(text(title.to_string()).font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
-                .child(text(subtitle.to_string()).font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim())),
-        )
-        .child(choices)
-}
-
-/// One voice, to hear and to choose.
-fn voice_row(s: &CompanionState, id: &'static str, name: &str, k: &Kit) -> El {
-    let used = s.cfg_snapshot.voice.natural_voice == id;
-    row().w_full().items_center().gap(8.0)
-        .child(text(name.to_string()).font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()).grow(1.0))
-        .child(Button::new("Play")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(move |_: &mut CompanionState| buadive_voice::play_sample(id))
-            .build(k)
-            .key(format!("play-voice-{id}")))
-        .child(Button::new(if used { "In use" } else { "Use" })
-            .variant(if used { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted })
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut CompanionState| s.pick_voice(id))
-            .build(k)
-            .key(format!("use-voice-{id}")))
-}
-
-fn toggle_row(
-    title: &str,
-    subtitle: &str,
-    checked: bool,
-    key: &'static str,
-    on_toggle: impl Fn(&mut CompanionState) + 'static,
-    k: &Kit,
-) -> El {
-    row()
-        .w_full()
-        .py(4.0)
-        .items_center()
-        .justify_between()
-        .gap(12.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(title.to_string())
-                        .font(inter_style(13.0, 500.0).lh(16.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    text(subtitle.to_string())
-                        .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_dim()),
-                ),
-        )
-        .child(
-            Switch::new(checked)
-                .key(key)
-                .label(title)
-                .hide_label()
-                .track_on_color(accent())
-                .on_toggle(on_toggle)
-                .build(k),
-        )
-}
 
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -3576,10 +1328,6 @@ fn self_mic_matches(configured: &Option<String>, candidate: Option<&str>) -> boo
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
-}
-
-fn short_model(m: &str) -> String {
-    m.replace("gemini-4-", "").replace("gemini-", "")
 }
 
 /// Inline BYOK API Key + Base URL override + live "Test API" card rendered right inside
@@ -3667,7 +1415,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
     let status_el = if let Some((ok, ref msg)) = s.byok_test_status {
         text(msg.clone())
             .font(inter_style(11.5, 500.0).lh(15.0))
-            .color(if ok { Color::srgb(0x4ADE80) } else { Color::srgb(0xF87171) })
+            .color(if ok { good() } else { bad() })
             .truncate()
             .grow(1.0)
             .shrink()
@@ -3840,7 +1588,7 @@ fn apply_window_icon_from_exe() {
         WM_SETICON,
     };
     unsafe {
-        let hwnd = FindWindowW(PCWSTR::null(), w!("BUA Dive")).unwrap_or_default();
+        let hwnd = FindWindowW(PCWSTR::null(), w!("Doable")).unwrap_or_default();
         if hwnd.0.is_null() {
             return;
         }
@@ -3865,7 +1613,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         ..AppSpec::new(
-            "BUA Dive",
+            parts::NAME,
             (1140.0, 720.0),
             CompanionState::preview_demo,
             view,
@@ -3885,6 +1633,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
     app.init(move || CompanionState::from_deps(Arc::clone(&init_deps), Some(init_handle.clone())))
         .on_ready(move |_| {
+            ready_handle.update(|s, _| s.show_theme());
             #[cfg(windows)]
             apply_window_icon_from_exe();
             if ready_deps.start_in_background && crate::notch::tray_ready() {
@@ -4006,6 +1755,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;
                             s.voice_ui = pulse_voice;
+                            s.p.watching |= running;
                             if !running && was_running { s.sync_from_live(); }
                         });
                     }
@@ -4017,52 +1767,71 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .run();
 }
 
+impl CompanionState {
+    /// Fills a page with made-up tasks, for the pictures of the window.
+    fn show_example(&mut self, screen: &str) {
+        use buadive_core::activity::Task;
+        use buadive_core::shortcuts::{Item, Plan, Shortcut, Step, WORKDAYS};
+        let step = |tool: &str, args: serde_json::Value, item: Option<&str>, ai: bool| Step {
+            tool: tool.into(), args, item: item.map(|name| Item { name: name.into(), role: "button".into(), nth: 0, of: 1 }), app: "app.exe".into(), ai,
+        };
+        let morning = vec![step("open_url", serde_json::json!({"url": "https://mail.example.com"}), None, false),
+            step("open_url", serde_json::json!({"url": "https://calendar.example.com"}), None, false), step("click", serde_json::json!({}), Some("Today"), false)];
+        let report = vec![step("open_app", serde_json::json!({"app": "Excel"}), None, false), step("done", serde_json::json!({}), None, true), step("click", serde_json::json!({}), Some("Send"), false)];
+        let task = |n: i64, hours: i64, goal: &str, ok: bool, ms: u64, answer: &str, steps: &[Step]| Task {
+            id: format!("example-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), goal: goal.into(), ok: Some(ok), ms, answer: answer.into(), steps: steps.to_vec(),
+        };
+        self.p.tasks = vec![
+            task(1, 0, "Open my morning pages", true, 6200, "Your mail and your calendar are open.", &morning),
+            task(2, 1, "Find the best price for wireless headphones and compare three shops", true, 48_000, "Model B is the best buy: $199, with the longest battery.", &report),
+            task(3, 26, "Send the weekly report to Sam", false, 9100, "You said no before it was sent.", &report),
+            task(4, 75, "Tell me what is in my Downloads folder", true, 11_000, "55 files. Most are pictures.", &morning[..1]),
+        ];
+        self.p.shortcuts = vec![
+            Shortcut { name: "Morning pages".into(), goal: "Open my morning pages".into(), steps: morning.clone(), plan: None, last_day: String::new(), took_ms: 6200 },
+            Shortcut { name: "Weekly report".into(), goal: "Send the weekly report to Sam".into(), steps: report.clone(), plan: Some(Plan { hour: 16, minute: 0, days: 1 << 4 }), last_day: String::new(), took_ms: 21_000 },
+            Shortcut { name: "Start work".into(), goal: "Open my work apps".into(), steps: morning, plan: Some(Plan { hour: 9, minute: 0, days: WORKDAYS }), last_day: String::new(), took_ms: 4100 },
+        ];
+        self.voice_ui.listening = false;
+        let screen = screen.strip_suffix("-light").map_or(screen, |name| { self.cfg_snapshot.theme = "light".into(); name });
+        match screen {
+            "activity" => self.tab = ActiveTab::Activity,
+            "shortcuts" => { self.tab = ActiveTab::Shortcuts; self.p.shortcut_open = Some("Weekly report".into()); }
+            "new-shortcut" => { self.begin_shortcut(Some("example-1".into())); self.p.when = 3; }
+            "learn" => self.tab = ActiveTab::Learn,
+            "listening" => { self.voice_ui.listening = true; self.voice_ui.rms_level = 0.05; self.voice_ui.partial_transcript = "find the best price for".into(); }
+            "running" | "finished" => {
+                self.p.watching = true;
+                self.p.now = self.p.tasks.first().cloned();
+                self.live_status.running = screen == "running";
+                self.live_status.goal = "Open my morning pages".into();
+                self.live_status.tool_text = "Opening the calendar".into();
+            }
+            "welcome" => self.setup_page = Some(0),
+            "setup-ai" => self.setup_page = Some(1),
+            "setup-voice" => { self.setup_page = Some(2); self.voice_ui.listening = true; self.voice_ui.rms_level = 0.05; }
+            "setup-download" => { self.setup_page = Some(2); self.speech_installed = false; self.voice_ui.ready = false; self.voice_ui.backend_label.clear(); }
+            "setup-careful" => self.setup_page = Some(3),
+            "setup-ready" => self.setup_page = Some(4),
+            "find-setting" => { self.tab = ActiveTab::Settings; self.p.settings_find = TextEdit::new("mouse"); }
+            "add-account" => { self.tab = ActiveTab::Settings; self.settings_page = settings::AI; self.p.more = true; self.adding_account = Some(ProviderKind::Codex); }
+            name => if let Some(at) = ["look", "voice", "ai", "control", "privacy", "start"].iter().position(|n| *n == name) {
+                self.tab = ActiveTab::Settings;
+                self.settings_page = at;
+            },
+        }
+    }
+}
+
 /// Renders the Rune UI headlessly to a PNG file (zero display required!) so we can visually inspect it.
-pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> anyhow::Result<()> {
+pub fn render_headless_snap(out_path: &str, screen: &str) -> anyhow::Result<()> {
     use rune::render::cpu_boot::{CpuPainter, Scene, Target};
 
     let mut state = CompanionState::preview_demo();
-    state.tab = tab;
-    match screen {
-        "welcome" => state.setup_page = Some(0),
-        "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
-        "ready" => state.setup_page = Some(2),
-        "fresh" => {
-            state.setup_page = Some(2);
-            for p in &mut state.providers {p.installed = false; p.signed_in = None;}
-        }
-        "home" => state.runs.clear(),
-        "details" => state.details = true,
-        "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
-        "add-provider" => {
-            state.tab = ActiveTab::Models;
-            state.settings_page = 3;
-            state.adding_account = Some(ProviderKind::Codex);
-            state.account_name = TextEdit::new("Work");
-        }
-        "accounts" => {
-            state.tab = ActiveTab::Models;
-            state.settings_page = 3;
-            state.cfg_snapshot.add_account(ProviderKind::Codex, "Work", "gpt-6-luna")?;
-            if let Some(p) = state.providers.iter_mut().find(|p| p.kind == ProviderKind::Codex) {
-                p.signed_in = Some(false);
-            }
-        }
-        "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
-        "look" => { state.tab = ActiveTab::Models; state.settings_page = 5; }
-        "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
-        "byok" => {
-            state.tab = ActiveTab::Models;
-            state.settings_page = 0;
-            state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
-            state.cfg_snapshot.model = "gpt-5.4-mini".into();
-            state.model_edit = TextEdit::new("gpt-5.4-mini");
-        }
-        "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
-        _ => {}
-    }
+    state.show_example(screen);
     let w_pt = 1180.0f32;
-    let h_pt = 740.0f32;
+    // Long pages are shown whole.
+    let h_pt = if matches!(screen.trim_end_matches("-light"), "look" | "voice" | "ai" | "add-account" | "home" | "learn") { 1500.0f32 } else { 740.0 };
     let scale = 1.5f32;
     let mut rt = rune::Runtime::new(state, view, (w_pt, h_pt), rune::Env::new(true, scale));
     for font_bytes in rune_theme_opencode::FONTS {

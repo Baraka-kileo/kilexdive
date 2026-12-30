@@ -599,6 +599,9 @@ pub struct AppConfig {
     /// Write replies on a blank part of the screen instead of in the notch
     #[serde(default = "default_true")]
     pub answers_on_screen: bool,
+    /// "dark", "light", or "windows" for the same as the computer
+    #[serde(default = "default_theme")]
+    pub theme: String,
     /// Name of the colour of the face, the pointer, notes and marks
     #[serde(default = "default_accent")]
     pub accent: String,
@@ -662,6 +665,7 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             hide_notch: false,
             answers_on_screen: true,
+            theme: default_theme(),
             accent: default_accent(),
             large_answers: false,
             pointer_size: default_pointer_size(),
@@ -684,6 +688,7 @@ fn default_pointer_size() -> u8 {
     1
 }
 
+fn default_theme() -> String { "dark".into() }
 fn default_accent() -> String {
     "Pink".into()
 }
@@ -930,7 +935,7 @@ mod tests {
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("answers_on_screen").is_some());
         assert!(fields.remove("close_to_tray").is_some());
-        assert!(fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
+        assert!(fields.remove("theme").is_some() && fields.remove("accent").is_some() && fields.remove("large_answers").is_some());
         assert!(fields.remove("pointer_size").is_some());
         assert!(fields.remove("pointer_shape").is_some() && fields.remove("click_effect").is_some());
         assert!(fields["voice"].as_object_mut().unwrap().remove("speaking_rate").is_some());
@@ -942,7 +947,7 @@ mod tests {
         assert!(!cfg.hide_notch);
         assert!(cfg.answers_on_screen);
         assert_eq!((cfg.pointer_shape, cfg.click_effect), (0, 0));
-        assert!(cfg.pointer_size == 1 && cfg.accent == "Pink" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
+        assert!(cfg.pointer_size == 1 && cfg.accent == "Pink" && cfg.theme == "dark" && !cfg.large_answers && cfg.voice.speaking_rate > 1.);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);

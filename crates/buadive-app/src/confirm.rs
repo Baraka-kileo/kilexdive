@@ -159,7 +159,7 @@ pub fn request_human_confirmation_live(ask: &Ask, voice: Option<VoiceEngine>, _h
     let _listening = voice.map(Listening::start);
     let text = |t: &str| t.replace("**", "").replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
     let script = format!(
-        "button returned of (display dialog \"{}\" with title \"BUA Dive\" buttons {{\"{FULL_CONTROL}\", \"No\", \"Yes\"}} default button \"Yes\" cancel button \"No\")",
+        "button returned of (display dialog \"{}\" with title \"Doable\" buttons {{\"{FULL_CONTROL}\", \"No\", \"Yes\"}} default button \"Yes\" cancel button \"No\")",
         text(&ask.question)
     );
     match std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).output() {

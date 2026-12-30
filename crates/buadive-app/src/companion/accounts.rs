@@ -95,7 +95,7 @@ impl CompanionState {
         self.reset_session();
         self.refresh_account(&kind);
         if kind.is_byok() {
-            self.settings_page = 0;
+            self.settings_page = settings::AI;
             self.toast =
                 Some("Set the endpoint, API key and model, then test the connection.".into());
         } else {
@@ -142,7 +142,7 @@ pub(super) fn controls(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: 
     let kind = p.kind.clone();
     let mut actions = row().gap(6.).items_center();
     let confirm = s.signout_confirm.as_ref() == Some(&kind);
-    let busy = s.connecting.is_some() || s.live_status.running || s.test_running;
+    let busy = s.connecting.is_some() || s.live_status.running;
     if p.kind.is_byok() || p.signed_in != Some(true) || s.connecting.as_ref() == Some(&kind) {
         actions = actions.child(provider_button(s, p, k, prefix));
     }
@@ -206,7 +206,7 @@ pub(super) fn picker(s: &CompanionState, k: &Kit, kind: &ProviderKind, prefix: &
 }
 
 pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
-    let busy = s.connecting.is_some() || s.live_status.running || s.test_running;
+    let busy = s.connecting.is_some() || s.live_status.running;
     let mut body = col().w_full().gap(10.);
     if let Some(selected) = &s.adding_account {
         let mut drivers = row().flex_wrap().gap(6.);
@@ -341,5 +341,5 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
             }
         }
     }
-    section_card("Accounts", body)
+    body
 }
