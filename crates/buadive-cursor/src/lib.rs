@@ -44,7 +44,7 @@ pub use cv_watch::{
     capture_cv_frame, capture_cv_region, wait_for_visual_transition,
     wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
 };
-pub use hands::Hands;
+pub use hands::{typed_keys, untouched_for, Hands};
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
     confirm_dialog_hwnd, cursor_pos, emergency_release_all_inputs, ensure_foreground_pointer_allowed,

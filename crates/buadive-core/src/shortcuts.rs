@@ -333,7 +333,7 @@ mod tests {
         assert!(repair("Repair me", new.clone()));
         assert_eq!(named("repair me").unwrap().steps, new);
         assert!(!repair("Repair me", vec![]), "nothing was done, so the old way stays");
-        assert!(!repair("Repair me", new.repeat(9)), "far more than before is something else");
+        assert!(!repair("Repair me", vec![new[0].clone(); 18]), "far more than before is something else");
         assert!(!repair("Nobody", new));
     }
 
