@@ -107,7 +107,7 @@ fn changes_something(tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> boo
         "open_app" | "open_url" | "open_path" | "switch_tab" | "focus_window" | "list_apps" | "list_files" | "list_windows" | "read_file"
         | "scroll" | "note" | "draw" | "annotate_screen" | "highlight" | "clear_annotations" | "show_numbers" | "hide_numbers" | "inspect"
         | "screenshot" | "snippet" | "wait" | "watch_dom" | "clipboard_read" | "memory_search" | "memory_read" | "memory_save"
-        | "app_control" | "done" | "tell_when" | "stop_watching" | "carry" | "let_go" => false,
+        | "app_control" | "done" | "research" | "tell_when" | "stop_watching" | "carry" | "let_go" => false,
         // Only puts the cursor in a box.
         "click" => {
             let text = |key: &str| args.get(key).and_then(Value::as_str);

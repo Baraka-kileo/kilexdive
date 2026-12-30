@@ -112,6 +112,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "memory_save" => "Saving memory",
         "memory_search" => "Searching memory",
         "memory_read" => "Reading memory",
+        "research" => "Researching",
         _ => "Working",
     }
 }
@@ -207,6 +208,16 @@ impl ToolExecutor {
         let args = placed.as_ref().unwrap_or(args);
         let undoing = crate::undo::is_meant(tool, args);
         if !undoing { crate::undo::will_run(tool, args, last_snap); }
+        if tool == "research" {
+            // In the background: no pointer, no window and no new look at the screen.
+            let stopped = async move {
+                match cancel_hub {
+                    Some(hub) => hub.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            return crate::research::step(args, stopped).await;
+        }
         if crate::ideas::is_one(tool) {
             return self.run_idea(tool, args, cfg, cancel_hub).await;
         }

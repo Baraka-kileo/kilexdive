@@ -75,6 +75,12 @@ enum Commands {
         #[arg(long, default_value_t = 60)]
         max_nodes: usize,
     },
+    /// Try the research tool: print what the AI would get, and how long it took
+    Research {
+        query: Vec<String>,
+        #[arg(long)]
+        url: Option<String>,
+    },
     /// Probe all BYOS subscription CLIs and models
     Providers {
         #[arg(long)]
@@ -226,6 +232,13 @@ fn main() -> Result<()> {
             trace_out,
         )),
         Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
+        Commands::Research { query, url } => {
+            let started = std::time::Instant::now();
+            let args = serde_json::json!({"query": query.join(" "), "url": url});
+            let text = rt.block_on(buadive_agent::research::look_up(&args))?;
+            println!("{text}\n\n{} ms, {} characters", started.elapsed().as_millis(), text.chars().count());
+            Ok(())
+        }
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav, model } => run_test_stt(wav, model),
         Commands::TestMic { ms } => {
