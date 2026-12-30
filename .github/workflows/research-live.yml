@@ -1,0 +1,28 @@
+# Tries the research tool against the real web and prints times and sizes. Changes nothing.
+name: Research live check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [v28.1-research]
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-agent-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-live-${{ github.run_id }}
+          restore-keys: test-agent-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: Ten questions
+        run: cargo test --locked -p buadive-agent --lib research_live -- --ignored --nocapture

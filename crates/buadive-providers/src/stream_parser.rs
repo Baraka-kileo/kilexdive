@@ -636,6 +636,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "memory_save"
             | "memory_search"
             | "memory_read"
+            | "research"
     )
 }
 

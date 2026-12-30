@@ -106,7 +106,7 @@ impl LiveStatus {
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
         self.activity = match tool {
             "wait" | "watch_dom" => Activity::Watching,
-            "inspect" | "screenshot" | "snippet" => Activity::Reading,
+            "inspect" | "screenshot" | "snippet" | "research" => Activity::Reading,
             _ => Activity::Acting,
         };
         let label = crate::executor::action_caption(tool, args);
@@ -3189,6 +3189,7 @@ impl AgentHarness {
                         && unexecuted_done_rejects == 0
                         && !self.hub.is_cancelled()
                         && should_reject_unexecuted_done(&input.text, &summary)
+                        && !researched(&task_record)
                     {
                         unexecuted_done_rejects += 1;
                         recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
@@ -3211,6 +3212,7 @@ impl AgentHarness {
                         && pinned_hwnd.is_none()
                         && !self.hub.is_cancelled()
                         && should_visually_verify_missing_claim(&summary)
+                        && !researched(&task_record)
                     {
                         missing_visual_checks += 1;
                         if let Ok(deep) = self.executor.uia.snapshot_foreground(160).await {
@@ -3392,6 +3394,10 @@ impl AgentHarness {
                         }
                     }
                     steps = crate::lesson::tidy(steps);
+                    if ends_at_research(&mut steps) {
+                        // Nothing after it can know what it found, least of all the answer.
+                        task_record.reopen(&ticked);
+                    }
                     // The rest was planned for a screen that never came.
                     if stream_failed {
                         task_record.reopen(&ticked);
@@ -4034,7 +4040,7 @@ impl AgentHarness {
                                 format!("Tool: {}", planned.tool),
                                 "",
                             )
-                            .with_tool(&planned.tool, planned.args.clone()),
+                            .with_tool(&planned.tool, traced_args(&planned)),
                         );
 
                         // Pinned test actions must not follow a foreground switch, including
@@ -4269,7 +4275,7 @@ impl AgentHarness {
                                         step,
                                         TraceEventKind::ToolResult,
                                         exec.summary.clone(),
-                                        &exec.output,
+                                        if exec.tool == "research" { "" } else { exec.output.as_str() },
                                     )
                                     .with_duration(exec.duration_ms),
                                 );
@@ -5071,6 +5077,35 @@ fn go_on_without(task: &mut TaskRecord, why: &str, for_user: bool, left_at: &mut
     let note = task.go_on_without(why, why, for_user)?;
     *left_at = Some(steps);
     Some(note)
+}
+
+fn traced_args(step: &PlannedStep) -> serde_json::Value {
+    if step.tool == "research" { serde_json::Value::Null } else { step.args.clone() }
+}
+
+/// What the web did not have is not on the screen either, and looking something up is work done.
+fn researched(task: &TaskRecord) -> bool {
+    task.completed_effects.iter().any(|e| e.tool == "research")
+}
+
+/// Cuts the plan after the research, so that the AI reads it before it goes on. True if steps were cut.
+fn ends_at_research(steps: &mut Vec<PlannedStep>) -> bool {
+    let Some(first) = steps.iter().position(|s| s.tool == "research") else { return false };
+    let end = first + steps[first..].iter().take_while(|s| s.tool == "research").count();
+    let cut = end < steps.len();
+    steps.truncate(end);
+    cut
+}
+
+#[test]
+fn nothing_is_answered_before_the_research_is_read() {
+    let step = |tool: &str| PlannedStep { tool: tool.into(), args: serde_json::json!({}) };
+    let mut steps = vec![step("research"), step("done")];
+    assert!(ends_at_research(&mut steps));
+    assert_eq!(steps.len(), 1);
+    let mut steps = vec![step("click"), step("done")];
+    assert!(!ends_at_research(&mut steps));
+    assert_eq!(steps.len(), 2);
 }
 
 /// Whether this step needs the mouse or the keyboard, or takes the window in front away from the user.
@@ -7096,6 +7131,7 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
             | "memory_read"
             | "memory_search"
             | "clipboard_read"
+            | "research"
     )
 }
 

@@ -13,7 +13,7 @@ const CHECK_THEMSELVES: &[&str] = &["open_path", "recycle_files", "memory_save",
     "focus_window", "switch_tab", "close_tabs"];
 /// These only look.
 const LOOKS: &[&str] = &["inspect", "wait", "watch_dom", "screenshot", "snippet", "camera", "record", "list_windows", "list_files",
-    "list_apps", "read_file", "memory_read", "memory_search", "clipboard_read"];
+    "list_apps", "read_file", "memory_read", "memory_search", "clipboard_read", "research"];
 const MOST_NUMBERS: usize = 20_000;
 
 /// One step that ran, and the screen before and after it.

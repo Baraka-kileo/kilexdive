@@ -21,6 +21,7 @@ mod local;
 mod pointing;
 mod quick;
 mod repeat;
+pub mod research;
 mod rest;
 mod reply;
 mod watch;
