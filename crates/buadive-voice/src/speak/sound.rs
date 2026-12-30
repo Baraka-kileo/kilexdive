@@ -13,7 +13,6 @@ pub(crate) struct Sound {
 }
 
 impl Sound {
-    #[cfg(test)]
     pub fn seconds(&self) -> f32 {
         self.samples.len() as f32 / self.rate.max(1) as f32
     }

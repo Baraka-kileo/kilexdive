@@ -10,7 +10,7 @@ use windows::Media::SpeechSynthesis::{SpeechAppendedSilence, SpeechSynthesizer, 
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 
@@ -136,6 +136,11 @@ pub(super) fn escape_down() -> bool {
 pub(super) fn low_priority(on: bool) {
     let priority = if on { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL };
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
+/// For the thread that hands the sound to the speakers. It does almost nothing, but must never be late.
+pub(super) fn high_priority() {
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 /// Little memory is left, so the voice should not keep what it does not need.

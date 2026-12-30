@@ -22,6 +22,7 @@ mod flow;
 mod line;
 mod maker;
 mod natural;
+mod pace;
 mod parts;
 mod sound;
 pub use flow::Flow;
@@ -36,6 +37,10 @@ const LONGEST: Duration = Duration::from_secs(30);
 const HELD: Duration = Duration::from_millis(1500);
 /// The speakers stay open this long after the last word.
 const OPEN: Duration = Duration::from_secs(3);
+/// An answer that comes back this soon with the same words goes on instead of beginning again.
+const COMES_BACK: Duration = Duration::from_secs(15);
+/// Letters in a second. An answer that is written slower than this is said sentence by sentence.
+const WRITES_SLOWLY: f32 = 30.;
 
 struct Said {
     text: String,
@@ -59,12 +64,22 @@ static NATURAL: Mutex<Option<NaturalSetup>> = Mutex::new(None);
 /// The answer that is being written now.
 static TELLING: Mutex<Option<Telling>> = Mutex::new(None);
 
+/// A turn, and how many of its pieces were handed to the speakers.
+static HANDED: Mutex<(u64, usize)> = Mutex::new((0, 0));
+
 #[derive(Default)]
 struct Telling {
     flow: Flow,
     /// 0 until the first piece.
     turn: u64,
     len: usize,
+    /// It follows parts of an explanation in their turn.
+    joined: bool,
+    /// When the first letters came, and how many.
+    began: Option<(Instant, usize)>,
+    withdrawn: Option<Instant>,
+    /// Pieces of this turn that belong to an earlier text.
+    earlier: usize,
 }
 
 /// The downloaded voice.
@@ -79,6 +94,7 @@ pub struct NaturalSetup {
 
 /// Used from the next piece on. `None` when it was not downloaded.
 pub fn set_natural_voice(setup: Option<NaturalSetup>) {
+    pace::SPARE.store(platform::PLAYS_SOUND && setup.as_ref().is_some_and(|s| !s.voice.is_empty()), Ordering::SeqCst);
     *NATURAL.lock() = setup;
 }
 
@@ -105,6 +121,8 @@ pub(crate) fn prepare(on: bool, hub: &SteeringHub) {
 /// What a turn consists of.
 enum Piece {
     Words(String),
+    /// The same with the quicker voice.
+    Quick(String),
     /// One voice of Settings, "" for the one that came with the computer.
     Sample(String),
     /// Nothing that can be said, so only the time to read it.
@@ -118,10 +136,58 @@ enum Piece {
 
 /// What was handed to the player or waits for it, in order.
 enum Next {
-    Sound(String, Coming),
+    Sound(Voiced),
     Quiet(Duration),
     /// A part begins or ends here.
     Mark(u64, bool),
+}
+
+struct Voiced {
+    text: String,
+    coming: Coming,
+    sound: Option<Sound>,
+    /// No sound will come.
+    gone: bool,
+    /// The quicker voice may say it instead.
+    can_change: bool,
+}
+
+impl Voiced {
+    fn is_made(&self) -> bool {
+        self.sound.is_some() || self.gone
+    }
+
+    fn look(&mut self) {
+        match self.coming.try_recv() {
+            Ok(sound) => self.sound = Some(sound),
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.gone = true,
+        }
+    }
+}
+
+/// How long the sentence at the front would fall silent if it began now. `spent` is how long the first sound
+/// that is not there yet has been in the making.
+fn lacking(coming: &VecDeque<Next>, left: f32, spent: f32) -> f32 {
+    let mut spent = Some(spent);
+    let mut pieces = Vec::new();
+    for next in coming {
+        match next {
+            Next::Mark(..) => {}
+            Next::Quiet(_) => break,
+            Next::Sound(v) => {
+                let long = v.sound.as_ref().map_or_else(|| pace::length(&v.text), Sound::seconds);
+                let cost = if v.is_made() || !v.can_change { 0. } else {
+                    let cost = pace::cost(long);
+                    // It may take longer than expected.
+                    (cost - spent.take().unwrap_or(0.)).max(cost * 0.2)
+                };
+                pieces.push((long, cost));
+                if flow::sentence_ends(&v.text) { break }
+            }
+        }
+    }
+    pace::lacking(left, pieces)
 }
 
 fn new_turn() -> u64 {
@@ -156,35 +222,72 @@ pub fn play_sample(voice: &str) {
 pub fn speak_draft(text: &str) {
     let mut telling = TELLING.lock();
     let now = telling.get_or_insert_with(Telling::default);
-    if now.len == text.len() {
+    if now.withdrawn.is_none() && now.len == text.len() {
+        return;
+    }
+    if !now.comes_back(text, false) {
         return;
     }
     now.len = text.len();
+    let (since, first) = *now.began.get_or_insert((Instant::now(), text.len()));
+    let time = since.elapsed().as_secs_f32();
+    now.flow.patient = time > 0.4 && (text.len().saturating_sub(first) as f32) < WRITES_SLOWLY * time;
     now.go_on(text, false);
 }
 
 /// The finished answer. Goes on where the draft was, or says it from the beginning.
 pub fn speak_reply(text: &str) {
     let telling = TELLING.lock().take();
-    match telling {
-        Some(mut now) if now.turn != 0 => {
+    if let Some(mut now) = telling && now.turn != 0 {
+        if !now.comes_back(text, true) {
+            // All of it was heard already.
+            return;
+        }
+        if now.turn != 0 {
             now.go_on(text, true);
             send(now.turn, [Piece::End]);
+            return;
         }
-        _ => speak(text),
     }
+    speak(text);
 }
 
 /// The answer was withdrawn. The piece that is playing is finished, nothing else is said.
 pub fn end_draft() {
-    if let Some(now) = TELLING.lock().take()
-        && now.turn != 0
-    {
-        send(now.turn, [Piece::Forget, Piece::End]);
+    let mut telling = TELLING.lock();
+    match telling.as_mut() {
+        Some(now) if now.turn != 0 => {
+            if now.withdrawn.is_none() {
+                send(now.turn, [Piece::Forget, Piece::End]);
+                now.withdrawn = Some(Instant::now());
+            }
+        }
+        _ => *telling = None,
     }
 }
 
 impl Telling {
+    /// After it was withdrawn the same answer may come again, or another one. False while this is as far as
+    /// it was heard already.
+    fn comes_back(&mut self, text: &str, whole: bool) -> bool {
+        let Some(at) = self.withdrawn else { return true };
+        if self.joined || at.elapsed() > COMES_BACK || TURN.load(Ordering::SeqCst) != self.turn {
+            *self = Self::default();
+            return true;
+        }
+        let handed = handed(self.turn);
+        self.flow.back_to(handed.saturating_sub(self.earlier));
+        match self.flow.agrees(text, whole) {
+            Some(false) => return false,
+            Some(true) => {}
+            // It follows the piece that is playing.
+            None => (self.flow, self.earlier) = (Flow::default(), handed),
+        }
+        (self.withdrawn, self.began) = (None, None);
+        SPEAKING.store(self.turn, Ordering::SeqCst);
+        true
+    }
+
     fn go_on(&mut self, text: &str, whole: bool) {
         if self.turn != 0 && TURN.load(Ordering::SeqCst) != self.turn {
             // The user stopped it.
@@ -194,17 +297,34 @@ impl Telling {
             if self.turn != 0 {
                 send(self.turn, [Piece::Forget]);
             }
-            self.flow = Flow::default();
+            // Often only words changed that were not heard yet.
+            if self.turn != 0 && !self.joined {
+                let (handed, before) = (handed(self.turn), self.earlier);
+                self.flow.back_to(handed.saturating_sub(before));
+                self.earlier = handed;
+                if let Some(pieces) = self.flow.more(text, whole) {
+                    self.earlier = before;
+                    return pieces;
+                }
+            }
+            self.flow = Flow { patient: self.flow.patient, ..Flow::default() };
             self.flow.more(text, whole).unwrap_or_default()
         });
         if pieces.is_empty() {
             return;
         }
         if self.turn == 0 {
-            self.turn = parts::turn().unwrap_or_else(new_turn);
+            let follows = parts::turn();
+            self.joined = follows.is_some();
+            self.turn = follows.unwrap_or_else(new_turn);
         }
         send(self.turn, pieces.into_iter().map(Piece::Words));
     }
+}
+
+fn handed(turn: u64) -> usize {
+    let handed = HANDED.lock();
+    if handed.0 == turn { handed.1 } else { 0 }
 }
 
 /// Used from the next piece on.
@@ -290,6 +410,7 @@ trait Plays {
 type Coming = mpsc::Receiver<Sound>;
 
 fn run(orders: &Orders) {
+    platform::high_priority();
     let mut player = line::Player::default();
     let mut make = |turn, piece: &Piece| maker::order(turn, piece);
     let mut next = None;
@@ -310,6 +431,7 @@ fn run(orders: &Orders) {
             },
         };
         if TURN.load(Ordering::SeqCst) == order.0 {
+            SPEAKING.store(order.0, Ordering::SeqCst);
             next = one_turn(order, orders, &mut player, &mut make);
         }
     }
@@ -332,6 +454,13 @@ fn one_turn(
     // Silence in place of a sound, and whether a part is being handed over.
     let mut quiet: Option<Instant> = None;
     let mut in_part = false;
+    // The quicker voice says this answer.
+    let mut quick = pace::too_slow() || maker::is_spared(turn);
+    // The next sound begins a sentence.
+    let mut begins = true;
+    // Since when the first sound that is not there yet is being made, and since when nothing is heard.
+    let mut making = Instant::now();
+    let mut waiting: Option<Instant> = None;
     let mut open = true;
     let mut order = Some(first);
     let mut newer = None;
@@ -353,10 +482,21 @@ fn one_turn(
                 Piece::Quiet(time) => coming.push_back(Next::Quiet(time)),
                 Piece::PartStart(id) => coming.push_back(Next::Mark(id, true)),
                 Piece::PartEnd(id) => coming.push_back(Next::Mark(id, false)),
-                Piece::Words(_) | Piece::Sample(_) => {
+                Piece::Words(_) | Piece::Quick(_) | Piece::Sample(_) => {
+                    if !coming.iter().any(|n| matches!(n, Next::Sound(v) if !v.is_made())) {
+                        making = Instant::now();
+                    }
+                    let piece = match piece {
+                        Piece::Words(text) if quick => Piece::Quick(text),
+                        other => other,
+                    };
                     let sound = make(turn, &piece);
-                    let text = if let Piece::Words(text) = piece { text } else { maker::SAMPLE.to_owned() };
-                    coming.push_back(Next::Sound(text, sound));
+                    let can_change = matches!(piece, Piece::Words(_));
+                    let text = match piece {
+                        Piece::Words(text) | Piece::Quick(text) => text,
+                        _ => maker::SAMPLE.to_owned(),
+                    };
+                    coming.push_back(Next::Sound(Voiced { text, coming: sound, sound: None, gone: false, can_change }));
                 }
             }
         }
@@ -381,6 +521,40 @@ fn one_turn(
             parts::heard(turn, id, begins);
         }
         let busy = player.busy() || quiet.is_some();
+        for next in &mut coming {
+            if let Next::Sound(v) = next && !v.is_made() {
+                v.look();
+                if !v.is_made() {
+                    break;
+                }
+                making = Instant::now();
+            }
+        }
+        // A sentence begins when the rest of it will come in time. Halfway there is no more waiting.
+        let lacks = match coming.front() {
+            Some(Next::Sound(v)) if begins && v.sound.is_some() => lacking(&coming, player.left(), making.elapsed().as_secs_f32()),
+            _ => 0.,
+        };
+        match coming.front() {
+            Some(Next::Sound(_)) if !busy => _ = waiting.get_or_insert_with(Instant::now),
+            _ => waiting = None,
+        }
+        let late = waiting.is_some_and(|since| since.elapsed() > pace::LATE);
+        if (late || !busy && lacks > pace::PATIENCE) && !quick && pace::SPARE.load(Ordering::SeqCst)
+            && matches!(coming.front(), Some(Next::Sound(v)) if v.can_change)
+        {
+            tracing::debug!("The computer is too busy for the natural voice, so the quicker one goes on");
+            (quick, waiting) = (true, None);
+            for next in &mut coming {
+                if let Next::Sound(v) = next && v.can_change {
+                    let piece = Piece::Quick(std::mem::take(&mut v.text));
+                    let coming = make(turn, &piece);
+                    let Piece::Quick(text) = piece else { continue };
+                    *v = Voiced { text, coming, sound: None, gone: false, can_change: false };
+                }
+            }
+            continue;
+        }
         let next = match coming.front() {
             Some(Next::Mark(id, begins)) => {
                 (in_part, _) = (*begins, marks.push_back((given, *id, *begins)));
@@ -390,32 +564,42 @@ fn one_turn(
                 (given, quiet) = (given + time.as_secs_f32(), Some(Instant::now() + *time));
                 true
             }
-            Some(Next::Sound(text, sound)) if quiet.is_none() && player.has_room() => {
-                let played = match sound.try_recv() {
-                    Ok(sound) => {
-                        let long = sound.samples.len() as f32 / sound.rate.max(1) as f32;
-                        Some(player.play(sound).map(|()| long))
+            Some(Next::Sound(v)) if quiet.is_none() && v.is_made() && (lacks <= pace::UNHEARD || late) && player.has_room() => {
+                let v = coming.front_mut().and_then(|n| if let Next::Sound(v) = n { Some(v) } else { None });
+                let Some(v) = v else { continue };
+                let played = match v.sound.take() {
+                    Some(sound) => {
+                        let long = sound.seconds();
+                        player.play(sound).map(|()| long)
                     }
-                    Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) if platform::PLAYS_SOUND => Some(Err(anyhow::anyhow!("no sound was made"))),
-                    Err(mpsc::TryRecvError::Disconnected) => Some(player.say(text).map(|()| parts::reading_time(text).as_secs_f32())),
+                    None if platform::PLAYS_SOUND => {
+                        if quick && !v.can_change {
+                            // Another time the natural voice has to be enough.
+                            pace::SPARE.store(false, Ordering::SeqCst);
+                        }
+                        Err(anyhow::anyhow!("no sound was made"))
+                    }
+                    None => player.say(&v.text).map(|()| parts::reading_time(&v.text).as_secs_f32()),
                 };
-                match &played {
-                    Some(Ok(long)) => {
+                begins = flow::sentence_ends(&v.text);
+                let mut handed = HANDED.lock();
+                *handed = (turn, if handed.0 == turn { handed.1 + 1 } else { 1 });
+                drop(handed);
+                match played {
+                    Ok(long) => {
                         given += long;
-                        now_saying(text);
+                        now_saying(&v.text);
                     }
-                    Some(Err(e)) => {
+                    Err(e) => {
                         tracing::warn!("Could not say an answer: {e:#}");
                         if in_part {
                             // The marks of this part still need their time.
-                            let time = parts::reading_time(text);
+                            let time = parts::reading_time(&v.text);
                             (given, quiet) = (given + time.as_secs_f32(), Some(Instant::now() + time));
                         }
                     }
-                    None => {}
                 }
-                played.is_some()
+                true
             }
             _ => false,
         };
@@ -464,8 +648,23 @@ fn alike(a: &str, b: &str) -> bool {
     a == b || {
         let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
         let longest = a.chars().count().max(b.chars().count());
-        shared >= 3 && shared * 3 >= longest * 2
+        shared >= 3 && shared * 3 >= longest * 2 || longest >= 5 && letters_apart(a, b) * 3 <= longest
     }
+}
+
+/// How many letters have to change to make one word of the other.
+fn letters_apart(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let changed = corner + usize::from(x != *y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 /// How many words of `heard` appear in `said` in the same order.
@@ -504,6 +703,25 @@ pub(crate) fn whose(said: &str, heard: &str) -> Heard {
     }
 }
 
+/// Whether a finished sentence is only the app hearing itself. Taken for a request it would be answered aloud,
+/// and that answer would be heard again. `rest` is `heard` without the beginning that the app said.
+pub(crate) fn is_own_voice(said: &str, heard: &str, rest: &str) -> bool {
+    match whose(said, rest) {
+        Heard::Itself => true,
+        Heard::User => false,
+        Heard::Unclear => {
+            let (words, spoken) = (plain_words(rest), plain_words(said));
+            // "Yes, send it" uses the words of the question.
+            let answers = words.first().is_some_and(|w| {
+                matches!(w.as_str(), "yes" | "yeah" | "yep" | "no" | "nope" | "ok" | "okay" | "sure" | "ndiyo" | "ndio" | "hapana" | "sawa")
+                    && !spoken.contains(w)
+            });
+            // One wrong word at the end or in the middle of its own sentence.
+            !answers && (whose(said, heard) == Heard::Itself || in_order(&spoken, &words) > 0)
+        }
+    }
+}
+
 /// The user's own words when the microphone first caught the end of a spoken answer.
 pub(crate) fn without_own_voice<'a>(said: &str, heard: &'a str) -> &'a str {
     let said = plain_words(said);
@@ -538,6 +756,23 @@ pub(crate) fn without_own_voice<'a>(said: &str, heard: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn its_own_voice_is_known_even_when_it_was_misheard() {
+        let said = "I opened the settings window and turned on the night light for you.";
+        let own = |heard: &str| is_own_voice(said, heard, without_own_voice(said, heard));
+        for heard in ["I opened the settings winter and turned on", "opened a sitting window and turn on the nine light",
+            "the night light for blue", "settings window", "and turned on the nightlight for you"]
+        {
+            assert!(own(heard), "{heard}");
+        }
+        for heard in ["yes", "yes turned on", "open the calculator please", "now find the cheapest bus to Dodoma",
+            "for you to know the file is on my desk", "chrome"]
+        {
+            assert!(!own(heard), "{heard}");
+        }
+        assert_eq!((letters_apart("sitting", "settings"), letters_apart("", "ab")), (2, 2));
+    }
 
     /// The statics belong to one test at a time.
     static ALONE: Mutex<()> = Mutex::new(());
@@ -636,6 +871,210 @@ mod tests {
         let next = one_turn((turn, words("1")), &rx, &mut player, &mut made(5));
         assert!(next.is_some_and(|(turn, _)| turn == later) && is_speaking(), "the new one is still to come");
         stop_speaking();
+    }
+
+    /// What the natural voice makes. The quicker one has another rate.
+    const NATURAL_RATE: u32 = 44_100;
+
+    /// Speakers that note every gap within a sentence, and keep what would be heard.
+    #[derive(Default)]
+    struct Speakers {
+        /// Which pieces end a sentence.
+        ends: Vec<bool>,
+        heard: Vec<f32>,
+        until: Option<Instant>,
+        first: Option<Instant>,
+        begins: bool,
+        gaps: Vec<f32>,
+        quick: Vec<bool>,
+    }
+
+    impl Plays for Speakers {
+        fn begin(&mut self, _turn: u64) {
+            self.begins = true;
+        }
+        fn has_room(&mut self) -> bool {
+            self.left() < 0.25
+        }
+        fn play(&mut self, sound: Sound) -> anyhow::Result<()> {
+            let now = Instant::now();
+            let from = self.until.map_or(now, |t| t.max(now));
+            if let Some(until) = self.until && !self.begins {
+                self.gaps.push(now.saturating_duration_since(until).as_secs_f32());
+            }
+            self.first.get_or_insert(now);
+            self.begins = self.ends[self.quick.len()];
+            self.quick.push(sound.rate != NATURAL_RATE);
+            self.until = Some(from + Duration::from_secs_f32(sound.seconds()));
+            if let Some(first) = self.first {
+                let at = (from.duration_since(first).as_secs_f32() * NATURAL_RATE as f32) as usize;
+                self.heard.resize(self.heard.len().max(at), 0.);
+                self.heard.extend(sound.at(NATURAL_RATE));
+            }
+            Ok(())
+        }
+        fn say(&mut self, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn left(&mut self) -> f32 {
+            self.until.map_or(0., |t| t.saturating_duration_since(Instant::now()).as_secs_f32())
+        }
+        fn busy(&mut self) -> bool {
+            self.left() > 0.
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// Makes one piece after the other like the natural voice does on a computer this busy. `stuck` is a piece
+    /// that takes seconds longer, as when memory runs out.
+    fn busy_maker(work: f32, stuck: Option<usize>) -> impl FnMut(u64, &Piece) -> Coming {
+        let (ask, asked) = mpsc::channel::<(String, mpsc::Sender<Sound>)>();
+        let sound = |long: f32, rate: u32| Sound { rate, samples: vec![0.; (long * rate as f32) as usize] };
+        std::thread::spawn(move || {
+            for (n, (text, out)) in asked.iter().enumerate() {
+                let long = pace::length(&text);
+                let took = work * (long + 1.2) * if n % 2 == 0 { 1.08 } else { 0.92 } + if stuck == Some(n) { 4. } else { 0. };
+                std::thread::sleep(Duration::from_secs_f32(took));
+                pace::learn(took, long);
+                let _ = out.send(sound(long, NATURAL_RATE));
+            }
+        });
+        move |_, piece| {
+            let (tx, rx) = mpsc::channel();
+            match piece {
+                Piece::Words(text) => { let _ = ask.send((text.clone(), tx)); }
+                Piece::Quick(text) => { let _ = tx.send(sound(pace::length(text), 16_000)); }
+                _ => {}
+            }
+            rx
+        }
+    }
+
+    const ANSWER: [&str; 3] = ["The shop is open now,", "and the last people go in at five.", "It is closed on Monday."];
+
+    /// Says an answer. Returns the seconds to the first sound, and the speakers.
+    fn said_with(answer: &[&str], make: &mut impl FnMut(u64, &Piece) -> Coming) -> (f32, Speakers) {
+        let (tx, rx) = mpsc::channel();
+        let turn = new_turn();
+        for text in &answer[1..] {
+            tx.send((turn, words(text))).unwrap();
+        }
+        tx.send((turn, Piece::End)).unwrap();
+        let mut speakers = Speakers { ends: answer.iter().map(|text| flow::sentence_ends(text)).collect(), ..Speakers::default() };
+        let since = Instant::now();
+        one_turn((turn, words(answer[0])), &rx, &mut speakers, make);
+        assert_eq!(speakers.quick.len(), answer.len(), "no word is lost");
+        let first = speakers.first.unwrap().duration_since(since).as_secs_f32();
+        println!("first sound after {first:.2} s, gaps {:?}, quicker voice {:?}", speakers.gaps, speakers.quick);
+        (first, speakers)
+    }
+
+    fn said_on(work: f32, stuck: Option<usize>) -> (f32, Speakers) {
+        println!("work {work}:");
+        said_with(&ANSWER, &mut busy_maker(work, stuck))
+    }
+
+    /// The real voices, on an idle computer and with every core busy. Keeps what would be heard.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the natural voice that the tests of the app download"]
+    fn windows_makes_an_answer_without_a_gap() {
+        let _alone = ALONE.lock();
+        let folder = std::env::temp_dir().join("buadive-natural-voice-test");
+        set_natural_voice(Some(NaturalSetup { beside_runtime: folder.join("LICENSE"), folder, voice: "F1".into() }));
+        pace::forget();
+        let mut flow = Flow::default();
+        let answer = flow.more("The museum is open today, and the last visitors go in at five in the afternoon. \
+            Tickets cost twelve euros, or eight for students with a card. ", true).unwrap();
+        let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
+        let mut make = |turn, piece: &Piece| maker::order(turn, piece);
+        assert!(make(new_turn(), &words("I am ready now.")).recv_timeout(Duration::from_secs(60)).is_ok());
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        for busy in [0, cores, 3 * cores] {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            for _ in 0..busy {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || while !stop.load(Ordering::Relaxed) { std::hint::spin_loop() });
+            }
+            for time in ["first", "second"] {
+                println!("{busy} busy threads, {time} answer, pieces {:?}:", answer.iter().map(|t| t.len()).collect::<Vec<_>>());
+                let (first, speakers) = said_with(&answer, &mut make);
+                if let Ok(out) = std::env::var("BUADIVE_PREVIEW_DIR") {
+                    let sound = Sound { rate: NATURAL_RATE, samples: speakers.heard };
+                    std::fs::write(std::path::Path::new(&out).join(format!("answer-{busy}-busy-{time}.wav")), sound.to_wav()).unwrap();
+                }
+                assert!(speakers.gaps.iter().all(|gap| *gap < 0.25), "{busy}: {:?}", speakers.gaps);
+                assert!(first < 1.8, "{busy}: {first}");
+            }
+            stop.store(true, Ordering::Relaxed);
+        }
+        set_natural_voice(None);
+        pace::forget();
+    }
+
+    #[test]
+    fn a_sentence_never_stutters_however_slow_the_computer_is() {
+        let _alone = ALONE.lock();
+        pace::SPARE.store(true, Ordering::SeqCst);
+        for work in [0.14, 0.25, 0.4, 0.9] {
+            pace::forget();
+            let (first, speakers) = said_on(work, None);
+            // A comma may last a moment longer.
+            assert!(speakers.gaps.iter().all(|gap| *gap < 0.2), "{work}: {:?}", speakers.gaps);
+            assert!(first < 1.45, "{work}: {first}");
+            if work <= 0.25 {
+                // As soon as it is made, and all of it with the natural voice.
+                let made = work * (pace::length("The shop is open now,") + 1.2) * 1.08;
+                assert!(first < made + 0.2 && !speakers.quick.contains(&true), "{work}: {first} {made}");
+            }
+            if work >= 0.9 {
+                assert!(speakers.quick.iter().all(|quick| *quick));
+                // The next answer does not try again.
+                let (first, speakers) = said_on(work, None);
+                assert!(first < 0.1 && speakers.quick.iter().all(|quick| *quick), "{first}");
+            }
+        }
+        // A long piece behind a short one.
+        pace::forget();
+        let long = ["The shop is open now,", "and the last people of the day go in at five in the afternoon."];
+        let (first, speakers) = said_with(&long, &mut busy_maker(0.3, None));
+        assert!(first < 1.45 && speakers.gaps.iter().all(|gap| *gap < 0.2), "{first} {:?}", speakers.gaps);
+        pace::SPARE.store(false, Ordering::SeqCst);
+        pace::forget();
+    }
+
+    #[test]
+    fn a_voice_that_gets_stuck_is_replaced() {
+        let _alone = ALONE.lock();
+        pace::SPARE.store(true, Ordering::SeqCst);
+        pace::forget();
+        let (_, speakers) = said_on(0.2, Some(1));
+        assert!(speakers.quick == [false, true, true] && speakers.gaps.iter().all(|gap| *gap < 1.4), "{:?}", speakers.gaps);
+        pace::SPARE.store(false, Ordering::SeqCst);
+        pace::forget();
+    }
+
+    #[test]
+    fn an_answer_that_was_withdrawn_goes_on_instead_of_beginning_again() {
+        let _alone = ALONE.lock();
+        let turn = new_turn();
+        let text = "The museum is open today, and the last visitors go in at five. Tickets cost twelve euros.";
+        let mut flow = Flow::default();
+        let all = flow.more(text, true).unwrap();
+        let mut told = Telling { flow, turn, withdrawn: Some(Instant::now()), ..Telling::default() };
+        *HANDED.lock() = (turn, 1);
+        assert!(!told.comes_back("The museum is ", false) && told.turn == turn, "nothing new yet");
+        assert!(told.comes_back("The museum is open today, and ", false) && told.turn == turn);
+        assert_eq!(told.flow.more(text, true).unwrap(), all[1..]);
+        // Another answer follows in the same turn, from its beginning.
+        told.withdrawn = Some(Instant::now());
+        assert!(told.comes_back("The shop is closed today, sorry. ", false) && told.turn == turn);
+        assert_eq!(told.flow.more("The shop is closed today, sorry. ", false).unwrap().len(), 1);
+        // After the user stopped it, it is an answer like any other.
+        told.withdrawn = Some(Instant::now());
+        stop_speaking();
+        assert!(told.comes_back("The museum is ", false) && told.turn == 0);
+        *HANDED.lock() = (0, 0);
     }
 
     #[test]

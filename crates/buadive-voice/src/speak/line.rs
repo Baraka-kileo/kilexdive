@@ -3,9 +3,8 @@ use super::sound::Sound;
 use super::{Plays, HOLD, TURN, platform};
 use anyhow::{Context, Result, anyhow, ensure};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,17 +13,98 @@ const AHEAD: f32 = 0.25;
 /// What the speakers still play after they took the last sample.
 const LATE: Duration = Duration::from_millis(60);
 
+/// Nothing here waits for another thread: the speakers must get their next samples in time, also when the
+/// computer has no moment for anybody else.
 #[derive(Default)]
 struct Shared {
-    queue: Mutex<VecDeque<f32>>,
+    /// Samples that were handed over and not played yet.
+    left: AtomicI64,
+    /// Goes up when everything handed over before is not wanted any more.
+    round: AtomicU64,
     /// The turn that these sounds belong to.
     turn: AtomicU64,
     broken: AtomicBool,
 }
 
+impl Shared {
+    fn left(&self) -> usize {
+        usize::try_from(self.left.load(Ordering::SeqCst)).unwrap_or(0)
+    }
+
+    fn clear(&self) {
+        self.round.fetch_add(1, Ordering::SeqCst);
+        self.left.store(0, Ordering::SeqCst);
+    }
+}
+
+/// A round and its samples.
+type Part = (u64, Vec<f32>);
+
+/// What the speakers take their samples from.
+struct Tape {
+    coming: mpsc::Receiver<Part>,
+    /// Memory is given back on another thread, since that can take long.
+    done: mpsc::Sender<Part>,
+    parts: VecDeque<Part>,
+    /// The next sample of the first part.
+    at: usize,
+    round: u64,
+    loud: f32,
+    step: f32,
+}
+
+impl Tape {
+    fn next(&mut self) -> Option<f32> {
+        while let Some((_, samples)) = self.parts.front() {
+            if let Some(sample) = samples.get(self.at) {
+                self.at += 1;
+                return Some(*sample);
+            }
+            self.leave();
+        }
+        None
+    }
+
+    fn leave(&mut self) {
+        self.at = 0;
+        if let Some(part) = self.parts.pop_front() {
+            let _ = self.done.send(part);
+        }
+    }
+
+    /// Fills the next samples. When it is not `on` it fades out in a few milliseconds and then keeps the rest.
+    fn fill(&mut self, out: &mut [f32], channels: usize, shared: &Shared, on: bool) {
+        self.parts.extend(self.coming.try_iter());
+        let round = shared.round.load(Ordering::SeqCst);
+        if self.round != round && self.loud <= 0. {
+            while self.parts.front().is_some_and(|(of, _)| *of < round) {
+                self.leave();
+            }
+            self.round = round;
+        }
+        let same = self.round == round;
+        let mut taken = 0;
+        for frame in out.chunks_mut(channels.max(1)) {
+            self.loud = if on && same { (self.loud + self.step).min(1.) } else { (self.loud - self.step).max(0.) };
+            let sample = if self.loud > 0. { self.next() } else { None };
+            taken += i64::from(sample.is_some());
+            let sample = sample.unwrap_or(0.) * self.loud;
+            // More than two speakers get it in front only.
+            for (i, v) in frame.iter_mut().enumerate() {
+                *v = if i < 2 { sample } else { 0. };
+            }
+        }
+        if same && taken > 0 {
+            shared.left.fetch_sub(taken, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The speakers, open until it is dropped.
 struct Line {
     shared: Arc<Shared>,
+    parts: mpsc::Sender<Part>,
+    done: mpsc::Receiver<Part>,
     rate: u32,
     _stop: mpsc::Sender<()>,
 }
@@ -35,8 +115,10 @@ impl Line {
         let (stop, stopped) = mpsc::channel::<()>();
         let (tell, told) = mpsc::channel();
         let theirs = Arc::clone(&shared);
+        let (parts, coming) = mpsc::channel();
+        let (give, done) = mpsc::channel();
         // The stream must stay on the thread that opened it.
-        std::thread::Builder::new().name("buadive-loudspeaker".into()).spawn(move || match stream(&theirs) {
+        std::thread::Builder::new().name("buadive-loudspeaker".into()).spawn(move || match stream(&theirs, coming, give) {
             Ok((_stream, rate)) => {
                 let _ = tell.send(Ok(rate));
                 let _ = stopped.recv();
@@ -46,41 +128,34 @@ impl Line {
             }
         })?;
         let rate = told.recv_timeout(Duration::from_secs(2)).context("the speakers do not answer")??;
-        Ok(Self { shared, rate, _stop: stop })
+        Ok(Self { shared, parts, done, rate, _stop: stop })
+    }
+
+    fn play(&self, samples: Vec<f32>) {
+        while self.done.try_recv().is_ok() {}
+        self.shared.left.fetch_add(samples.len() as i64, Ordering::SeqCst);
+        let _ = self.parts.send((self.shared.round.load(Ordering::SeqCst), samples));
     }
 }
 
-fn stream(shared: &Arc<Shared>) -> Result<(cpal::Stream, u32)> {
+fn stream(shared: &Arc<Shared>, coming: mpsc::Receiver<Part>, done: mpsc::Sender<Part>) -> Result<(cpal::Stream, u32)> {
     let device = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("no speakers found"))?;
     let format = device.default_output_config()?;
     ensure!(format.sample_format() == cpal::SampleFormat::F32, "unknown kind of speakers");
     let (rate, channels) = (format.sample_rate().0, usize::from(format.channels()));
     let (sound, failed) = (Arc::clone(shared), Arc::clone(shared));
-    let step = 1. / (rate as f32 * 0.006);
-    let mut loud = 0f32;
+    let mut tape = Tape { coming, done, parts: VecDeque::new(), at: 0, round: 0, loud: 0., step: 1. / (rate as f32 * 0.006) };
     let stream = device.build_output_stream(
         &format.config(),
         move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
             let on = TURN.load(Ordering::SeqCst) == sound.turn.load(Ordering::SeqCst) && !HOLD.load(Ordering::SeqCst);
-            fill(out, channels, &mut sound.queue.lock(), &mut loud, on, step);
+            tape.fill(out, channels, &sound, on);
         },
         move |_| failed.broken.store(true, Ordering::Relaxed),
         None,
     )?;
     stream.play()?;
     Ok((stream, rate))
-}
-
-/// Takes the next samples. When it is not `on` it fades out in a few milliseconds and then keeps the rest.
-fn fill(out: &mut [f32], channels: usize, queue: &mut VecDeque<f32>, loud: &mut f32, on: bool, step: f32) {
-    for frame in out.chunks_mut(channels.max(1)) {
-        *loud = if on { (*loud + step).min(1.) } else { (*loud - step).max(0.) };
-        let sample = if *loud > 0. { queue.pop_front().unwrap_or(0.) * *loud } else { 0. };
-        // More than two speakers get it in front only.
-        for (i, v) in frame.iter_mut().enumerate() {
-            *v = if i < 2 { sample } else { 0. };
-        }
-    }
 }
 
 /// The speakers, or the computer's own player when they can't be used directly.
@@ -119,7 +194,7 @@ impl Plays for Player {
             self.line = Line::open().map_err(|e| tracing::warn!("The speakers could not be opened directly: {e:#}")).ok();
         }
         if let Some(line) = &self.line {
-            line.shared.queue.lock().clear();
+            line.shared.clear();
             line.shared.turn.store(turn, Ordering::SeqCst);
         }
     }
@@ -128,7 +203,7 @@ impl Plays for Player {
         match &self.line {
             // Unplugged: the next sound goes another way.
             Some(line) if line.shared.broken.load(Ordering::Relaxed) => true,
-            Some(line) => (line.shared.queue.lock().len() as f32) < line.rate as f32 * AHEAD,
+            Some(line) => (line.shared.left() as f32) < line.rate as f32 * AHEAD,
             None => !self.busy(),
         }
     }
@@ -138,7 +213,7 @@ impl Plays for Player {
             && !line.shared.broken.load(Ordering::Relaxed)
         {
             let samples = sound.at(line.rate);
-            line.shared.queue.lock().extend(samples);
+            line.play(samples);
             return Ok(());
         }
         self.line = None;
@@ -157,7 +232,7 @@ impl Plays for Player {
     fn busy(&mut self) -> bool {
         if let Some(line) = &self.line
             && !line.shared.broken.load(Ordering::Relaxed)
-            && !line.shared.queue.lock().is_empty()
+            && line.shared.left() > 0
         {
             self.last_sound = Some(Instant::now());
         }
@@ -167,7 +242,7 @@ impl Plays for Player {
     fn left(&mut self) -> f32 {
         if let Some(line) = &self.line {
             let gone = line.shared.broken.load(Ordering::Relaxed);
-            return if gone { 0. } else { line.shared.queue.lock().len() as f32 / line.rate as f32 };
+            return if gone { 0. } else { line.shared.left() as f32 / line.rate as f32 };
         }
         // It may take longer than expected, and is over when it says so.
         let left = self.spare_until.map_or(0., |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
@@ -176,7 +251,7 @@ impl Plays for Player {
 
     fn stop(&mut self) {
         if let Some(line) = &self.line {
-            line.shared.queue.lock().clear();
+            line.shared.clear();
         }
         if let Some(spare) = &mut self.spare {
             spare.stop();
@@ -188,25 +263,49 @@ impl Plays for Player {
 mod tests {
     use super::*;
 
+    fn tape() -> (Tape, Shared, mpsc::Sender<Part>, mpsc::Receiver<Part>) {
+        let (parts, coming) = mpsc::channel();
+        let (done, given_back) = mpsc::channel();
+        let tape = Tape { coming, done, parts: VecDeque::new(), at: 0, round: 0, loud: 0., step: 1. / 288. };
+        (tape, Shared::default(), parts, given_back)
+    }
+
     #[test]
     fn it_fades_out_keeps_the_rest_and_goes_on() {
-        let mut queue: VecDeque<f32> = vec![0.5; 4000].into();
-        let (mut loud, step) = (0., 1. / 288.);
+        let (mut tape, shared, parts, _back) = tape();
+        shared.left.store(4000, Ordering::SeqCst);
+        parts.send((0, vec![0.5; 1000])).unwrap();
+        parts.send((0, vec![0.5; 3000])).unwrap();
         let mut out = [9f32; 960];
-        fill(&mut out, 2, &mut queue, &mut loud, true, step);
-        assert!(out[0] < 0.01 && out[958] == 0.5 && out[959] == 0.5 && queue.len() == 3520);
+        tape.fill(&mut out, 2, &shared, true);
+        assert!(out[0] < 0.01 && out[958] == 0.5 && out[959] == 0.5 && shared.left() == 3520);
         // Six milliseconds later it is silent, and nothing is lost after that.
-        fill(&mut out, 2, &mut queue, &mut loud, false, step);
-        assert!(out[0] > 0.49 && out[2 * 288..].iter().all(|v| *v == 0.));
-        let left = queue.len();
-        fill(&mut out, 2, &mut queue, &mut loud, false, step);
-        assert!(queue.len() == left && left >= 3520 - 288);
-        fill(&mut out, 2, &mut queue, &mut loud, true, step);
-        assert_eq!(out[958], 0.5);
+        tape.fill(&mut out, 2, &shared, false);
+        assert!(out[0] > 0.49 && out[2 * 289..].iter().all(|v| *v == 0.));
+        let left = shared.left();
+        tape.fill(&mut out, 2, &shared, false);
+        assert!(shared.left() == left && left >= 3520 - 289);
+        // On to the next part without a gap.
+        tape.fill(&mut out, 2, &shared, true);
+        tape.fill(&mut out, 2, &shared, true);
+        assert!(out.iter().all(|v| *v == 0.5));
+    }
+
+    #[test]
+    fn a_stop_fades_and_leaves_out_the_rest_but_not_what_comes_after_it() {
+        let (mut tape, shared, parts, back) = tape();
+        parts.send((0, vec![0.5; 4000])).unwrap();
+        let mut out = [9f32; 960];
+        tape.fill(&mut out, 2, &shared, true);
+        shared.clear();
+        shared.left.store(1, Ordering::SeqCst);
+        parts.send((1, vec![0.25])).unwrap();
+        tape.fill(&mut out, 2, &shared, true);
+        assert!(out[0] > 0.49 && out[2 * 289..].iter().all(|v| *v == 0.) && shared.left() == 1);
         // Only the two in front, and silence when there is nothing more.
-        queue.truncate(1);
         let mut out = [9f32; 12];
-        fill(&mut out, 6, &mut queue, &mut loud, true, step);
-        assert!(out[..2] == [0.5, 0.5] && out[2..].iter().all(|v| *v == 0.));
+        tape.fill(&mut out, 6, &shared, true);
+        assert!(out[0] > 0. && out[0] == out[1] && out[2..].iter().all(|v| *v == 0.) && shared.left() == 0);
+        assert_eq!(back.try_iter().count(), 2);
     }
 }
