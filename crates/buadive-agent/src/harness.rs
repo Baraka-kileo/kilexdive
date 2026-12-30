@@ -103,7 +103,7 @@ impl LiveStatus {
         (self.about, self.undo) = (None, false);
     }
 
-    fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
+    pub(crate) fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
         self.activity = match tool {
             "wait" | "watch_dom" => Activity::Watching,
             "inspect" | "screenshot" | "snippet" | "research" => Activity::Reading,
