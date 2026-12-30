@@ -79,6 +79,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [54. Answers look and sit like Skydive's](tasks/54-answers-like-skydive.md) (M)
 - [ ] [55. The living answer](tasks/55-the-living-answer.md)
 - [ ] [56. Show me, teach me, and leave at the right moment](tasks/56-show-me-and-together.md)
+- [ ] [57. Talk in the room, and "do that for me"](tasks/57-talk-in-the-room.md)
 
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)

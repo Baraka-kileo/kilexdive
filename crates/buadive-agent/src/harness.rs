@@ -4757,7 +4757,9 @@ impl AgentHarness {
     /// These words count as meant for the app, whatever they are.
     fn is_ours(&self, ev: &SteerEvent) {
         let mut judged = self.ear.lock();
-        judged.push(Judged { session: ev.session, utterance: ev.utterance, words: None, ours: Some(true) });
+        // Words without a sentence number can only stand for themselves.
+        let words = ev.utterance.is_none().then(|| agenda::spoken_words(&ev.text).join(" "));
+        judged.push(Judged { session: ev.session, utterance: ev.utterance, words, ours: Some(true) });
         let old = judged.len().saturating_sub(40);
         judged.drain(..old);
     }

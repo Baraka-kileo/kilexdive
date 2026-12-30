@@ -65,7 +65,8 @@ impl crate::engine::ProviderEngine {
         if self.quick.is_on(cfg) {
             return tokio::time::timeout(EAR_WAIT, self.quick.hears(cfg, heard)).await.ok()?.ok()?;
         }
-        let ask = self.compact_context(&cfg.provider, cfg.api(), &cfg.model, EAR_RULES, &heard.text());
+        let text = heard.text();
+        let ask = self.compact_context(&cfg.provider, cfg.api(), &cfg.model, EAR_RULES, &text);
         yes_or_no(&tokio::time::timeout(EAR_WAIT, ask).await.ok()?.ok()??)
     }
 }
