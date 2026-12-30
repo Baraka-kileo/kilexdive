@@ -92,6 +92,11 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       - run: ./target/release/buadive.exe --version
+      - name: A saved job in a real window
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force pictures
+          ./target/release/buadive.exe arena --trials 1 --live 2>&1 | Tee-Object pictures/saved-job.txt
       - name: Pictures of the settings
         continue-on-error: true
         run: |

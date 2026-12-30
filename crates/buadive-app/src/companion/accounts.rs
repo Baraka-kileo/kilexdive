@@ -212,11 +212,7 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
         let mut drivers = row().flex_wrap().gap(6.);
         for kind in ProviderKind::all().iter().filter(|k| supports_accounts(k)) {
             let pk = kind.clone();
-            let name = if *kind == ProviderKind::OpenAiByok {
-                "OpenAI compatible"
-            } else {
-                kind.display_name()
-            };
+            let name = super::settings::known_as(kind);
             drivers = drivers.child(
                 Button::new(name)
                     .variant(if selected == kind {
@@ -232,9 +228,9 @@ pub(super) fn panel(s: &CompanionState, k: &Kit) -> El {
         body = body
             .child(drivers)
             .child(field_label(if selected.is_byok() {
-                "Each connection has its own API key, endpoint and model."
+                "It gets its own key, address and model."
             } else {
-                "Sign in separately with the provider CLI. Your default login stays available."
+                "You sign in once more for this one. Your first account stays."
             }))
             .child(
                 row()

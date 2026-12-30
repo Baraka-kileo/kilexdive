@@ -243,7 +243,7 @@ fn voice(s: &CompanionState, k: &Kit) -> El {
             .child(row().gap(14.).items_center().child(level(s, 32.)).child(button(Kind::Plain, Some(&I_MIC), if s.voice_ui.listening { "Turn off" } else { "Talk" }, "voice-talk", |s| s.toggle_voice()))
                 .child(button(Kind::Bare, None, "Look for new ones", "voice-refresh", |s| s.refresh_microphones())))
             .child(microphones(s))),
-        setting("Language you speak", "Your voice is understood on this computer.", col().w_full().gap(12.).items_start().child(languages(s)).child(voice_setup(s, k))),
+        setting("Language you speak", "Your voice is understood on this computer.", col().w_full().gap(12.).items_start().child(languages(s)).child(voice_setup(s))),
         switch("I only speak English", "Stops short sounds from being heard as another language.", v.english_only, "sw-english-only", flip!(voice.english_only), k),
         switch("Spell names from my screen", "So names of apps and people are written correctly.", v.contextual_correction, "sw-ctx-corr", flip!(voice.contextual_correction), k),
         switch("Listen when the app opens", "The microphone starts at once.", v.always_listening, "sw-always-listen", |s: &mut CompanionState| {
@@ -265,7 +265,7 @@ fn voice(s: &CompanionState, k: &Kit) -> El {
 }
 
 /// The names people know.
-fn known_as(kind: &ProviderKind) -> &'static str {
+pub(super) fn known_as(kind: &ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "ChatGPT",
         ProviderKind::Antigravity => "Google",
@@ -299,7 +299,7 @@ pub(super) fn which_ai(s: &CompanionState, k: &Kit, short: bool) -> El {
     };
     let across = if short { 2 } else { 3 };
     let mut all = col().w_full().gap(9.).children(kinds.chunks(across).map(|line| {
-        row().w_full().gap(9.).children(line.iter().map(&tile)).children((line.len()..across).map(|_| el().grow(1.).flex_basis(0.).min_w(0.)))
+        row().w_full().gap(9.).children(line.iter().map(&tile)).children((line.len()..across).map(|_| el().grow(1.).flex_basis(0.).min_w(0.).px(15.)))
     }));
     if short { all = all.child(row().child(button(Kind::Bare, None, if s.p.more { "Show fewer" } else { "I have another one" }, "ai-more", |s| s.p.more = !s.p.more))); }
     all = all.child(accounts::picker(s, k, &s.cfg_snapshot.provider, "model"));

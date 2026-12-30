@@ -1233,16 +1233,15 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
         .key(format!("{prefix}-{}", p.id))
 }
 
-fn voice_setup(s: &CompanionState, k: &Kit) -> El {
-    let mut panel = col().w_full().gap(12.).items_center();
-    let model = s.speech_model.label();
+fn voice_setup(s: &CompanionState) -> El {
+    let mut panel = col().w_full().gap(9.).items_start();
     if let Some(p) = s.installing {
-        return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
+        return panel.child(parts::quiet(format!("Downloading, {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
-                .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
+                .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(accent())));
     }
     if s.voice_ui.ready && s.speech_installed {
-        panel = panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));
+        panel = panel.child(parts::quiet("Ready on this computer."));
         // Give existing Dive 2 users on Moonshine a direct 1-click upgrade button to Cohere Transcribe 2 Nano!
         if s.speech_model == SpeechModel::Moonshine && SpeechModel::Cohere2Nano.installed_path().is_none() {
             let dll_ok = s.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
@@ -1253,23 +1252,18 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
             let mb = crate::install::download_mb(SpeechModel::Cohere2Nano, runtime_ready);
             panel = panel
                 .child(
-                    Button::new(&format!("Upgrade to Cohere Transcribe 2 Nano  ·  {mb} MB"))
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|s: &mut CompanionState| {
-                            s.choose_speech_model(SpeechModel::Cohere2Nano);
-                            s.install_voice();
-                        })
-                        .build(k)
-                        .key("upgrade-cohere2"),
+                    parts::button(parts::Kind::Plain, None, &format!("Get the better one, {mb} MB"), "upgrade-cohere2", |s| {
+                        s.choose_speech_model(SpeechModel::Cohere2Nano);
+                        s.install_voice();
+                    }),
                 )
-                .child(field_label("2x faster on CPU, half the English word errors of Moonshine, 14 languages."));
+                .child(parts::quiet("Twice as fast, fewer mistakes, 14 languages."));
         }
         return panel;
     }
     if s.voice_ui.last_error.is_none() && (s.voice_ui.backend_label.starts_with("Initializing")
         || s.voice_ui.backend_label.starts_with("Loading")) {
-        return panel.child(field_label("Checking speech files…"));
+        return panel.child(parts::quiet("One moment…"));
     }
     if let Some(error) = &s.setup_error {
         panel = panel.child(text(error.clone()).w(440.).wrap().color(text_muted()));
@@ -1277,17 +1271,12 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let runtime_ready = std::path::Path::new(&s.cfg_snapshot.voice.transcribe_dll_path).is_file()
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
-        format!("Retry {model} download")
+        "Try again".to_owned()
     } else {
-        format!("Install {model}  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
+        format!("Download, {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
     };
-    panel.child(Button::new(&label)
-        .variant(ButtonVariant::Contrast).control_size(ControlSize::Large)
-        .on_press(|s: &mut CompanionState| s.install_voice()).build(k).key("install-voice"))
-        .child(field_label(&format!(
-            "{model} ({}), Silero VAD and speech libraries",
-            s.speech_model.quant_label()
-        )))
+    panel.child(parts::button(parts::Kind::Main, None, &label, "install-voice", |s| s.install_voice()))
+        .child(parts::quiet("Once only. After that it hears you without internet."))
 }
 
 fn field_label(label: &str) -> El {
@@ -1421,7 +1410,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
             .shrink()
             .min_w(0.0)
     } else {
-        field_label("Keys and URL overrides save automatically on blur or Save.")
+        field_label("They are saved by themselves.")
     };
 
     col()
@@ -1452,7 +1441,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(field_label("Base URL Override (Optional)"))
+                        .child(field_label("Address, only if you use another one"))
                         .child(url_input),
                 ),
         )

@@ -281,7 +281,66 @@ pub async fn run_sandbox_deterministic_tests(
         run_id: None,
     });
     sandbox.close();
+    results.extend(saved_job_tests(harness, cfg).await);
     results
+}
+
+/// Does a job once, saves it, and repeats it by itself in a new window. No AI is asked.
+async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCaseResult> {
+    use buadive_core::shortcuts::{steps_from, Item, Shortcut};
+    use buadive_core::{TraceEvent, TraceEventKind};
+    const GOAL: &str = "Write hello there, submit it, turn on turbo and count one up";
+    let result = |name: &str, passed: bool, steps: usize, began: Instant, details: String| TestCaseResult {
+        name: name.into(), mode: TestMode::Sandbox, passed, steps, duration_ms: began.elapsed().as_millis() as u64, details, run_id: None,
+    };
+    let began = Instant::now();
+    let Ok(first) = SandboxHandle::spawn() else { return vec![result("Saved job", false, 0, began, "No test window".into())] };
+    let _ = harness.executor.focus_hwnd(first.hwnd);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut events = Vec::new();
+    for (tool, role, name, text) in [("type_text", "edit", "", Some("hello there")), ("click", "", "Submit Query", None), ("toggle", "", "Enable Turbo", None), ("click", "", "Increment Counter", None)] {
+        let Ok(snap) = harness.executor.uia.snapshot_window(first.hwnd, 40).await else { continue };
+        let Some(node) = snap.nodes.iter().find(|n| if role.is_empty() { n.name == name } else { n.role == role }) else { continue };
+        let mut args = serde_json::json!({ "id": node.id });
+        if let Some(text) = text { args["text"] = text.into(); args["clear"] = true.into(); }
+        events.push(TraceEvent::new(1, TraceEventKind::ToolCall, tool, "").with_tool(tool, crate::replay::with_item(args.clone(), Some(&snap))));
+        let done = harness.executor.execute(tool, &args, Some(&snap), cfg).await;
+        events.push(TraceEvent::new(1, if done.is_ok() { TraceEventKind::ToolResult } else { TraceEventKind::Error }, tool, ""));
+    }
+    first.close();
+    let mut saved = Shortcut { name: "Test job".into(), goal: GOAL.into(), steps: steps_from(&events, GOAL, ""), plan: None, last_day: String::new(), took_ms: 0 };
+    let kept = saved.steps.len();
+    let mut all = vec![result("A finished job is saved without the AI", kept == 4 && !saved.needs_ai(), kept, began,
+        saved.steps.iter().map(buadive_core::shortcuts::label).collect::<Vec<_>>().join("; "))];
+
+    for missing in [false, true] {
+        let Ok(window) = SandboxHandle::spawn() else { continue };
+        let _ = harness.executor.focus_hwnd(window.hwnd);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if missing && let Some(last) = saved.steps.last_mut() {
+            last.item = Some(Item { name: "A button that is gone".into(), role: "btn".into(), nth: 0, of: 1 });
+        }
+        let began = Instant::now();
+        let mut snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
+        let mut later = harness.hub.subscribe();
+        let (count, end) = harness.replay(&saved, "saved-job-test", 1, cfg, &mut snap, &mut buadive_cursor::Hands::default(), &mut later).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let st = window.state();
+        let written = st.submitted_text == "hello there" && st.turbo_enabled;
+        let (how, note) = match end {
+            crate::replay::End::Done => ("done", String::new()),
+            crate::replay::End::HandOver(note) => ("to the AI", note),
+            _ => ("ended early", String::new()),
+        };
+        let details = format!("{count} steps, {how}. {} {note}", st.status_label);
+        all.push(if missing {
+            result("A saved job gives the rest to the AI when a button is gone", count == 3 && how == "to the AI" && written && st.counter == 0, count, began, details)
+        } else {
+            result("A saved job repeats itself in a new window", count == 4 && how == "done" && written && st.counter == 1, count, began, details)
+        });
+        window.close();
+    }
+    all
 }
 
 /// Runs an end-to-end LLM-driven test case in either Sandbox or Live Desktop mode.

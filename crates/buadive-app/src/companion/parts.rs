@@ -189,7 +189,7 @@ pub(super) fn scene(what: Scene, z: f32) -> El {
     let b = |x: f32, y: f32, w: f32, h: f32, r: f32, color: Color| el().size(w * z, h * z).radius(r * z).fill(color).absolute(x * z, y * z);
     let hit = |x: f32, y: f32, w: f32, h: f32| el().size(w * z, h * z).radius(3. * z).fill(accent().alpha(0.16)).border(1.3 * z, accent()).absolute(x * z, y * z);
     let line = |x: f32, y: f32, w: f32| b(x, y, w, 3., 1.5, ink(0.18));
-    let mut all = el().size(160. * z, 100. * z).fill(back)
+    let mut all = el().size(160. * z, 100. * z).fill(back).clip_rounded(0.)
         .child(b(-20., 62., 120., 90., 45., c(0xFFFFFF).alpha(0.07))).child(b(80., 74., 120., 90., 45., c(0).alpha(0.14)))
         .child(b(24., 15., 112., 85., 5., c(0xFFFFFF)))
         .child(b(24., 15., 112., 11., 5., c(0xF1EDF2))).child(b(24., 21., 112., 5., 0., c(0xF1EDF2)))

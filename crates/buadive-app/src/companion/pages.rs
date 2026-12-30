@@ -44,10 +44,10 @@ impl Pages {
 
 const IDEAS: [(&str, [(&str, &str, Scene); 4]); 3] = [
     ("Work", [
-        ("Write and fix a document", "Make the document on my screen clear and correct", Scene::Doc),
+        ("Fix my document", "Make the document on my screen clear and correct", Scene::Doc),
         ("Turn a page into a table", "Turn the web page on my screen into a table in a spreadsheet", Scene::Sheet),
         ("Answer an email", "Write an answer to the email on my screen, and let me read it before it goes", Scene::Mail),
-        ("Make slides from my notes", "Make slides from the notes on my screen", Scene::Slides),
+        ("Turn notes into slides", "Make slides from the notes on my screen", Scene::Slides),
     ]),
     ("Study", [
         ("Explain my screen", "Explain what is on my screen in simple words", Scene::Doc),
@@ -112,8 +112,11 @@ impl CompanionState {
     /// The task of the newest run, and the lists once it has ended.
     pub(super) fn refresh_pages(&mut self) {
         let running = self.live_status.running;
-        self.p.now = self.runs.last().and_then(|r| activity::tasks_of(r).pop());
-        self.p.watching |= running;
+        let now = self.runs.last().and_then(|r| activity::tasks_of(r).pop());
+        // "Open YouTube" is over before anyone sees it run, so a new task is shown too.
+        let new = now.as_ref().is_some_and(|t| self.p.now.as_ref().is_none_or(|old| old.id != t.id) && Utc::now() - t.at < chrono::Duration::minutes(1));
+        self.p.now = now;
+        self.p.watching |= running || new;
         if !running {
             for run in &self.runs { activity::keep(run); }
             self.p.tasks = activity::list();
@@ -220,7 +223,7 @@ fn mood(s: &CompanionState) -> Mood {
 fn ask(s: &CompanionState, k: &Kit, hint: &str) -> El {
     let listening = s.voice_ui.listening;
     let said = if listening && !s.voice_ui.partial_transcript.is_empty() { s.voice_ui.partial_transcript.as_str() } else { hint };
-    let input = TextInput::new(&s.goal_edit).width(None).height(44.).placeholder(said)
+    let input = TextInput::new(&s.goal_edit).width(None).height(44.).plain().placeholder(said)
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
@@ -321,7 +324,7 @@ fn job(s: &CompanionState, k: &Kit) -> El {
     let t = s.p.now.as_ref().unwrap_or(&empty);
     let goal = if running && !s.live_status.goal.trim().is_empty() { &s.live_status.goal } else { &t.goal };
     let now = if s.live_status.tool_text.trim().is_empty() { &s.live_status.status_text } else { &s.live_status.tool_text };
-    let state = if running { "You can keep using your computer. Press Esc to stop." } else if t.ok == Some(true) { "Done" } else { "It stopped here" };
+    let state = if running { "You can keep using your computer. Press Esc to stop." } else { match t.ok { Some(true) => "Done", Some(false) => "It stopped here", None => "One moment" } };
     let mut inside = col().gap(18.)
         .child(row().w_full().gap(16.).items_center().child(face(54., mood(s)))
             .child(col().grow(1.).shrink().min_w(0.).gap(3.).child(say(goal.clone(), 23., 620., text_primary()).wrap()).child(quiet(state))))
@@ -587,7 +590,7 @@ pub(super) fn setup(s: &CompanionState, page: usize, k: &Kit) -> El {
                     .child(button(Kind::Plain, Some(&I_MIC), if s.voice_ui.listening { "Turn it off" } else { "Turn on the microphone" }, "setup-mic", |s| s.toggle_voice()))
                     .children((s.input_devices.len() > 1).then(|| super::settings::microphones(s)))
             } else {
-                col().w_full().gap(14.).items_start().child(super::settings::languages(s)).child(voice_setup(s, k))
+                col().w_full().gap(14.).items_start().child(super::settings::languages(s)).child(voice_setup(s))
             };
             (col().gap(20.).child(head("Say something", if ready { "When the bars move, it can hear you." } else { "Your voice is understood on this computer. It needs one download." })).child(try_it),
                 next(if ready { "I see them move" } else { "Continue" }), Scene::Plan)
