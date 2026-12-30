@@ -641,6 +641,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     if !ev.is_user_intent() {
         return None;
     }
+    // The job that runs now waits until the shortcut is done.
+    if ev.is_final && buadive_core::shortcuts::named(&ev.text).is_some() {
+        return Some(Change::Interrupt(ev.clone()));
+    }
     let raw = clean(&ev.text);
     let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);

@@ -105,6 +105,7 @@ impl MemoryStore {
                 }
             }
         }
+        crate::activity::clear();
         self.ensure_initialized()?;
         Ok(cleared)
     }

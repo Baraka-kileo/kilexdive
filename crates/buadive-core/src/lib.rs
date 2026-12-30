@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod app_command;
 pub mod app_notes;
 pub mod config;
@@ -9,6 +10,7 @@ pub mod network;
 pub mod paths;
 pub mod arabic;
 pub mod russian;
+pub mod shortcuts;
 pub mod steer;
 pub mod trace;
 

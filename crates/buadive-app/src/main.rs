@@ -557,6 +557,25 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
     });
 
+    // Shortcuts that start by themselves, while nothing else runs.
+    let timed = harness.clone();
+    let timed_hub = hub.clone();
+    let timed_voice = voice.clone();
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            if timed.status().running || !timed_voice.ui_state().partial_transcript.trim().is_empty() { continue; }
+            let Some(due) = buadive_core::shortcuts::take_due(chrono::Local::now()) else { continue };
+            let stopped = timed_hub.cancel_epoch();
+            buadive_cursor::show_answer(&format!("**{}** starts now.\nEsc stops it.", due.name), buadive_cursor::Near::Mouse);
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if timed_hub.cancel_epoch() == stopped {
+                let count = due.name.split_whitespace().count();
+                timed_hub.send(SteerEvent::text_final(due.name, count));
+            }
+        }
+    });
+
     let open_companion = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
     let notch_shared = Arc::new(notch::NotchShared {

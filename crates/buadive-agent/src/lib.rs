@@ -24,6 +24,7 @@ mod quick;
 mod repeat;
 pub mod research;
 mod rest;
+pub mod replay;
 mod reply;
 mod watch;
 pub mod arena;

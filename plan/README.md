@@ -82,6 +82,10 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [57. Talk in the room, and "do that for me"](tasks/57-talk-in-the-room.md)
 - [ ] [58. The small AI helps more, and shows that it does](tasks/58-the-small-ai-helps-more.md)
 
+## The new look
+- [ ] [59. Doable: the new look](tasks/59-doable-the-new-look.md)
+- [ ] [60. Shortcuts: do it once, say its name](tasks/60-shortcuts.md)
+
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
 - [ ] [44. The whole experience in one go](tasks/44-the-whole-experience-in-one-go.md) (M, after 11, 15, 21, 25, 28, 32, 33)

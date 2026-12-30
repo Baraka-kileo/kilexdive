@@ -825,6 +825,9 @@ impl AgentHarness {
         let mut chain: std::collections::VecDeque<crate::local::LocalLaunch> = Default::default();
         let mut chain_for = String::new();
         let mut ran_locally: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        // The request that was last compared with the names of shortcuts, and whether one did a part of it.
+        let mut compared = String::new();
+        let mut half_done = false;
         // The page was opened while the AI still wrote, and nobody waited for the rest of it.
         let mut page_still_opening = false;
         let mut progress = Progress::default();
@@ -1096,6 +1099,68 @@ impl AgentHarness {
                 };
                 if self.hub.is_cancelled() { continue; }
             }
+            input.is_final |= self.hub.has_ended(&input);
+            if input.is_final && pinned_hwnd.is_none() && compared != input.text {
+                half_done = false;
+                let saved = buadive_core::shortcuts::named(&input.text);
+                if let Some(saved) = &saved {
+                    // From here on the job is the request that was saved.
+                    let mut asked = SteerEvent::text_final(saved.goal.clone(), saved.goal.split_whitespace().count());
+                    (asked.session, asked.utterance) = (input.session, input.utterance);
+                    input = asked;
+                    task_record.start_job(&input);
+                    self.live_status.write().goal = saved.name.clone();
+                }
+                compared = input.text.clone();
+                if let Some(saved) = saved {
+                    steps_taken += 1;
+                    let step = offset + steps_taken;
+                    let began = Instant::now();
+                    let (count, end) = self.replay(&saved, &run_id, step, &cfg, &mut last_snap, &mut hands, steer_rx).await;
+                    total_actions_count += count;
+                    local_actions_count += count;
+                    exec_gate.note_dom_refreshed();
+                    match end {
+                        crate::replay::End::Done => {
+                            buadive_core::shortcuts::took(&saved.name, began.elapsed().as_millis() as u64);
+                            final_success = true;
+                            verification_state = VerificationState::Executed;
+                            final_summary = format!("{} is done.", saved.name);
+                            if !pending.is_empty() {
+                                transition = Some(Change::Finished);
+                                continue;
+                            }
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
+                                "Done", &final_summary).with_duration(began.elapsed().as_millis() as u64));
+                            break;
+                        }
+                        crate::replay::End::Refused => {
+                            final_success = false;
+                            verification_state = VerificationState::Blocked;
+                            final_summary = "I did not do it.".into();
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted, "Needs Input", &final_summary));
+                            break;
+                        }
+                        crate::replay::End::Stopped => continue,
+                        crate::replay::End::Heard(ev) => {
+                            half_done = count > 0;
+                            recovery_note = format!("[SAVED JOB] {count} steps of it are done, and then the user spoke. Look at the screen first.");
+                            transition = agenda::route(&input, &ev);
+                            if transition.is_none() {
+                                self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut Vec::new(), &mut task_record);
+                                compared = input.text.clone();
+                            }
+                            if half_done { last_action_report = recovery_note.clone(); }
+                            continue;
+                        }
+                        crate::replay::End::HandOver(note) => {
+                            half_done = count > 0;
+                            if half_done { last_action_report = note.clone(); }
+                            recovery_note = note;
+                        }
+                    }
+                }
+            }
             self.live_status.write().show_parts(&task_record);
             round += 1;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
@@ -1264,7 +1329,7 @@ impl AgentHarness {
             if chain_for != input.text {
                 chain.clear();
             }
-            if chain.is_empty() && input.is_final && model_executed_actions == 0 && !input.text.contains(CORRECTION_MARK) {
+            if chain.is_empty() && !half_done && input.is_final && model_executed_actions == 0 && !input.text.contains(CORRECTION_MARK) {
                 chain = crate::local::rest_of_chain(&input.text, &ran_locally, Some(&self.executor.apps)).into();
                 chain_for = input.text.clone();
             }
@@ -1719,7 +1784,7 @@ impl AgentHarness {
                         }
                     }
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolCall,
-                        format!("Local · {tool}"), "").with_tool(tool, args.clone()));
+                        format!("Local · {tool}"), "").with_tool(tool, crate::replay::with_item(args.clone(), last_snap.as_ref())));
                     // For local `scroll`, attempt a strictly bounded (110ms) foreground UIA snapshot
                     // if we don't have one yet so `resolve_scroll_target_point` hits open popups/dropdowns
                     // (e.g. YouTube Accounts menu) without ever stalling instant scroll latency!
@@ -2677,7 +2742,7 @@ impl AgentHarness {
                                     format!("Streamed #{} · {}", s_act.seq, s_act.step.tool),
                                     "",
                                 )
-                                .with_tool(&s_act.step.tool, s_act.step.args.clone()),
+                                .with_tool(&s_act.step.tool, crate::replay::with_item(s_act.step.args.clone(), last_snap.as_ref())),
                             );
                             let run = self.executor.execute_observed(
                                 &s_act.step.tool,
@@ -2718,6 +2783,8 @@ impl AgentHarness {
                                 }
                                 all_proven &= exec.proven || !is_mutating_desktop_tool(&exec.tool);
                                 page_still_opening = exec.still_opening;
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
+                                    &exec.summary, "").with_duration(exec.duration_ms));
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 if takes_the_desktop(&s_act.step) { hands.rest(); }
                                 streamed_steps.push(proof_step(&s_act.step, &exec, last_snap.as_ref()));
@@ -4075,7 +4142,7 @@ impl AgentHarness {
                                 format!("Tool: {}", planned.tool),
                                 "",
                             )
-                            .with_tool(&planned.tool, traced_args(&planned)),
+                            .with_tool(&planned.tool, crate::replay::with_item(traced_args(&planned), last_snap.as_ref())),
                         );
 
                         // Pinned test actions must not follow a foreground switch, including
@@ -4774,6 +4841,9 @@ impl AgentHarness {
     /// What is known about these words. If nothing is, the small AI is asked beside the work, and words that
     /// are meant for the app are sent again.
     fn is_for_us(&self, ev: &SteerEvent, doing: String, said_last: String) -> bool {
+        if buadive_core::shortcuts::named(&ev.text).is_some() {
+            return true;
+        }
         let words = agenda::spoken_words(&ev.text).join(" ");
         let known = self.ear.lock().iter().rev().find(|j| j.is_about(ev, &words)).map(|j| j.ours);
         if let Some(ours) = known {
@@ -4996,7 +5066,7 @@ fn tail(text: &str, most: usize) -> String {
     text.chars().skip(text.chars().count().saturating_sub(most)).collect()
 }
 
-async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>) -> Option<SteerEvent> {
+pub(crate) async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>) -> Option<SteerEvent> {
     loop {
         match rx.recv().await {
             Ok(ev) if ev.is_user_intent() => return Some(ev),

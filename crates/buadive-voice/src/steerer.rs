@@ -176,7 +176,8 @@ impl IncrementalWordSteerer {
         // "Hide the notch" is for the app, not the agent. Wait until it is clear which one is meant.
         // The same goes for things to remember for later.
         if !self.has_started
-            && (buadive_core::app_command::may_become(trimmed) || buadive_core::later::may_become(trimmed))
+            && (buadive_core::app_command::may_become(trimmed) || buadive_core::later::may_become(trimmed)
+                || buadive_core::shortcuts::may_become(trimmed))
         {
             return SteerDecision::None;
         }
