@@ -53,14 +53,17 @@ async fn answer(stream: TcpStream, asked: Arc<Mutex<Asked>>) {
         asked.lock().ear.push(last.clone());
         if last.contains("brother") { "no" } else { "yes" }.to_string()
     } else {
-        let reply = if last.contains("YOUR LESSON STOPPED AT STEP") {
+        let point = json!({"steps": [{"tool": "note", "args": {"items": [{"at": "Alpha step", "say": "Here it is"}]}}, {"tool": "done", "args": {"summary": "I marked it."}}]}).to_string();
+        let reply = if last.contains("GOAL: Point at") {
+            point
+        } else if last.contains("YOUR LESSON STOPPED AT STEP") {
             lesson(vec![step("Gamma step")])
         } else if last.contains("has done all") {
             json!({"done": "You did it."}).to_string()
         } else if last.contains("each me") {
             lesson(vec![step("Alpha step"), step("Beta step"), step("Gamma step")])
         } else {
-            json!({"steps": [{"tool": "note", "args": {"items": [{"at": "Alpha step", "say": "Here it is"}]}}, {"tool": "done", "args": {"summary": "I marked it."}}]}).to_string()
+            json!({"done": "I do not know."}).to_string()
         };
         asked.lock().main.push(last);
         reply
@@ -168,6 +171,7 @@ async fn a_lesson_survives_talk_and_understands_do_that_for_me() {
     // Later, with nothing running: "that" is what was shown.
     let second = tokio::time::timeout(Duration::from_secs(30), harness.run_with_events(said(5, "Point at the alpha step"), cfg.clone(), None, Some(&first), &mut rx)).await.unwrap().unwrap();
     println!("second job: {}", second.summary);
+    assert_eq!(second.summary, "I marked it.");
     let before = asked.lock().main.len();
     let since = Instant::now();
     let third = tokio::time::timeout(Duration::from_secs(30), harness.run_with_events(said(6, "Okay, do that for me"), cfg.clone(), None, Some(&second), &mut rx)).await.unwrap().unwrap();
