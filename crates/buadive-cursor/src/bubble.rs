@@ -1,8 +1,8 @@
 //! One solid bubble with an answer or a question, beside the user's mouse or beside the thing it is about.
 //! It is shown whole at once, stays where it appeared and never takes the keys. Only its buttons can be
-//! clicked. While it is hidden there is no window and nothing runs.
-use crate::caption::{draw_body, layout, widest, Ink, Line, LINE, SHADOW, WHITE};
-use crate::panel::{animations_on, density_at, escape_down, monitor_at, pump_messages, take_click, unit_at, Panel};
+//! clicked. While it is hidden there is no window and nothing runs. It steps aside once if it is in the way.
+use crate::caption::{draw_body, is_read_aloud, layout, time_left, widest, words, Aside, Ink, Line, LINE, SHADOW, WHITE};
+use crate::panel::{animations_on, density_at, escape_down, left_down, monitor_at, pump_messages, take_click, unit_at, Panel};
 use crate::placement::{touches, Bounds, ScreenMap, CELL};
 use crate::typography::{draw_text_at, fit, inter, measure_text};
 use parking_lot::Mutex;
@@ -56,8 +56,6 @@ enum Message {
     /// The last part: it asks for permission, so our own clicks may not press it.
     Show(u64, Bubble, bool),
     Hide(u64),
-    /// From now on it stays this long.
-    Time(u64, Duration),
     /// Hides everything but a request for permission.
     Clear,
 }
@@ -100,14 +98,7 @@ pub fn hide_bubble(id: u64) {
     }
 }
 
-/// Lets it stay this much longer, counted from now, such as while its text is read aloud.
-pub fn time_bubble(id: u64, stay: Duration) {
-    if bubble_open(id) {
-        send(Message::Time(id, stay));
-    }
-}
-
-/// Hides every bubble, at "Stop" and when the user asks for something new. A request for permission has
+/// Hides every bubble, at "Stop" and when a new answer takes its place. A request for permission has
 /// its own end.
 pub fn clear_bubbles() {
     if !STATE.lock().open.is_empty() {
@@ -145,7 +136,7 @@ pub fn fits_bubble(text: &str) -> bool {
 
 /// Long enough to read a bubble, including the time to notice it.
 pub fn bubble_time(text: &str) -> Duration {
-    Duration::from_millis((3000 + 350 * text.split_whitespace().count() as u64).clamp(5000, 25_000))
+    Duration::from_millis((3000 + 400 * words(text)).clamp(5000, 90_000))
 }
 
 /// Shows an answer in a bubble if it is short, else on the card at the side. Never both.
@@ -207,8 +198,8 @@ impl Look {
         Some(Self { lines, size: (wide + PAD.0 * 2., height), buttons })
     }
 
-    /// All but the buttons. The dot sits on the corner given as (right, bottom).
-    fn draw(&self, scale: f32, corner: (bool, bool)) -> Option<Pixmap> {
+    /// All but the buttons. The dot sits on the corner given as (right, bottom), if there is one.
+    fn draw(&self, scale: f32, corner: Option<(bool, bool)>) -> Option<Pixmap> {
         let mut picture = draw_body(self.size.0, self.size.1, ROUND, scale)?;
         if !self.lines.is_empty() {
             let mut ink = Ink::new(scale)?;
@@ -218,10 +209,12 @@ impl Look {
             ink.draw(&mut picture, (SHADOW + PAD.0) * scale, (SHADOW + PAD.1) * scale, bottom, 0.);
         }
         let at = |far: bool, size: f32| SHADOW + if far { size - 2.8 } else { 2.8 };
-        let dot = PathBuilder::from_circle(at(corner.0, self.size.0) * scale, at(corner.1, self.size.1) * scale, 5.9 * scale)?;
-        let mut paint = Paint { anti_alias: true, ..Paint::default() };
-        paint.set_color(crate::style::color(255));
-        picture.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+        if let Some(corner) = corner {
+            let dot = PathBuilder::from_circle(at(corner.0, self.size.0) * scale, at(corner.1, self.size.1) * scale, 5.9 * scale)?;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            paint.set_color(crate::style::color(255));
+            picture.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+        }
         Some(picture)
     }
 
@@ -323,8 +316,9 @@ impl Scene {
         places.into_iter().map(|(x, y)| (within(x, sl + edge, sr - edge - w), within(y, st + edge, sb - edge - h))).collect()
     }
 
-    /// The first side that is free. Another one must cover much less to be taken instead.
-    fn spot(&self, size: (i32, i32), map: Option<&(ScreenMap, (i32, i32))>) -> (i32, i32) {
+    /// The first side that is free. Another one must cover much less to be taken instead. Also says
+    /// whether it is good: nothing of ours and nothing on the screen under it.
+    fn spot(&self, size: (i32, i32), map: Option<&(ScreenMap, (i32, i32))>) -> ((i32, i32), bool) {
         let sides = self.sides(size);
         let own = |(x, y): (i32, i32)| (x, y, x + size.0, y + size.1);
         let mut free: Vec<_> = sides.iter().copied()
@@ -334,7 +328,8 @@ impl Scene {
             free = sides.iter().copied().filter(|p| !touches(own(*p), self.aim, 0)).collect();
         }
         let first = free.first().copied().unwrap_or(sides[0]);
-        let Some((map, (left, top))) = map else { return first };
+        let apart = |p| !touches(own(p), self.aim, 0) && !self.taken.iter().any(|t| touches(own(p), *t, 0));
+        let Some((map, (left, top))) = map else { return (first, apart(first)) };
         let mut best: Option<((i32, i32), crate::placement::Area)> = None;
         for place in free {
             let cell = |v: i32| (v.max(0) / CELL) as usize;
@@ -343,7 +338,46 @@ impl Scene {
                 best = Some((place, area));
             }
         }
-        best.map_or(first, |b| b.0)
+        best.map_or((first, false), |(place, area)| (place, area.is_blank() && apart(place)))
+    }
+
+    /// Beside its aim if a side is blank, else anywhere on the screen. Returns the place and whether it
+    /// covers something.
+    fn place(&self, size: (i32, i32)) -> ((i32, i32), bool) {
+        let (side, good) = self.spot(size, self.look(size).as_ref());
+        if good {
+            return (side, false);
+        }
+        self.screen_map().and_then(|map| self.anywhere(size, &map, self.aim, &[])).unwrap_or((side, true))
+    }
+
+    /// The whole screen as it is now.
+    fn screen_map(&self) -> Option<ScreenMap> {
+        let (left, top, right, bottom) = self.screen;
+        let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
+        if cols <= 0 || rows <= 0 {
+            return None;
+        }
+        let bgra = crate::screenshot::capture_without(None, (left, top, cols * CELL, rows * CELL), cols, rows).ok()?;
+        ScreenMap::new(&bgra, cols as usize, rows as usize)
+    }
+
+    /// The best place close to `from` on a picture of the whole screen, never on the aim, on something of
+    /// ours or on `also`.
+    fn anywhere(&self, (w, h): (i32, i32), map: &ScreenMap, from: Bounds, also: &[Bounds]) -> Option<((i32, i32), bool)> {
+        let (left, top) = (self.screen.0, self.screen.1);
+        let cells = |b: &Bounds| ((b.0 - left) / CELL, (b.1 - top) / CELL, (b.2 - left) / CELL, (b.3 - top) / CELL);
+        let off: Vec<Bounds> = self.taken.iter().chain(also).chain([&self.aim]).map(cells).collect();
+        let area = map.clear(cells(&from), ((w + CELL - 1) / CELL) as usize, ((h + CELL - 1) / CELL) as usize, &off)?;
+        Some(((left + area.x as i32 * CELL, top + area.y as i32 * CELL), !area.is_blank()))
+    }
+
+    /// The corner for the dot. None far from the aim, where it would claim to belong to something else.
+    fn dot(&self, at: (i32, i32), size: (i32, i32)) -> Option<(bool, bool)> {
+        let own = (at.0, at.1, at.0 + size.0, at.1 + size.1);
+        let (a, b) = crate::placement::link(own, self.aim);
+        let far = ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32);
+        (far <= 48. * self.unit).then(|| self.corner(at, size))
     }
 
     /// Looks only at the part of the screen where the bubble could go, which is quick.
@@ -404,6 +438,10 @@ struct Open {
     drawn: bool,
     /// Its lines mark the places they come from.
     sourced: bool,
+    near: Near,
+    /// No blank place was left for it.
+    covering: bool,
+    aside: Aside,
 }
 
 impl Open {
@@ -414,10 +452,10 @@ impl Open {
         let grow = crate::style::text_scale() * SMALLER;
         let unit = scene.unit * grow;
         let size = ((look.size.0 * unit).ceil() as i32, (look.size.1 * unit).ceil() as i32);
-        let (x, y) = scene.spot(size, scene.look(size).as_ref());
+        let ((x, y), covering) = scene.place(size);
         let density = density_at(x + size.0 / 2, y + size.1 / 2);
         let scale = if density == scene.unit { unit } else { density * grow };
-        let picture = look.draw(scale, scene.corner((x, y), size))?;
+        let picture = look.draw(scale, scene.dot((x, y), size))?;
         let body = Panel::new("BUADiveBubbleClass", "BUA Dive Bubble").ok()?;
         // Made after the body, so it lies on top of it.
         let keys = if look.buttons.is_empty() { None } else { Some(Panel::clickable("BUADiveBubbleKeysClass", "BUA Dive Buttons").ok()?) };
@@ -432,6 +470,7 @@ impl Open {
         let mut open = Self {
             id, look, labels, thing, body, keys, picture, at: (x, y, x + size.0, y + size.1), unit, scale, density,
             left: bubble.stay, since: now, ticked: now, over: None, guarded, leaving: None, drawn: false, sourced: false,
+            near: bubble.near, covering, aside: Aside::default(),
         };
         open.present();
         open.body.set_visible(true);
@@ -508,6 +547,19 @@ impl Open {
         std::mem::replace(missing, gone) && gone
     }
 
+    /// Moves to the next best place, where it comes in as it did the first time.
+    fn step_aside(&mut self) {
+        let scene = Scene::now(self.near);
+        let size = (self.at.2 - self.at.0, self.at.3 - self.at.1);
+        let Some(map) = scene.screen_map() else { return };
+        let Some(((x, y), covering)) = scene.anywhere(size, &map, self.at, &[self.at]) else { return };
+        let dot = if self.thing.is_some() || self.near == Near::Mouse { scene.dot((x, y), size) } else { None };
+        let Some(picture) = self.look.draw(self.scale, dot) else { return };
+        (self.picture, self.at, self.covering) = (picture, (x, y, x + size.0, y + size.1), covering);
+        (self.since, self.drawn) = (Instant::now(), false);
+        STATE.lock().area = Some(self.at);
+    }
+
     /// Returns the button that was pressed, or `Some(None)` when it is time to go.
     fn tick(&mut self) -> Option<Option<usize>> {
         let passed = self.ticked.elapsed();
@@ -525,14 +577,32 @@ impl Open {
             return Some(None);
         }
         if self.alone(mouse) {
-            return Some(None);
+            if self.keys.is_some() {
+                return Some(None);
+            }
+            // The answer can still be read, but it no longer points at anything.
+            self.thing = None;
+            if let Some(picture) = self.look.draw(self.scale, None) {
+                (self.picture, self.drawn) = (picture, false);
+            }
         }
         // Nobody has to hurry while the mouse is on it.
-        if let Some(left) = &mut self.left && !inside {
-            *left = left.saturating_sub(passed);
+        if let Some(left) = &mut self.left {
+            *left = time_left(*left, passed, inside, self.keys.is_none() && is_read_aloud());
             if left.is_zero() {
                 return Some(None);
             }
+        }
+        // Buttons are on the way to be pressed, so only a press on the words moves a bubble that has them.
+        let on_buttons = self.look.button_part().is_some_and(|part| mouse.is_some_and(|(x, y)| {
+            let (x, y) = ((x - self.at.0) as f32 / self.unit, (y - self.at.1) as f32 / self.unit);
+            x >= part.0 && x < part.2 && y >= part.1 && y < part.3
+        }));
+        let down = left_down();
+        if !self.guarded && self.since.elapsed() >= SETTLE
+            && self.aside.wants(inside && !on_buttons, down, self.covering && self.keys.is_none(), Instant::now())
+        {
+            self.step_aside();
         }
         if !self.guarded && self.keys.is_none() && crate::sources::any() {
             self.sourced = true;
@@ -595,13 +665,6 @@ fn run(rx: mpsc::Receiver<Message>) {
             Some(Message::Clear) => {
                 now = !open.as_ref().is_some_and(asks);
                 waiting = !next.as_ref().is_some_and(|n| n.2);
-            }
-            Some(Message::Time(id, stay)) => {
-                if let Some(o) = open.as_mut().filter(|o| o.id == id) {
-                    o.left = Some(stay);
-                } else if let Some(n) = next.as_mut().filter(|n| n.0 == id) {
-                    n.1.stay = Some(stay);
-                }
             }
             None => {}
         }
@@ -682,7 +745,7 @@ mod tests {
 
     /// The bubble as it looks on a page with a mouse on it.
     fn picture(look: &Look, light: bool, corner: (bool, bool), scale: f32) -> Pixmap {
-        let body = look.draw(scale, corner).unwrap();
+        let body = look.draw(scale, Some(corner)).unwrap();
         let mut page = Pixmap::new(body.width() + 60, body.height() + 60).unwrap();
         page.fill(if light { Color::from_rgba8(250, 250, 252, 255) } else { Color::from_rgba8(24, 25, 29, 255) });
         let ink = if light { (70, 74, 82) } else { (150, 154, 162) };
@@ -713,7 +776,7 @@ mod tests {
             }
             assert_eq!(look.button_at(2., 2.), None);
             let start = Instant::now();
-            let body = look.draw(1.5, (false, false)).unwrap();
+            let body = look.draw(1.5, Some((false, false))).unwrap();
             println!("{name}: {:?}", start.elapsed());
             let edge = (SHADOW * 1.5) as u32;
             assert!((edge + 30..body.width() - edge - 30).all(|x| body.pixel(x, body.height() / 2).unwrap().alpha() >= 250), "{name}");
@@ -762,7 +825,7 @@ mod tests {
             let (l, t, r, b) = screen;
             for mouse in [(l + 2, t + 2), (r - 2, t + 60), (l + 3, b - 3), (r - 3, b - 3), ((l + r) / 2, (t + b) / 2)] {
                 let scene = scene(mouse_box(mouse, unit), false, screen, unit);
-                let (x, y) = scene.spot(SIZE, None);
+                let (x, y) = scene.spot(SIZE, None).0;
                 let own = (x, y, x + SIZE.0, y + SIZE.1);
                 assert!(inside(own, screen), "{own:?} on {screen:?}");
                 assert!(!touches(own, scene.aim, 0), "{own:?} covers the mouse at {mouse:?}");
@@ -775,12 +838,12 @@ mod tests {
         let screen = (0, 0, 1920, 1080);
         let button = (800, 500, 900, 540);
         let mut near = scene(button, true, screen, 1.);
-        let (x, y) = near.spot(SIZE, None);
+        let (x, y) = near.spot(SIZE, None).0;
         assert_eq!((x, y), (800, 551), "just below");
         assert_eq!(near.corner((x, y), SIZE), (false, false));
         // A note below it, and the mouse at its right.
         near.taken = vec![(780, 560, 1000, 600), (910, 500, 925, 520)];
-        let (x, y) = near.spot(SIZE, None);
+        let (x, y) = near.spot(SIZE, None).0;
         let own = (x, y, x + SIZE.0, y + SIZE.1);
         assert!(near.taken.iter().all(|t| !touches(own, *t, 0)) && !touches(own, button, 0), "{own:?}");
         // Text everywhere but at the right.
@@ -794,12 +857,76 @@ mod tests {
             }
         }
         let map = (ScreenMap::new(&bgra, cols, rows).unwrap(), (0, 0));
-        assert_eq!(near.spot(SIZE, Some(&map)), (911, 500));
+        assert_eq!(near.spot(SIZE, Some(&map)), ((911, 500), true));
         // The bottom right corner of the screen: it goes to the left, and the dot is at its lower right.
         let corner = scene((1800, 1040, 1900, 1075), true, screen, 1.);
-        let (x, y) = corner.spot(SIZE, None);
+        let (x, y) = corner.spot(SIZE, None).0;
         assert!(x + SIZE.0 <= 1800 && y + SIZE.1 <= 1072);
         assert_eq!(corner.corner((x, y), SIZE), (true, true));
+    }
+
+    /// A picture of a screen full of text, but for one blank rectangle given in samples.
+    fn full_page(cols: usize, rows: usize, (l, t, r, b): Bounds) -> ScreenMap {
+        let mut bgra = vec![250u8; cols * rows * 4];
+        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+            let (x, y) = ((i % cols) as i32, (i / cols) as i32);
+            let gap = x >= l && x < r && y >= t && y < b;
+            if !gap && x % 3 == 0 && y % 8 < 4 {
+                pixel[..3].fill(0);
+            }
+        }
+        ScreenMap::new(&bgra, cols, rows).unwrap()
+    }
+
+    #[test]
+    fn a_full_page_leaves_it_the_only_blank_area() {
+        let button = (100, 100, 200, 140);
+        let near = scene(button, true, (0, 0, 1920, 1080), 1.);
+        let map = full_page(960, 540, (600, 300, 800, 420));
+        let ((x, y), covering) = near.anywhere(SIZE, &map, near.aim, &[]).unwrap();
+        assert!(!covering && x >= 1200 && x + SIZE.0 <= 1600 && y >= 600 && y + SIZE.1 <= 840, "{x} {y}");
+        assert_eq!(near.dot((x, y), SIZE), None, "far away, so no dot");
+        assert_eq!(near.dot((100, 151), SIZE), Some((false, false)));
+        // With no blank place at all it still finds one that is not on the thing.
+        let ((x, y), covering) = near.anywhere(SIZE, &full_page(960, 540, (0, 0, 0, 0)), near.aim, &[]).unwrap();
+        assert!(covering && !touches((x, y, x + SIZE.0, y + SIZE.1), button, 0), "{x} {y}");
+        // Stepping aside goes somewhere else.
+        let open = full_page(960, 540, (0, 0, 960, 540));
+        let first = near.anywhere(SIZE, &open, near.aim, &[]).unwrap().0;
+        let own = (first.0, first.1, first.0 + SIZE.0, first.1 + SIZE.1);
+        let next = near.anywhere(SIZE, &open, own, &[own]).unwrap().0;
+        assert!(!touches((next.0, next.1, next.0 + SIZE.0, next.1 + SIZE.1), own, 0), "{first:?} {next:?}");
+    }
+
+    #[test]
+    fn it_searches_only_the_screen_of_its_thing() {
+        // A second screen at the left of the main one.
+        let screen = (-2560, -200, 0, 1240);
+        let near = scene((-300, 100, -200, 140), true, screen, 1.);
+        let map = full_page(1280, 720, (100, 400, 400, 600));
+        let ((x, y), covering) = near.anywhere(SIZE, &map, near.aim, &[]).unwrap();
+        assert!(!covering && inside((x, y, x + SIZE.0, y + SIZE.1), screen), "{x} {y}");
+        assert!(x >= -2360 && x + SIZE.0 <= -1760 && y >= 600 && y + SIZE.1 <= 1000, "{x} {y}");
+    }
+
+    #[test]
+    fn searching_the_whole_screen_is_quick() {
+        let near = scene((900, 500, 1000, 540), true, (0, 0, 2560, 1440), 1.);
+        let (cols, rows) = (1280, 720);
+        let mut bgra = vec![250u8; cols * rows * 4];
+        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+            if (i % cols) % 3 == 0 && (i / cols) % 8 < 4 {
+                pixel[..3].fill(0);
+            }
+        }
+        let start = Instant::now();
+        let map = ScreenMap::new(&bgra, cols, rows).unwrap();
+        assert!(near.anywhere(SIZE, &map, near.aim, &[]).is_some());
+        let took = start.elapsed();
+        println!("a full page was searched in {took:?}");
+        // The test build without optimisation is many times slower than the app.
+        let most = if cfg!(debug_assertions) { 1000 } else { 30 };
+        assert!(took < Duration::from_millis(most), "{took:?}");
     }
 
     /// Real windows, as far as the test computer has a desktop. Nothing is typed or clicked in other apps.
@@ -841,12 +968,18 @@ mod tests {
         assert!(until(&|| !bubble_open(other)) && until(&|| bubble_area().is_none()), "it goes by itself");
         let (one, two) = (show_bubble(ask()), show_bubble(ask()));
         assert!(until(&|| !bubble_open(one)) && bubble_open(two));
-        // Longer because it is read aloud, and then shorter because that ended.
-        time_bubble(two, Duration::from_secs(60));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(bubble_open(two));
-        time_bubble(two, Duration::from_millis(50));
-        assert!(until(&|| !bubble_open(two)) && until(&|| bubble_area().is_none()));
+        hide_bubble(two);
+        assert!(until(&|| !bubble_open(two)));
+        // It stays while it is read aloud, and goes a little after that ended.
+        crate::read_aloud(true);
+        let read = show_bubble(Bubble { buttons: Vec::new(), stay: Some(Duration::from_millis(100)), ..ask() });
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(bubble_open(read));
+        crate::read_aloud(false);
+        assert!(until(&|| !bubble_open(read)) && until(&|| bubble_area().is_none()));
+        let look = Instant::now();
+        let seen = Scene::now(Near::Mouse).screen_map().is_some();
+        println!("the whole screen was looked at ({seen}) in {:?}", look.elapsed());
         // "Stop" leaves nothing behind but the request for permission, which ends by itself.
         let (asked, two) = (show_guarded_bubble(ask()), show_bubble(ask()));
         clear_bubbles();

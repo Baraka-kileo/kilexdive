@@ -232,6 +232,11 @@ pub(crate) fn left_pressed() -> bool {
     (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8001) != 0
 }
 
+/// Whether the left button is down now. Unlike `left_pressed` it takes nothing from the next one who asks.
+pub(crate) fn left_down() -> bool {
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
 /// The window at a point, and the main window it belongs to. Our own see-through panels do not count.
 pub(crate) fn window_at(x: i32, y: i32) -> Option<(isize, isize)> {
     unsafe {

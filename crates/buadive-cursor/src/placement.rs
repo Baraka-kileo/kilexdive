@@ -180,6 +180,31 @@ impl ScreenMap {
         best.map(|b| b.1)
     }
 
+    /// The best place on the whole screen, never on `off`: a blank one close to `from`, else one that
+    /// covers about as little as any place does. All sizes are in samples.
+    pub fn clear(&self, from: Bounds, w: usize, h: usize, off: &[Bounds]) -> Option<Area> {
+        let edge = GAP as usize;
+        if self.cols < w + edge * 2 || self.rows < h + edge * 2 {
+            return None;
+        }
+        let mut places = Vec::new();
+        for y in (edge..=self.rows - h - edge).step_by(4) {
+            for x in (edge..=self.cols - w - edge).step_by(4) {
+                let own = (x as i32, y as i32, (x + w) as i32, (y + h) as i32);
+                if off.iter().any(|t| touches(own, *t, GAP)) {
+                    continue;
+                }
+                let Some(area) = self.at(x, y, w, h) else { continue };
+                let (a, b) = link(own, from);
+                let far = ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32) as i64;
+                places.push((far * 2 + misaligned(own, from), area));
+            }
+        }
+        let least = places.iter().map(|p| p.1.covered).min()?;
+        let enough = if least <= TRACE { TRACE } else { least + least / 4 };
+        places.into_iter().filter(|p| p.1.covered <= enough).min_by_key(|p| p.0).map(|p| p.1)
+    }
+
     /// How much an arrow between two points would cross.
     fn crossed(&self, from: (i32, i32), to: (i32, i32), taken: &[Bounds]) -> i64 {
         let (dx, dy) = ((to.0 - from.0) as f32, (to.1 - from.1) as f32);
