@@ -1,9 +1,10 @@
 //! Answers on the screen: one card at the side of the display the user is working on.
-use crate::panel::{active_monitor, animations_on, density_at, escape_down, pump_messages, unit_at, Panel};
+use crate::panel::{active_monitor, animations_on, density_at, escape_down, left_down, pump_messages, unit_at, Panel};
 use crate::placement::{block, Bounds, CELL, ScreenMap};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_text_at, inter, measure_text};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
@@ -52,9 +53,61 @@ enum Message {
     Clear,
 }
 
-/// Long enough to read, including the time to notice it.
+/// Words to read. Writing without spaces between words is counted by its signs.
+pub(crate) fn words(text: &str) -> u64 {
+    let unspaced = |c: &char| matches!(c, '\u{0e00}'..='\u{0e7f}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}');
+    (text.split_whitespace().count() + text.chars().filter(unspaced).count() / 2) as u64
+}
+
+/// Long enough for a slow reader, about 150 words a minute, including the time to notice it.
 pub fn reading_time(text: &str) -> Duration {
-    Duration::from_millis((5000 + 380 * text.split_whitespace().count() as u64).clamp(8000, 45_000))
+    Duration::from_millis((5000 + 400 * words(text)).clamp(8000, 90_000))
+}
+
+static ALOUD: AtomicBool = AtomicBool::new(false);
+/// The least that is left for the eyes when the voice ends.
+const AFTER_VOICE: Duration = Duration::from_secs(3);
+
+/// Whether the voice is reading now. Answers stay while it does.
+pub fn read_aloud(on: bool) {
+    ALOUD.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn is_read_aloud() -> bool {
+    ALOUD.load(Ordering::Relaxed)
+}
+
+/// What is left of an answer's time after `passed`. It does not run out while the pointer rests on it.
+/// The voice does not stop the clock, but keeps a little of it.
+pub(crate) fn time_left(left: Duration, passed: Duration, resting: bool, aloud: bool) -> Duration {
+    if resting {
+        return left;
+    }
+    let left = left.saturating_sub(passed);
+    if aloud { left.max(AFTER_VOICE) } else { left }
+}
+
+/// How long the pointer rests on an answer that covers something before it makes room.
+const REST: Duration = Duration::from_secs(1);
+
+/// Stepping out of the way, once for each answer: when the user presses on it, or when the pointer
+/// rests on one that had to cover something. An answer on a blank place can be rested on to read it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Aside {
+    on: Option<Instant>,
+    done: bool,
+}
+
+impl Aside {
+    pub(crate) fn wants(&mut self, inside: bool, pressed: bool, covering: bool, now: Instant) -> bool {
+        if self.done || !inside {
+            self.on = None;
+            return false;
+        }
+        let since = *self.on.get_or_insert(now);
+        self.done = pressed || covering && now.duration_since(since) >= REST;
+        self.done
+    }
 }
 
 /// Shows an answer in a card that nothing can click by accident. Finishes an answer started with
@@ -317,6 +370,14 @@ struct Shown {
     since: Instant,
     frame: Instant,
     end: Option<Instant>,
+    /// When its time was last counted, and when it last came to its place.
+    ticked: Instant,
+    came: Instant,
+    /// It was told to go.
+    going: bool,
+    /// No blank place was left for it.
+    covering: bool,
+    aside: Aside,
 }
 
 impl Shown {
@@ -332,7 +393,7 @@ impl Shown {
         let height = height_for(&lines);
         let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2.) };
         let size = ((width * unit) as i32, (expected * unit) as i32);
-        let (x, y) = place((left, top, right, bottom), size, unit);
+        let ((x, y), covering) = place((left, top, right, bottom), size, unit, None);
         let now = Instant::now();
         let mut ink = Ink::new(density_at(x, y) * grow)?;
         ink.set(lines);
@@ -340,7 +401,41 @@ impl Shown {
             // A whole answer is there at once.
             ink.start_all(-9.);
         }
-        Some(Self { ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, frame: now, end: None })
+        Some(Self {
+            ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, frame: now, end: None,
+            ticked: now, came: now, going: false, covering, aside: Aside::default(),
+        })
+    }
+
+    /// Where it is on the screen. A long answer near the bottom moves up instead of leaving the screen.
+    fn rect(&self) -> Bounds {
+        let (w, h) = ((self.width * self.unit) as i32, (self.height * self.unit) as i32);
+        let y = self.y.min(self.lowest - h);
+        (self.x, y, self.x + w, y + h)
+    }
+
+    /// Counts its time, and makes room if the user wants what is under it. `last` is its last part.
+    fn tick(&mut self, last: bool) {
+        let now = Instant::now();
+        let passed = now - self.ticked;
+        let before = std::mem::replace(&mut self.ticked, now);
+        let down = left_down();
+        if self.going {
+            return;
+        }
+        let (l, t, r, b) = self.rect();
+        let inside = crate::input::cursor_pos().is_some_and(|(x, y)| x >= l && x < r && y >= t && y < b);
+        if let Some(end) = self.end {
+            let left = end.saturating_duration_since(before);
+            // Once it has begun to fade, it goes.
+            if left.as_secs_f32() > LEAVE {
+                self.end = Some(now + time_left(left, passed, inside, last && is_read_aloud()));
+            }
+        }
+        if self.since.elapsed().as_secs_f32() > ENTER && self.aside.wants(inside, down, self.covering, now) {
+            let ((x, y), covering) = place(active_monitor(), (r - l, b - t), self.unit, Some((l, t, r, b)));
+            (self.x, self.y, self.covering, self.came) = (x, y, covering, now);
+        }
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
@@ -362,7 +457,7 @@ impl Shown {
 
     /// Whether another frame would look different.
     fn moving(&self) -> bool {
-        self.since.elapsed().as_secs_f32() < ENTER || self.ink.busy()
+        self.came.elapsed().as_secs_f32() < ENTER || self.ink.busy()
             || (self.height - height_for(&self.ink.lines)).abs() > 0.5
             || self.end.is_some_and(|end| Instant::now() + Duration::from_secs_f32(LEAVE) > end)
     }
@@ -389,16 +484,15 @@ impl Shown {
             self.end = self.stay.map(|stay| Instant::now() + stay);
         }
 
-        let come = ease(now / ENTER);
+        // It also comes in like this at a place it stepped aside to.
+        let come = ease(if still { 1. } else { now.min(self.came.elapsed().as_secs_f32()) / ENTER });
         let left = self.end.map_or(f32::MAX, |end| end.saturating_duration_since(Instant::now()).as_secs_f32());
         let go = if still { 1. } else { (left / LEAVE).min(1.) };
-        // A long answer near the bottom moves up instead of leaving the screen.
-        let (w, h) = ((self.width * self.unit) as i32, (self.height * self.unit) as i32);
-        let y = self.y.min(self.lowest - h);
-        *AREA.lock() = Some((self.x, y, self.x + w, y + h));
+        let (x, y, r, b) = self.rect();
+        *AREA.lock() = Some((x, y, r, b));
         let edge = (SHADOW * self.unit) as i32;
         let shift = ((1. - come) * RISE * self.unit) as i32;
-        panel.present_scaled(self.x - edge, y - edge + shift, &pixmap, scale / self.grow, (come * go).clamp(0.02, 1.));
+        panel.present_scaled(x - edge, y - edge + shift, &pixmap, scale / self.grow, (come * go).clamp(0.02, 1.));
     }
 }
 
@@ -460,12 +554,13 @@ fn pages(text: &str, limit: usize) -> Vec<String> {
     pages.iter().enumerate().map(|(i, page)| format!("{}\n({} of {count})", page.join("\n"), i + 1)).collect()
 }
 
-/// The side of the screen where the card covers the least. Never the middle.
-fn place(screen: Bounds, (w, h): (i32, i32), unit: f32) -> (i32, i32) {
+/// A blank side of the screen, else the blank place closest to the usual one, else the place that covers
+/// the least. `not` is where it must not be again. Returns the place and whether it covers something.
+fn place(screen: Bounds, (w, h): (i32, i32), unit: f32, not: Option<Bounds>) -> ((i32, i32), bool) {
     let (left, top, right, bottom) = screen;
     let (margin, head) = ((MARGIN * unit) as i32, (TOP * unit) as i32);
     let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let fallback = (right - margin - w, top + head);
+    let fallback = ((right - margin - w, top + head), false);
     if cols <= 0 || rows <= 0 {
         return fallback;
     }
@@ -474,15 +569,30 @@ fn place(screen: Bounds, (w, h): (i32, i32), unit: f32) -> (i32, i32) {
     };
     let mut busy = crate::notes::areas();
     busy.extend(crate::bubble::bubble_area());
+    busy.extend(not);
     if let Some((x, y)) = crate::input::cursor_pos() {
         busy.push((x - 16, y - 16, x + 40, y + 40));
     }
-    for (l, t, r, b) in busy {
-        block(&mut bgra, cols as usize, rows as usize, ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL));
+    let busy: Vec<Bounds> = busy.into_iter()
+        .map(|(l, t, r, b)| ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL)).collect();
+    for area in &busy {
+        block(&mut bgra, cols as usize, rows as usize, *area);
     }
+    let size = ((w / CELL) as usize, (h / CELL) as usize);
+    let edges = ((margin / CELL) as usize, (head / CELL) as usize);
     ScreenMap::new(&bgra, cols as usize, rows as usize)
-        .and_then(|map| map.side((w / CELL) as usize, (h / CELL) as usize, (margin / CELL) as usize, (head / CELL) as usize))
-        .map_or(fallback, |area| (left + area.x as i32 * CELL, top + area.y as i32 * CELL))
+        .and_then(|map| spot(&map, size, edges, cols, &busy))
+        .map_or(fallback, |area| ((left + area.x as i32 * CELL, top + area.y as i32 * CELL), !area.is_blank()))
+}
+
+/// The place for a card on a picture of the screen. All sizes are in samples.
+fn spot(map: &ScreenMap, (w, h): (usize, usize), (margin, head): (usize, usize), cols: i32, busy: &[Bounds]) -> Option<crate::placement::Area> {
+    let side = map.side(w, h, margin, head);
+    if side.is_some_and(|a| a.is_blank()) {
+        return side;
+    }
+    let usual = (cols - margin as i32 - 1, head as i32, cols - margin as i32, head as i32 + 1);
+    map.clear(usual, w, h, busy).or(side)
 }
 
 /// True if `new` only adds words after `old`, so what is already written can stay.
@@ -527,6 +637,7 @@ fn run(rx: mpsc::Receiver<Message>) {
                 dismissed = false;
                 // It fades instead of vanishing.
                 if let Some(s) = &mut shown {
+                    s.going = true;
                     let soon = Instant::now() + Duration::from_secs_f32(LEAVE);
                     s.end = Some(s.end.map_or(soon, |end| end.min(soon)));
                 }
@@ -545,13 +656,21 @@ fn run(rx: mpsc::Receiver<Message>) {
                 }
             }
         }
+        if let Some(s) = &mut shown {
+            s.tick(rest.is_empty());
+        }
         let escaped = shown.is_some() && !crate::input::is_synthetic_escape_active() && escape_down();
         if escaped {
             dismissed = shown.as_ref().is_some_and(|s| s.stay.is_none());
             rest.clear();
         }
         if escaped || shown.as_ref().is_some_and(|s| s.end.is_some_and(|end| Instant::now() >= end)) {
+            let moved = shown.as_ref().filter(|s| s.aside.done).map(|s| (s.x, s.y, s.covering, s.aside));
             shown = rest.pop_front().and_then(|next| Shown::new(&next, Some(reading_time(&next))));
+            // The next part stays where the user let this one go.
+            if let (Some(s), Some((x, y, covering, aside))) = (&mut shown, moved) {
+                (s.x, s.y, s.covering, s.aside) = (x, y, covering, aside);
+            }
         }
         let Some(s) = &mut shown else {
             if visible {
@@ -829,5 +948,53 @@ mod tests {
         assert!(long.last().unwrap().right() <= WIDTH + 0.1 && plain(&long).last().unwrap().ends_with('…'));
         assert!(wrap("  ", WIDTH).is_empty());
         assert!(reading_time("42") >= Duration::from_secs(8));
+    }
+
+    #[test]
+    fn there_is_time_to_read_a_long_answer() {
+        let long = "word ".repeat(100);
+        assert!(reading_time(&long) >= Duration::from_secs(40), "150 words a minute");
+        assert!(reading_time(&"字".repeat(100)) >= Duration::from_secs(20), "writing without spaces");
+        assert!(reading_time(&long.repeat(20)) <= Duration::from_secs(90));
+    }
+
+    #[test]
+    fn a_resting_pointer_stops_the_clock_and_the_voice_keeps_a_little() {
+        let secs = Duration::from_secs;
+        assert_eq!(time_left(secs(1), secs(5), true, false), secs(1));
+        assert_eq!(time_left(secs(9), secs(5), false, false), secs(4));
+        assert_eq!(time_left(secs(1), secs(5), false, false), Duration::ZERO);
+        // While read aloud it stays, and the rest of its time goes on counting.
+        assert_eq!(time_left(secs(1), secs(5), false, true), AFTER_VOICE);
+        assert_eq!(time_left(secs(20), secs(5), false, true), secs(15));
+    }
+
+    #[test]
+    fn it_steps_aside_once_and_only_when_it_is_in_the_way() {
+        let (start, later) = (Instant::now(), Instant::now() + REST);
+        let mut reading = Aside::default();
+        assert!(!reading.wants(true, false, false, start) && !reading.wants(true, false, false, later), "on a blank place");
+        assert!(reading.wants(true, true, false, later), "a press");
+        assert!(!reading.wants(true, true, true, later), "only once");
+        let mut covering = Aside::default();
+        assert!(!covering.wants(true, false, true, start) && !covering.wants(false, false, true, start));
+        assert!(!covering.wants(true, false, true, later), "the pointer only passed");
+        assert!(covering.wants(true, false, true, later + REST));
+    }
+
+    #[test]
+    fn a_card_takes_the_only_blank_place_of_a_full_page() {
+        let (cols, rows) = (960usize, 540usize);
+        let mut bgra = vec![250u8; cols * rows * 4];
+        for (i, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % cols, i / cols);
+            let gap = (300..560).contains(&x) && (150..420).contains(&y);
+            if !gap && x % 3 == 0 && y % 8 < 4 {
+                pixel[..3].fill(0);
+            }
+        }
+        let map = ScreenMap::new(&bgra, cols, rows).unwrap();
+        let area = spot(&map, (180, 200), (14, 59), cols as i32, &[]).unwrap();
+        assert!(area.is_blank() && area.x >= 300 && area.x + 180 <= 560 && area.y >= 150 && area.y + 200 <= 420, "{area:?}");
     }
 }

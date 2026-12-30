@@ -1,5 +1,6 @@
 //! Puts every reply in one place: a question, a short answer or a result with "Undo" in a bubble, a long
-//! answer on the card at the side, and "Opened YouTube" only in the notch.
+//! answer on the card at the side, and "Opened YouTube" only in the notch. An answer stays until it was
+//! read or the next one is there; a new request alone does not take it away.
 use super::*;
 use buadive_cursor::{bubble_answer, bubble_open, fits_bubble, hide_bubble, show_bubble, Bubble, Near};
 
@@ -9,8 +10,6 @@ const UNDO_TIME: Duration = Duration::from_secs(7);
 const LONG_QUESTION: usize = 320;
 /// A question that nobody answers leaves after this time. Its answer can still be spoken.
 const WAITING: Duration = Duration::from_secs(180);
-/// The most time that a text is read aloud, in case the end is missed.
-const ALOUD: Duration = Duration::from_secs(120);
 
 /// What was shown last.
 #[derive(Default)]
@@ -22,8 +21,7 @@ pub(super) struct Answers {
     drafted: usize,
     /// The bubble with this reply, and whether it has buttons that wait for the user.
     bubble: Option<(u64, bool)>,
-    /// When it appeared, and whether the voice is reading it now.
-    since: Option<Instant>,
+    /// Whether the voice is reading now.
     aloud: bool,
     /// Changes with every "Stop".
     epoch: u64,
@@ -35,22 +33,42 @@ impl Answers {
         self.aloud
     }
 
-    /// The bubble stays while it is read aloud, and goes with the voice.
+    /// What is on the screen stays while it is read aloud.
     fn follow_voice(&mut self) {
         let speaking = buadive_voice::is_speaking();
-        if speaking == self.aloud {
-            return;
+        if speaking != self.aloud {
+            self.aloud = speaking;
+            buadive_cursor::read_aloud(speaking);
         }
-        self.aloud = speaking;
-        let Some((id, false)) = self.bubble else { return };
-        let shown = self.since.map_or(Duration::ZERO, |at| at.elapsed());
-        buadive_cursor::time_bubble(id, if speaking { ALOUD } else { after_voice(shown) });
+    }
+
+    fn leave_old(&mut self, next: Next) {
+        if let Some((id, buttons)) = self.bubble
+            && goes(next, buttons)
+        {
+            hide_bubble(id);
+            self.bubble = None;
+        }
     }
 }
 
-/// What is left for the eyes when the voice ends. A single word is said faster than it is found.
-fn after_voice(shown: Duration) -> Duration {
-    Duration::from_millis(2500).saturating_sub(shown).max(Duration::from_millis(500))
+/// What came up after the bubble that is on the screen.
+#[derive(Clone, Copy)]
+enum Next {
+    /// The user, or a stray word, started a new request.
+    Request,
+    /// The new reply only says what can be seen, so it is not written on the screen.
+    Receipt,
+    /// Another answer is ready for the screen.
+    Answer,
+}
+
+/// An answer stays until it was read or the next one is there. Buttons of an older request go at once.
+fn goes(next: Next, buttons: bool) -> bool {
+    match next {
+        Next::Answer => true,
+        Next::Request | Next::Receipt => buttons,
+    }
 }
 
 /// Whether this reply is shown on the screen, so that the notch does not say it again.
@@ -84,6 +102,7 @@ pub(super) fn update(st: &mut NotchWindowState) {
         now.seen = draft.len();
         // A short answer is there in a moment, and then appears whole.
         if !buadive_agent::is_receipt(draft) && (now.drafted > 0 || !fits_bubble(draft)) {
+            now.leave_old(Next::Answer);
             now.drafted = draft.len();
             buadive_cursor::stream_caption(draft);
         }
@@ -101,20 +120,16 @@ pub(super) fn update(st: &mut NotchWindowState) {
         if had_card { buadive_cursor::clear_caption(); }
         return;
     }
-    now.bubble = None;
-    now.since = new.map(|_| Instant::now());
-    // The voice may have begun with the draft. The next look then keeps this bubble as long as it speaks.
-    now.aloud = false;
     if new.is_none() {
-        // A new request started.
-        buadive_cursor::clear_bubbles();
-        buadive_cursor::clear_caption();
+        // A new request started. The answer before it can still be read.
+        if had_card { buadive_cursor::clear_caption(); }
+        now.leave_old(Next::Request);
         return;
     }
     let text = live.output_text.trim();
     let near = live.about.filter(|_| !text.ends_with('?')).map_or(Near::Mouse, |(l, t, r, b)| Near::Thing(l, t, r, b));
     let with_buttons = |text: String, near, buttons, stay| Some((show_bubble(Bubble { text, near, buttons, stay }), true));
-    now.bubble = if !live.question.is_empty() {
+    let bubble = if !live.question.is_empty() {
         let (before, question) = split_question(text);
         match before.filter(|_| on) {
             Some(before) => buadive_cursor::show_caption(before, buadive_cursor::reading_time(before)),
@@ -132,10 +147,11 @@ pub(super) fn update(st: &mut NotchWindowState) {
     } else if on && belongs_on_screen(&live) {
         buadive_cursor::show_answer(text, near).map(|id| (id, false))
     } else {
-        buadive_cursor::clear_bubbles();
-        buadive_cursor::clear_caption();
-        None
+        if had_card { buadive_cursor::clear_caption(); }
+        now.leave_old(Next::Receipt);
+        return;
     };
+    now.bubble = bubble;
 }
 
 /// A pressed button counts as if the user had said its words. A question that was closed is not asked again.
@@ -186,9 +202,10 @@ mod tests {
     }
 
     #[test]
-    fn it_goes_with_the_voice_but_can_be_read() {
-        assert_eq!(after_voice(Duration::from_secs(9)), Duration::from_millis(500));
-        assert_eq!(after_voice(Duration::from_secs(1)), Duration::from_millis(1500));
+    fn a_new_request_takes_old_buttons_but_not_the_answer() {
+        assert!(!goes(Next::Request, false) && !goes(Next::Receipt, false));
+        assert!(goes(Next::Request, true) && goes(Next::Receipt, true));
+        assert!(goes(Next::Answer, false) && goes(Next::Answer, true));
     }
 
     #[test]

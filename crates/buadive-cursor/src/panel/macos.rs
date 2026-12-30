@@ -208,6 +208,10 @@ pub(crate) fn left_pressed() -> bool {
     false
 }
 
+pub(crate) fn left_down() -> bool {
+    false
+}
+
 thread_local! {
     static DOWN: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
 }
