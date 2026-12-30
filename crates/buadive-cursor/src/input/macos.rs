@@ -241,6 +241,11 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     mouse_click(window, x, y, false, false)
 }
 
+/// Dialogs are not told apart here.
+pub fn main_window(hwnd: isize) -> isize {
+    hwnd
+}
+
 /// Clicks at `(x, y)`, then returns the pointer to where the user left it.
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     check_target(window, x, y)?;

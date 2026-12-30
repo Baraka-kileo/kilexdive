@@ -11,7 +11,8 @@ mod platform;
 mod platform;
 
 pub use platform::{
-    draw_paced, foreground_window_rect, hold_key, hover_point, ignores_our_input, manage_window_hwnd, mouse_click,
+    draw_paced, foreground_window_rect, hold_key, hover_point, ignores_our_input, main_window, manage_window_hwnd,
+    mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_scroll, relative_move, send_hotkey,
     type_unicode_text, window_tap,
 };

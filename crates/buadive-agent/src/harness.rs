@@ -2208,6 +2208,7 @@ impl AgentHarness {
                 }
             }
 
+            self.executor.works_for(&input.text);
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
             // The recent actions may already be in this request, then [DONE] is left out.
@@ -4455,6 +4456,8 @@ impl AgentHarness {
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
                                 if takes_the_desktop(&planned) { hands.rest(); }
+                                // What was known about the window is old, so the AI gets a new look at it.
+                                if pinned_hwnd.is_none() && emsg.contains("stale_target") { last_snap = None; }
                                 if crate::lesson::way(&planned.tool, &planned.args).is_some() {
                                     if pinned_hwnd.is_none() { last_snap = None; }
                                     // The AI is asked once for the rest of a lesson, not again and again.

@@ -298,6 +298,13 @@ fn mouse_abs_input(x: i32, y: i32, extra_flags: windows::Win32::UI::Input::Keybo
     }
 }
 
+/// The window that a dialog belongs to. A window that is no dialog belongs to itself.
+pub fn main_window(hwnd: isize) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::GA_ROOTOWNER;
+    let root = unsafe { GetAncestor(HWND(hwnd as *mut core::ffi::c_void), GA_ROOTOWNER) };
+    if hwnd == 0 || root.0.is_null() { hwnd } else { root.0 as isize }
+}
+
 /// Dispatches a genuine Win32 hardware-level click at `(x, y)` so Chromium/Google Docs canvases,
 /// Electron apps, Blender 3D viewports, and custom dropdown menus ALWAYS activate cleanly,
 /// while atomically restoring the user's physical OS cursor back to its exact position!

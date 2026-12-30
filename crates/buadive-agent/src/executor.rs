@@ -59,6 +59,8 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
+    /// What the user asked for, and the other document that the AI wanted without a word about it there.
+    job: Arc<parking_lot::Mutex<(String, String)>>,
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -176,6 +178,14 @@ impl ToolExecutor {
             memory: MemoryStore::new_default(),
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
+            job: Default::default(),
+        }
+    }
+
+    pub(crate) fn works_for(&self, goal: &str) {
+        let mut job = self.job.lock();
+        if job.0 != goal {
+            *job = (goal.to_owned(), String::new());
         }
     }
 
@@ -194,12 +204,34 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
+    /// Does one step. If its control is gone, the window that is there now is read and the step done with that.
     pub(crate) async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         look: impl Into<Look>, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
-        let started = Instant::now();
         let look = look.into();
+        let done = self.execute_once(tool, args, last_snap, cfg, look, cancel_hub.clone()).await;
+        let gone = done.as_ref().is_err_and(|e| {
+            let why = e.to_string();
+            [STALE, "click target not found", "toggle target not found", "select target not found", "Typing target missing"]
+                .iter().any(|start| why.starts_with(start))
+        });
+        let (true, Some(old)) = (gone, last_snap) else { return done };
+        if cancel_hub.as_ref().is_some_and(SteeringHub::is_cancelled) {
+            return done;
+        }
+        let Ok(now) = self.uia.snapshot_foreground(90).await else { return done };
+        match same_control_now(args, old, &now) {
+            Some(args) => self.execute_once(tool, &args, Some(&now), cfg, look, cancel_hub).await,
+            None => done,
+        }
+    }
+
+    async fn execute_once(
+        &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
+        look: Look, cancel_hub: Option<SteeringHub>,
+    ) -> Result<ExecutedAction> {
+        let started = Instant::now();
         let observe_after = look != Look::No;
         let mut proven = false;
         // Drawings and notes give a whole box, which they read themselves.
@@ -759,6 +791,18 @@ impl ToolExecutor {
                         "right" => WindowAction::Right,
                         _ => WindowAction::Focus,
                     };
+                    if let (WindowAction::Focus, Some(here)) = (&action, last_snap.map(|s| &s.window))
+                        && !title_q.is_empty() && here.process_name.eq_ignore_ascii_case(&target.process_name)
+                        && !is_web_browser_process(&here.process_name)
+                        && buadive_cursor::main_window(here.hwnd) != buadive_cursor::main_window(target.hwnd)
+                    {
+                        let mut job = self.job.lock();
+                        if !is_named(&target.title, &job.0) && job.1 != target.title {
+                            job.1.clone_from(&target.title);
+                            return Err(anyhow!("\"{}\" is another document than the one of this job, and the user did not name it. Nothing was switched. Go on in \"{}\". Ask for it again only if the job needs it",
+                                short_label(&target.title, 60), short_label(&here.title, 60)));
+                        }
+                    }
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
@@ -833,10 +877,17 @@ impl ToolExecutor {
                 summary = format!("Clicking \"{}\"", short_label(&target_label, 20));
 
                 // The page moved since it was read, as after scrolling. The same control is looked up again.
-                if let Some(node) = matched_node.filter(|n| !n.is_protected && !n.name.trim().is_empty())
-                    && let Ok(buadive_uia::TargetVerification::StaleTarget { .. }) =
-                        self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await
+                let mut checked = match matched_node.filter(|n| !n.is_protected) {
+                    Some(node) => Some(self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await),
+                    None => None,
+                };
+                // An app that shows a message of its own may not answer until that is closed. Every further
+                // question would take seconds too, so the mouse is used at once.
+                let silent = checked.as_ref().is_some_and(|c| c.as_ref().is_err_and(|e| e.to_string().contains("timed out")));
+                if let Some(node) = matched_node.filter(|n| !n.name.trim().is_empty())
+                    && let Some(Ok(buadive_uia::TargetVerification::StaleTarget { .. })) = &checked
                 {
+                    checked = None;
                     let query = self.uia.query_controls(window, vec![node.role.clone()], Some(node.name.clone()), 12);
                     let found = tokio::time::timeout(Duration::from_millis(900), query).await;
                     moved = only_one_named(found.ok().and_then(Result::ok).unwrap_or_default(), node);
@@ -849,10 +900,14 @@ impl ToolExecutor {
                         return Err(anyhow!("Blocked: '{}' is a protected password field", node.name));
                     }
                     Some(node) => {
-                        let center = match self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await {
+                        let now = match checked.take() {
+                            Some(now) => now,
+                            None => self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await,
+                        };
+                        let center = match now {
                             Ok(buadive_uia::TargetVerification::Matched { center }) => center,
                             Ok(buadive_uia::TargetVerification::StaleTarget { reason }) => {
-                                return Err(anyhow!("stale_target: {reason}; refresh controls before clicking"));
+                                return Err(anyhow!("{STALE}: {reason}; refresh controls before clicking"));
                             }
                             Ok(buadive_uia::TargetVerification::ProtectedField { name }) => {
                                 return Err(anyhow!("Blocked: '{name}' is a protected password field"));
@@ -890,8 +945,15 @@ impl ToolExecutor {
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
+                    // Only a real click puts the cursor into a box for every app. A button of a dialog that is
+                    // pressed without the mouse can leave the app unable to answer while the next dialog is open.
+                    let in_view = last_snap.is_none_or(|s| s.window.rect.contains_point(live_center.0, live_center.1));
+                    let mouse_is_better = !cfg.pointer_independent_mode && in_view
+                        && (matches!(node.role.as_str(), "edit" | "combo") || silent
+                            || node.role == "btn" && buadive_cursor::main_window(window) != window);
                     let prefer_hw_click = double
                         || right
+                        || mouse_is_better
                         || last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
                                 && !matches!(
@@ -899,7 +961,7 @@ impl ToolExecutor {
                                     "btn" | "link" | "tab" | "menu" | "chk" | "rad"
                                 )
                         });
-                    if prefer_hw_click && seen_near.is_none() {
+                    if prefer_hw_click && seen_near.is_none() && !silent {
                         let under = self.uia.controls_at(window, live_center).await.unwrap_or_default();
                         if let Some(other) = on_top(&under, node, live_center) {
                             return Err(anyhow!("\"{}\" is covered by \"{}\". Nothing was clicked. Close what is on top first",
@@ -933,6 +995,9 @@ impl ToolExecutor {
                         let (cx, cy) = live_center;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
+                        if silent {
+                            output += ". The app does not answer, so a message may be open in front of it. Take a screenshot before going on";
+                        }
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
                     ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
@@ -984,6 +1049,11 @@ impl ToolExecutor {
                     }
                     if !aborted_by_user {
                         if clear && node.role == "edit" && !press_enter {
+                            // Text can be put into a box while the cursor stays in another one. What comes next, such
+                            // as a format or a shortcut, would then go to that other box.
+                            if !cfg.pointer_independent_mode {
+                                self.cursor_into(window, node, (cx, cy)).await;
+                            }
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                             if value_set { crate::undo::typed(window, node, node.value.as_deref(), text); }
                         }
@@ -994,8 +1064,7 @@ impl ToolExecutor {
                             let _ = self.uia.focus(&node.id).await;
                             // Also dispatch an independent (zero-physical-mouse) click so Chromium/WhatsApp
                             // Lexical contenteditable boxes activate their caret cleanly!
-                            let _ = mouse_click(window, cx, cy, false, false);
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            self.cursor_into(window, node, (cx, cy)).await;
                         }
                     }
                 } else if id.is_some() || name.is_some() {
@@ -2485,6 +2554,20 @@ impl ToolExecutor {
         })
     }
 
+    /// Clicks the middle of a box, and once more if the cursor is somewhere else after that.
+    async fn cursor_into(&self, window: isize, node: &UiNode, (x, y): (i32, i32)) {
+        for _ in 0..2 {
+            if mouse_click(window, x, y, false, false).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Many apps do not tell where the cursor is. Then the click has to be enough.
+            if self.focused_box().await.is_none_or(|now| cursor_is_in(&now, node)) {
+                return;
+            }
+        }
+    }
+
     async fn focused_box(&self) -> Option<UiNode> {
         tokio::time::timeout(Duration::from_millis(300), self.uia.query_focused()).await.ok()?.ok()?
     }
@@ -3091,6 +3174,51 @@ fn typed_place(focused: &UiNode) -> String {
         }
         _ => String::new(),
     }
+}
+
+const STALE: &str = "stale_target";
+
+/// Whether the box that has the cursor is this one, a part of it, or something around it.
+fn cursor_is_in(now: &UiNode, node: &UiNode) -> bool {
+    let (x, y) = now.center();
+    let (cx, cy) = node.center();
+    now.rect.is_empty() || node.rect.contains_point(x, y) || now.rect.contains_point(cx, cy)
+}
+
+/// The same step for the window that is there now. `None` unless exactly one control there has the name.
+fn same_control_now(args: &Value, old: &UiSnapshot, now: &UiSnapshot) -> Option<Value> {
+    let name = args.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())?;
+    if !old.window.process_name.eq_ignore_ascii_case(&now.window.process_name) {
+        return None;
+    }
+    // "OK" in another window agrees to something else.
+    let other = old.window.title != now.window.title;
+    if other && (matches!(name.to_lowercase().as_str(), "ok" | "yes" | "continue" | "next" | "apply" | "accept" | "allow" | "agree" | "confirm")
+        || buadive_providers::is_consequential_step("click", &serde_json::json!({"name": name})))
+    {
+        return None;
+    }
+    let mut same = now.nodes.iter().filter(|n| {
+        n.is_interactive() && n.is_enabled && !n.is_protected && !n.rect.is_empty() && n.name.trim().eq_ignore_ascii_case(name)
+    });
+    let only = same.next().filter(|_| same.next().is_none())?;
+    let mut args = args.clone();
+    let map = args.as_object_mut()?;
+    for place in ["x", "y", "px", "number"] {
+        map.remove(place);
+    }
+    map.insert("id".into(), only.id.clone().into());
+    Some(args)
+}
+
+/// Whether the user spoke of this document: a word of its name that is not an ending or the name of the app.
+fn is_named(title: &str, goal: &str) -> bool {
+    let words = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 3)
+        .map(str::to_owned).collect::<Vec<_>>();
+    let file = title.split(" - ").next().unwrap_or(title);
+    let file = file.rsplit_once('.').map_or(file, |(name, _)| name);
+    let (file, goal) = (words(file), words(goal));
+    goal.is_empty() || file.is_empty() || file.iter().any(|w| goal.contains(w))
 }
 
 /// The control that `old` was, read again. With two of the same name nobody can tell which one was meant.
@@ -4820,6 +4948,43 @@ mod reaching_others {
     fn node(role: &str, name: &str, (left, top, right, bottom): (i32, i32, i32, i32)) -> UiNode {
         UiNode { role: role.into(), name: name.into(), is_enabled: true,
             rect: buadive_uia::Rect { left, top, right, bottom }, ..Default::default() }
+    }
+
+    #[test]
+    fn a_control_that_is_gone_is_found_again_in_the_window_that_is_there_now() {
+        let shot = |title: &str, process: &str, nodes: Vec<(&str, &str)>| {
+            let mut snap = UiSnapshot::default();
+            (snap.window.title, snap.window.process_name) = (title.into(), process.into());
+            snap.nodes = nodes.into_iter().map(|(id, name)| UiNode { id: id.into(), ..node("btn", name, (0, 0, 50, 20)) }).collect();
+            snap
+        };
+        let old = shot("Find", "app.exe", vec![("e20", "Cancel")]);
+        let again = |name: &str, now: &UiSnapshot| super::same_control_now(&serde_json::json!({"id": "e20", "name": name, "x": 5}), &old, now);
+        let now = shot("Style", "app.exe", vec![("e3", "OK"), ("e4", "Cancel"), ("e5", "Delete")]);
+        assert_eq!(again("cancel", &now), Some(serde_json::json!({"id": "e4", "name": "cancel"})));
+        assert_eq!(again("OK", &now), None, "it agrees to something else there");
+        assert_eq!(again("Delete", &now), None);
+        assert_eq!(again("Close", &now), None);
+        assert_eq!(again("Cancel", &shot("Find", "other.exe", vec![("e4", "Cancel")])), None);
+        assert_eq!(again("Cancel", &shot("Find", "app.exe", vec![("e4", "Cancel"), ("e9", "Cancel")])), None, "which one?");
+        assert!(again("OK", &shot("Find", "app.exe", vec![("e7", "OK")])).is_some());
+    }
+
+    #[test]
+    fn the_cursor_is_looked_for_in_the_box_itself() {
+        let find = node("combo", "Find what:", (100, 100, 400, 130));
+        assert!(super::cursor_is_in(&node("edit", "RichEdit Control", (102, 102, 380, 128)), &find));
+        assert!(super::cursor_is_in(&node("doc", "Page", (0, 0, 900, 900)), &find));
+        assert!(!super::cursor_is_in(&node("edit", "RichEdit Control", (102, 162, 380, 188)), &find));
+    }
+
+    #[test]
+    fn another_document_is_known_by_its_name() {
+        let goal = "Format my school report and save it as School report finished";
+        assert!(super::is_named("School report finished.docx - Word", goal));
+        assert!(!super::is_named("Holiday Notes.docx - Word", goal));
+        assert!(super::is_named("Holiday Notes.docx - Word", "copy the table from my holiday notes into the report"));
+        assert!(super::is_named("Document1 - Word", ""));
     }
 
     #[test]
