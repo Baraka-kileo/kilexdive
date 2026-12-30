@@ -77,6 +77,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [x] [52. Use what is already open](tasks/52-one-window-one-tab-and-large-windows.md) (M)
 - [ ] [53. The voice never stutters](tasks/53-the-voice-never-stutters.md) (M)
 - [ ] [54. Answers look and sit like Skydive's](tasks/54-answers-like-skydive.md) (M)
+- [ ] [55. The living answer](tasks/55-the-living-answer.md)
 
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
