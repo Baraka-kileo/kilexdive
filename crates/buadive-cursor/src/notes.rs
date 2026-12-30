@@ -43,6 +43,9 @@ const REACH: f32 = 520.;
 const MOST_STAY: Duration = Duration::from_secs(45);
 /// Marks go softly, in this time.
 const FADES: f32 = 150.;
+/// How long the tick on a step that was done stays before it fades.
+const PRAISE: Duration = Duration::from_millis(420);
+const GREEN: (u8, u8, u8) = (34, 160, 92);
 const CHECK: Duration = Duration::from_millis(200);
 /// While a page is scrolling.
 const CHASE: Duration = Duration::from_millis(30);
@@ -281,7 +284,12 @@ fn run(rx: mpsc::Receiver<Command>) {
                     match &guide {
                         Some(g) if g.look.dim => {}
                         Some(g) if g.look.numbers => leave(&mut leaving, shown.drain(..)),
-                        _ => leave(&mut leaving, shown.extract_if(.., |s| s.place == place && !s.layout.over)),
+                        // The user sees at once that it was right.
+                        Some(_) => for mut done in shown.extract_if(.., |s| s.place == place && !s.layout.over) {
+                            done.tick();
+                            leaving.push((done, Instant::now() + PRAISE));
+                        },
+                        None => leave(&mut leaving, shown.extract_if(.., |s| s.place == place && !s.layout.over)),
                     }
                     if let Some(g) = &guide { let _ = g.tell.send(Touch::On(place)); }
                     changed = true;
@@ -604,6 +612,32 @@ impl Layout {
         Some((left, top, pixmap))
     }
 
+    /// The mark once its step was done: green, with a tick on its corner.
+    fn draw_tick(&self) -> Option<(i32, i32, Pixmap)> {
+        let unit = self.unit;
+        let r = BADGE * unit / 2.;
+        let margin = (r + 4. * unit).ceil() as i32;
+        let (l, t, right, b) = self.target;
+        let mut pixmap = Pixmap::new((right - l + margin * 2).max(1) as u32, (b - t + margin * 2).max(1) as u32)?;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        let (x, y, w, h) = (margin as f32, margin as f32, (right - l) as f32, (b - t) as f32);
+        paint.set_color(Color::from_rgba8(GREEN.0, GREEN.1, GREEN.2, 255));
+        pixmap.stroke_path(&crate::annotate::rounded_rect(x, y, w, h, 8. * unit)?, &paint, &Stroke { width: 3. * unit, ..Stroke::default() }, Transform::identity(), None);
+        let (cx, cy) = (x + w, y);
+        for (color, r) in [((255, 255, 255), r), (GREEN, r - 1.5 * unit)] {
+            paint.set_color(Color::from_rgba8(color.0, color.1, color.2, 255));
+            pixmap.fill_path(&PathBuilder::from_circle(cx, cy, r)?, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        let mut sign = PathBuilder::new();
+        sign.move_to(cx - r * 0.38, cy + r * 0.02);
+        sign.line_to(cx - r * 0.1, cy + r * 0.3);
+        sign.line_to(cx + r * 0.4, cy - r * 0.28);
+        paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+        let stroke = Stroke { width: 2.2 * unit, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        pixmap.stroke_path(&sign.finish()?, &paint, &stroke, Transform::identity(), None);
+        Some((l - margin, t - margin, pixmap))
+    }
+
     /// The note `time` milliseconds after it started, with the position of its top left corner.
     fn draw(&self, time: f32) -> Option<(i32, i32, Pixmap)> {
         if self.over {
@@ -796,6 +830,11 @@ impl Shown {
         let mut mark = Self { panel, layout, look, picture, visible: false, written: true, ..*self };
         mark.present();
         Some(mark)
+    }
+
+    fn tick(&mut self) {
+        self.picture = self.layout.draw_tick();
+        self.present();
     }
 
     /// One step of going away. False when it is gone.
@@ -1144,6 +1183,18 @@ mod tests {
         if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
             page.save_png(std::path::Path::new(&dir).join(name)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_step_that_was_done_gets_a_tick() {
+        let (mut page, items) = page();
+        let screen = screen(&page);
+        let layout = Layout::new(&Note { target: items[0], text: "Click Insert".into(), over: false }, None, &screen, &[]).unwrap();
+        let (x, y, tick) = layout.draw_tick().unwrap();
+        assert!(tick.pixels().iter().filter(|p| p.green() > 120 && p.red() < 80 && p.alpha() == 255).count() > 100);
+        assert!(x < items[0].0 && y < items[0].1);
+        put(&mut page, (x, y, tick));
+        save(&page, "lesson-tick.png");
     }
 
     fn put(page: &mut Pixmap, (x, y, part): (i32, i32, Pixmap)) {

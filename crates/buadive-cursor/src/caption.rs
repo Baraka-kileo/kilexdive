@@ -17,6 +17,7 @@ use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPain
 
 mod compose;
 mod glass;
+mod picture;
 
 const TITLE: &str = "BUA Dive Answer";
 const SIZE: f32 = 16.;
@@ -57,7 +58,7 @@ const TOP: f32 = 118.;
 const ROOM: usize = 6;
 pub(crate) const WHITE: (u8, u8, u8) = (248, 250, 250);
 const ENTER: f32 = 0.2;
-const LEAVE: f32 = 0.14;
+const LEAVE: f32 = 0.32;
 /// How far the card rises while it appears.
 const RISE: f32 = 9.;
 /// Time between words that are still arriving, and for one word to appear.
@@ -85,9 +86,32 @@ pub(crate) fn words(text: &str) -> u64 {
     (text.split_whitespace().count() + text.chars().filter(unspaced).count() / 2) as u64
 }
 
-/// Long enough for a slow reader, about 150 words a minute, including the time to notice it.
+/// Time to notice it and to read it once, about 200 words a minute, and more for a picture. Pointing at the
+/// card stops the clock, and "show that again" brings it back, so it need not wait for the slowest reader.
 pub fn reading_time(text: &str) -> Duration {
-    Duration::from_millis((5000 + 400 * words(text)).clamp(8000, 90_000))
+    let (said, pictures) = picture::outside(text);
+    let drawn = words(text).saturating_sub(words(&said)).min(40);
+    Duration::from_millis((2500 + 300 * words(&said) + 7000 * pictures as u64 + 100 * drawn).clamp(4500, 60_000))
+}
+
+/// The answer that was shown last, to bring it back. It is only kept while the app runs.
+static LAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+/// Shows the last answer once more. False if there was none.
+pub fn show_again() -> bool {
+    let Some(text) = LAST.lock().clone() else { return false };
+    show_caption(&text, reading_time(&text));
+    true
+}
+
+static WAITS: AtomicBool = AtomicBool::new(false);
+/// The longest an answer waits for somebody who is not there.
+const AWAY: Duration = Duration::from_secs(600);
+
+/// The next answer ends a long job, so nobody may be looking. Its clock starts with the first move of the
+/// mouse or key.
+pub fn answer_waits(on: bool) {
+    WAITS.store(on, Ordering::Relaxed);
 }
 
 static ALOUD: AtomicBool = AtomicBool::new(false);
@@ -164,6 +188,7 @@ pub fn clear_caption() {
 }
 
 fn send(message: Message) {
+    if let Message::Whole(text, ..) = &message { *LAST.lock() = Some(text.clone()); }
     static CAPTION: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
     let tx = CAPTION.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
@@ -255,6 +280,8 @@ pub(crate) struct Line {
     tall: f32,
     /// The last word stands at the right edge.
     row: bool,
+    /// A picture instead of words. Its one empty word stands at its right edge.
+    art: Option<std::sync::Arc<picture::Picture>>,
 }
 
 impl Line {
@@ -325,8 +352,8 @@ impl Ink {
         let total = self.total();
         while self.starts.len() < total {
             let waiting = (total - self.starts.len()) as f32;
-            let big = self.starts.len().checked_sub(1).and_then(|i| self.lines.iter().flat_map(|l| &l.words).nth(i)).is_some_and(Word::is_big);
-            let next = self.starts.last().map_or(now, |last| last + PACE / (1. + waiting / 14.) + if big { AFTER_BIG } else { 0. });
+            let more = self.starts.len().checked_sub(1).map_or(0., |i| self.wait_after(i));
+            let next = self.starts.last().map_or(now, |last| last + PACE / (1. + waiting / 14.) + more);
             if next > now {
                 break;
             }
@@ -338,6 +365,18 @@ impl Ink {
     /// Everything that is still missing appears together, at this time.
     pub(crate) fn start_all(&mut self, now: f32) {
         self.starts.resize(self.total(), now);
+    }
+
+    /// How long what comes after this word waits.
+    fn wait_after(&self, index: usize) -> f32 {
+        let mut left = index;
+        for line in &self.lines {
+            if left < line.words.len() {
+                return line.art.as_ref().map_or(if line.words[left].is_big() { AFTER_BIG } else { 0. }, |art| art.time());
+            }
+            left -= line.words.len();
+        }
+        0.
     }
 
     fn busy(&self) -> bool {
@@ -360,8 +399,21 @@ impl Ink {
     pub(crate) fn draw(&mut self, to: &mut Pixmap, x: f32, y: f32, bottom: f32, now: f32) {
         let mut arriving = Vec::new();
         let mut marks = Vec::new();
+        let mut arts = Vec::new();
         let mut index = 0;
         for line in &self.lines {
+            if let Some(art) = &line.art {
+                if index >= self.settled && let Some(start) = self.starts.get(index) {
+                    if now - start >= art.time() && index == self.settled {
+                        art.draw(&mut self.page, (0., line.top * self.scale), self.scale, f32::MAX, self.color);
+                        self.settled += 1;
+                    } else {
+                        arts.push((art, line.top, now - start));
+                    }
+                }
+                index += 1;
+                continue;
+            }
             for (place, word) in line.words.iter().enumerate() {
                 let part = self.starts.get(index).map_or(0., |start| ((now - start) / word.takes()).clamp(0., 1.));
                 if place == 0 && part > 0. && let Some(mark) = &line.mark {
@@ -437,11 +489,22 @@ impl Ink {
             let paint = PixmapPaint { opacity: part, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
             to.draw_pixmap(x as i32 + wx - 2, y as i32 + wy - base, one.as_ref(), &paint, Transform::from_translate(0., lift), None);
         }
+        let mut drawing = None;
+        for (art, top, at) in arts {
+            // A little room around it, for the ends of its lines.
+            let edge = 6. * self.scale;
+            let high = ((art.tall * self.scale).min(bottom - y - top * self.scale) + edge * 2.).max(1.);
+            let Some(mut one) = Pixmap::new(((art.width * self.scale) + edge * 2.) as u32 + 1, high as u32) else { continue };
+            if let Some(pen) = art.draw(&mut one, (edge, edge), self.scale, at, self.color) { drawing = Some((pen.0, pen.1 + top)); }
+            to.draw_pixmap((x - edge) as i32, (y + top * self.scale - edge) as i32, one.as_ref(), &whole, Transform::identity(), None);
+        }
         if self.busy() || self.writing {
             let (top, tall, end) = self.reach();
             let aim = (end + PEN.1, top + tall * 0.5);
             // It glides from word to word.
             let pen = self.pen.map_or(aim, |(px, py)| (px + (aim.0 - px) * 0.45, py + (aim.1 - py) * 0.45));
+            // In a picture it is where the line grows.
+            let pen = drawing.unwrap_or(pen);
             self.pen = Some(pen);
             let at = (x + pen.0 * self.scale, y + pen.1 * self.scale);
             let mut paint = Paint { anti_alias: true, ..Paint::default() };
@@ -588,6 +651,43 @@ struct Shown {
     /// How long it could be read, and how long the pointer rested on it.
     read: Duration,
     rested: Duration,
+    /// Where it flies to when it goes: the notch.
+    home: (i32, i32),
+    /// Nobody was there yet since it came.
+    waits: bool,
+    work: Work,
+}
+
+/// Notices that the user went on with something else, without looking at what they press.
+#[derive(Default)]
+struct Work {
+    /// The window in use, the pointer, and the time of the last input, at the last look.
+    front: Option<isize>,
+    pointer: Option<(i32, i32)>,
+    last: Option<Instant>,
+    /// Keys or turns of the wheel close together.
+    count: usize,
+}
+
+/// This many of them are work, fewer may be a slip.
+const WORKS: usize = 4;
+
+impl Work {
+    /// `idle` is the time since the last input of any kind.
+    fn begun(&mut self, now: Instant, idle: Duration, pointer: Option<(i32, i32)>, front: Option<isize>, command: bool) -> bool {
+        let at = now.checked_sub(idle);
+        let other = self.front.is_some() && front.is_some() && self.front != front && idle < Duration::from_secs(1);
+        if let (Some(at), Some(before)) = (at, self.last) {
+            let gap = at.saturating_duration_since(before);
+            if gap > Duration::from_secs(2) { self.count = 0; }
+            // A moved pointer is not work yet. Ctrl, Alt and the Windows key may be a call for us.
+            if gap > Duration::from_millis(30) && pointer == self.pointer && !command { self.count += 1; }
+        }
+        if at.is_some() { self.last = at; }
+        self.pointer = pointer;
+        if !other { self.front = front.or(self.front); }
+        other || self.count >= WORKS
+    }
 }
 
 impl Shown {
@@ -618,7 +718,8 @@ impl Shown {
             ticked: now, came: now, going: false, covering, aside: Aside::default(),
             glass: Glass::behind((x, y, x + size.0, y + size.1)), looked: now, changed: false, body: None,
             open: if stay.is_some() { height } else { LINE + PAD.1 * 2. }, landing: None, drawn: -1,
-            read: Duration::ZERO, rested: Duration::ZERO,
+            read: Duration::ZERO, rested: Duration::ZERO, home: ((left + right) / 2, top + (24. * unit) as i32),
+            waits: stay.is_some() && WAITS.swap(false, Ordering::Relaxed), work: Work::default(),
         })
     }
 
@@ -643,12 +744,22 @@ impl Shown {
         if let Some(end) = self.end {
             let stay = self.stay.unwrap_or_default();
             let aloud = last && is_read_aloud();
+            let idle = crate::hands::idle();
+            let shown = self.landing.map_or(Duration::ZERO, |at| at.elapsed());
+            // The words of a long job wait until somebody is there to read them.
+            self.waits &= shown < AWAY && idle + Duration::from_millis(200) >= shown;
+            if self.waits {
+                self.end = Some(end + passed);
+                return;
+            }
             self.read += passed;
             // A pointer that was only left there does not keep it for ever.
             let resting = inside && self.rested < stay;
             if resting { self.rested += passed; }
             // Whoever works on after having had time to read it is done with it.
-            if last && down && !aloud && self.read * 2 >= stay && !crate::input::is_synthetic_pointer_active() {
+            let front = crate::input::foreground_window_rect().map(|w| w.0);
+            let works = self.work.begun(now, idle, crate::input::cursor_pos(), front, crate::hands::holds_command());
+            if last && (down || works) && !inside && !aloud && self.read * 3 >= stay && !crate::input::is_synthetic_pointer_active() {
                 self.go();
                 return;
             }
@@ -684,6 +795,7 @@ impl Shown {
         self.ink.set(compose(text, WIDTH, self.limit, false));
         self.ink.writing = stay.is_none();
         (self.stay, self.end, self.landing) = (stay, None, None);
+        if stay.is_some() { self.waits = WAITS.swap(false, Ordering::Relaxed); }
     }
 
     /// How much of its time is left, from 0 to 1.
@@ -765,9 +877,28 @@ impl Shown {
         let (x, y, r, b) = self.rect();
         *AREA.lock() = Some((x, y, r, b));
         let edge = (SHADOW * self.unit) as i32;
+        if go < 1. {
+            // It flies into the notch, so that everybody knows where it went.
+            let (k, at, opacity) = flight(1. - go, ((x + r) / 2, (y + b) / 2), self.home);
+            let (w, h) = (pixmap.width() as f32 * k, pixmap.height() as f32 * k);
+            if let Some(mut small) = Pixmap::new(w.ceil().max(1.) as u32, h.ceil().max(1.) as u32) {
+                let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+                small.draw_pixmap(0, 0, pixmap.as_ref(), &paint, Transform::from_scale(k, k), None);
+                let half = ((self.width + SHADOW * 2.) * self.unit * k * 0.5, (self.open + SHADOW * 2.) * self.unit * k * 0.5);
+                panel.present_scaled(at.0 - half.0 as i32, at.1 - half.1 as i32, &small, scale / self.grow, opacity.clamp(0.02, 1.));
+            }
+            return;
+        }
         let shift = ((1. - come) * RISE * self.unit) as i32;
         panel.present_scaled(x - edge, y - edge + shift, &pixmap, scale / self.grow, (come * go).clamp(0.02, 1.));
     }
+}
+
+/// How large a leaving card is, where its middle is, and how clear. `part` goes from 0 to 1.
+fn flight(part: f32, from: (i32, i32), home: (i32, i32)) -> (f32, (i32, i32), f32) {
+    let t = part * part;
+    let way = |a: i32, b: i32| a + ((b - a) as f32 * t) as i32;
+    (1. - 0.93 * t, (way(from.0, home.0), way(from.1, home.1)), 1. - part.powi(4))
 }
 
 /// Top and bottom of each item of a list, or of everything if there is no list.
@@ -804,7 +935,7 @@ fn lines_in(height: f32) -> usize {
 
 /// Splits an answer that is too long for one card, between its paragraphs.
 fn pages(text: &str, limit: usize) -> Vec<String> {
-    if layout(text, WIDTH, usize::MAX).len() <= limit {
+    if picture::any(text) || layout(text, WIDTH, usize::MAX).len() <= limit {
         return vec![text.to_owned()];
     }
     // One line says which part this is.
@@ -886,7 +1017,7 @@ fn continues(old: &[Line], new: &[Line]) -> bool {
     let Some((last, before)) = old.split_last() else { return true };
     new.len() >= old.len() && new[..before.len()] == *before && {
         let now = &new[before.len()];
-        now.top == last.top && now.mark == last.mark && now.words.starts_with(&last.words)
+        now.top == last.top && now.mark == last.mark && now.art == last.art && now.words.starts_with(&last.words)
     }
 }
 
@@ -911,7 +1042,7 @@ fn run(rx: mpsc::Receiver<Message>) {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => {
                 rest.clear();
-                let whole_words = text.rfind(char::is_whitespace).map(|end| layout_start(&text[..end]));
+                let whole_words = text.rfind(char::is_whitespace).map(|end| layout_start(picture::settled(&text[..end])));
                 (whole_words.filter(|words| form_is_known(words)), None)
             }
             Ok(Message::Whole(text, stay, near)) => {
@@ -1035,7 +1166,7 @@ impl Cross {
 /// The first part of an answer that is still arriving.
 fn layout_start(text: &str) -> String {
     let limit = room().2;
-    if layout(text, WIDTH, usize::MAX).len() <= limit {
+    if picture::any(text) || layout(text, WIDTH, usize::MAX).len() <= limit {
         return text.to_owned();
     }
     let first = pages(text, limit).swap_remove(0);
@@ -1104,7 +1235,7 @@ fn layout_in(text: &str, width: f32, limit: usize, size: f32, soft: bool) -> Vec
         }
         listed = mark.is_some();
         let indent = if listed { INDENT } else { 0. };
-        let mut line = Line { words: Vec::new(), mark, top, tall: LINE, row: false };
+        let mut line = Line { words: Vec::new(), mark, top, tall: LINE, row: false, art: None };
         let mut bold = title;
         for raw in words.split_whitespace() {
             // Bold may start or end inside a word, such as before a comma. The whole word is bold then.
@@ -1125,7 +1256,7 @@ fn layout_in(text: &str, width: f32, limit: usize, size: f32, soft: bool) -> Vec
                 if word.x + word.width() > width + 0.1 {
                     word.x = indent;
                     top += LINE;
-                    let next = Line { words: Vec::new(), mark: None, top, tall: LINE, row: false };
+                    let next = Line { words: Vec::new(), mark: None, top, tall: LINE, row: false, art: None };
                     lines.push(std::mem::replace(&mut line, next));
                     if lines.len() >= limit {
                         cut = true;
@@ -1287,15 +1418,43 @@ mod tests {
         assert_eq!(long.len(), MAX_LINES);
         assert!(long.last().unwrap().right() <= WIDTH + 0.1 && plain(&long).last().unwrap().ends_with('…'));
         assert!(wrap("  ", WIDTH).is_empty());
-        assert!(reading_time("42") >= Duration::from_secs(8));
+        assert!(reading_time("42") >= Duration::from_secs(4) && reading_time("42") < Duration::from_secs(6));
     }
 
     #[test]
     fn there_is_time_to_read_a_long_answer() {
         let long = "word ".repeat(100);
-        assert!(reading_time(&long) >= Duration::from_secs(40), "150 words a minute");
-        assert!(reading_time(&"字".repeat(100)) >= Duration::from_secs(20), "writing without spaces");
-        assert!(reading_time(&long.repeat(20)) <= Duration::from_secs(90));
+        assert!(reading_time(&long) >= Duration::from_secs(30), "200 words a minute");
+        assert!(reading_time(&"字".repeat(100)) >= Duration::from_secs(15), "writing without spaces");
+        assert!(reading_time(&long.repeat(20)) <= Duration::from_secs(60));
+        let graph = reading_time("**Sales grew**\n~~~line\nJan: 1\nFeb: 2\n~~~");
+        assert!(graph > Duration::from_secs(9) && graph < Duration::from_secs(14), "{graph:?}");
+    }
+
+    #[test]
+    fn work_on_something_else_is_noticed_and_a_slip_is_not() {
+        let start = Instant::now() + Duration::from_secs(60);
+        let look = |work: &mut Work, ms: u64, idle: u64, at: i32, front: isize, command: bool|
+            work.begun(start + Duration::from_millis(ms), Duration::from_millis(idle), Some((at, 0)), Some(front), command);
+        // Reading: nothing is touched.
+        let mut work = Work::default();
+        assert!((0..40).all(|i| !look(&mut work, i * 50, 5000 + i * 50, 0, 1, false)));
+        // Only the pointer moves.
+        assert!((40..80).all(|i| !look(&mut work, i * 50, 0, i as i32, 1, false)));
+        // Typing.
+        assert!((80..90).any(|i| look(&mut work, i * 50, 0, 79, 1, false)));
+        let mut called = Work::default();
+        assert!((0..40).all(|i| !look(&mut called, i * 50, 0, 0, 1, true)), "a shortcut may be for us");
+        assert!(look(&mut called, 2100, 100, 0, 2, false), "another window");
+        let mut own = Work::default();
+        assert!(!look(&mut own, 0, 9000, 0, 1, false) && !look(&mut own, 50, 9050, 0, 2, false), "a window that came by itself");
+    }
+
+    #[test]
+    fn a_card_that_goes_ends_small_in_the_notch() {
+        assert_eq!(flight(0., (900, 500), (500, 20)), (1., (900, 500), 1.));
+        let (size, at, clear) = flight(1., (900, 500), (500, 20));
+        assert!(size < 0.1 && at == (500, 20) && clear < 0.01);
     }
 
     #[test]
@@ -1386,18 +1545,19 @@ mod tests {
     #[test]
     fn pictures_of_answers() {
         let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") else { return };
-        let texts = [("fact", "Petrol in Dar es Salaam: TZS 3,608 per litre.\nHighest price allowed since 2 December.\nDown TZS 475 from November."),
+        let mut texts = vec![("fact", "Petrol in Dar es Salaam: TZS 3,608 per litre.\nHighest price allowed since 2 December.\nDown TZS 475 from November."),
             ("rows", "Petrol: TZS 3,608\nDiesel: TZS 3,420\nKerosene: TZS 3,510\nPer litre, since 2 December"),
             ("steps", "**Rain comes from water vapour cooling.**\n1. The sun warms seas and lakes.\n2. Water rises as vapour.\n3. It cools into clouds.\n4. Heavy drops fall as rain."),
             ("plain", "The Create button is in the left sidebar, just below New session.")];
+        texts.extend(picture::tests::SAMPLES);
         for (name, text) in texts {
             for (stage, dark) in [("dark", true), ("light", false), ("writing", true), ("flying", true), ("cross", false)] {
                 let scale = 2.;
-                let (wide, high) = (900usize, 460usize);
+                let (wide, high) = (900usize, 760usize);
                 let mut page = Pixmap::new(wide as u32, high as u32).unwrap();
                 page.fill(if dark { Color::from_rgba8(27, 27, 28, 255) } else { Color::from_rgba8(251, 251, 252, 255) });
                 let grey = if dark { (150, 150, 156) } else { (80, 84, 92) };
-                for row in 0..11 {
+                for row in 0..18 {
                     draw_text_at(&mut page, inter(false).unwrap(), "Text of the page that is behind the answer and goes on for longer", 28., 8., 34 + row * 42, grey, 1.);
                 }
                 let mut ink = Ink::new(scale).unwrap();
@@ -1410,7 +1570,8 @@ mod tests {
                     .flat_map(|(x, y)| { let p = page.pixel((at.0 + edge + x) as u32, (at.1 + edge + y) as u32).unwrap(); [p.blue(), p.green(), p.red(), 255] }).collect();
                 let glass = Glass::of(&behind, cw, ch);
                 ink.on(glass.as_ref().is_some_and(|g| g.light));
-                let now = if stage == "writing" { for step in 0..=45 { ink.advance(step as f32 / 100.); } 0.45 } else { ink.start_all(-9.); 0. };
+                let half = if picture::any(text) { 90 } else { 45 };
+                let now = if stage == "writing" { for step in 0..=half { ink.advance(step as f32 / 100.); } half as f32 / 100. } else { ink.start_all(-9.); 0. };
                 let mut picture = Pixmap::new(1, 1).unwrap();
                 for _ in 0..9 {
                     picture = glass::draw(glass.as_ref(), w, h, scale).unwrap();

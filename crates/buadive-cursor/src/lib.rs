@@ -35,7 +35,7 @@ pub use bubble::{
     bubble_answer, bubble_area, bubble_open, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
     show_guarded_bubble, Bubble, Near,
 };
-pub use caption::{answer_closed, clear_caption, read_aloud, reading_time, show_caption, stream_caption};
+pub use caption::{answer_closed, answer_waits, clear_caption, read_aloud, reading_time, show_again, show_caption, stream_caption};
 pub use clipboard::{
     clipboard_count, clipboard_give_back, clipboard_keep, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,

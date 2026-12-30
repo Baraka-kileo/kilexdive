@@ -2257,7 +2257,7 @@ impl AgentHarness {
             if needs_session {
                 told_guides.clear();
             }
-            turn_prompt.push_str(&crate::prompt::guides(&format!("{}  {window}", input.text), &mut told_guides));
+            turn_prompt.push_str(&crate::prompt::guides(&input.text, window, cfg.shows_answers_on_screen(), &mut told_guides));
             if input.text.to_lowercase().contains("krillion")
                 || last_snap.as_ref().is_some_and(|s| s.window.title.to_lowercase().contains("krillion"))
             {

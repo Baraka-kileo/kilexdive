@@ -1,6 +1,6 @@
 //! Puts every reply in one place: a question or a result with "Undo" in a bubble, an answer as plain words
 //! on an empty part of the screen, and "Opened YouTube" only in the notch. An answer stays until it was
-//! read or the next one is there; a new request alone does not take it away.
+//! read, the next one is there, or the app begins to do something that has nothing to do with it.
 use super::*;
 use buadive_cursor::{bubble_answer, bubble_open, fits_bubble, hide_bubble, show_bubble, Bubble, Near};
 
@@ -25,6 +25,28 @@ pub(super) struct Answers {
     aloud: bool,
     /// Changes with every "Stop".
     epoch: u64,
+    /// The answer on the screen, with what was asked, and when it came.
+    card: Option<(String, String, Instant)>,
+    /// What is asked for now, and since when.
+    asked: Option<(String, Instant)>,
+}
+
+/// After a job this long the user may be somewhere else.
+const LONG_JOB: Duration = Duration::from_secs(45);
+
+/// Whether a request goes on about the answer on the screen. Only clear signs count.
+fn related(asked: &str, answer: &str) -> bool {
+    const USUAL: &[&str] = &["open", "show", "this", "that", "with", "what", "your", "have", "from", "please", "about", "there", "search", "tell", "find",
+        "play", "want", "some", "then", "them", "they", "will", "would", "could", "make", "take", "need", "here", "when", "where", "which"];
+    let asked = asked.to_lowercase();
+    if ["and ", "what about", "how about", "why", "explain", "again", "that again", "na ", "vipi kuhusu", "kwa nini"].iter().any(|start| asked.starts_with(start)) || asked.contains(" again") {
+        return true;
+    }
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 4 && !USUAL.contains(w)).map(Into::into).collect()
+    };
+    let answer = words(answer);
+    words(&asked).iter().any(|w| answer.contains(w))
 }
 
 impl Answers {
@@ -39,6 +61,20 @@ impl Answers {
         if speaking != self.aloud {
             self.aloud = speaking;
             buadive_cursor::read_aloud(speaking);
+        }
+    }
+
+    /// The answer goes once the app does something for another request. Until then a stray word may have
+    /// been heard, and the answer can still be read.
+    fn make_way(&mut self, live: &LiveStatus) {
+        if live.running && self.asked.as_ref().is_none_or(|a| a.0 != live.goal) {
+            self.asked = Some((live.goal.clone(), Instant::now()));
+        }
+        let Some((goal, answer, since)) = &self.card else { return };
+        let acts = live.action_flash.as_ref().is_some_and(|flash| flash.1 > *since);
+        if acts && live.goal != *goal && !related(&live.goal, answer) {
+            buadive_cursor::clear_caption();
+            self.card = None;
         }
     }
 
@@ -97,6 +133,7 @@ pub(super) fn update(st: &mut NotchWindowState) {
         buadive_cursor::clear_caption();
     }
     st.answers.follow_voice();
+    st.answers.make_way(&live);
     let on = st.shared.config.read().shows_answers_on_screen();
     let now = &mut st.answers;
     let draft = live.draft_text.trim();
@@ -150,6 +187,8 @@ pub(super) fn update(st: &mut NotchWindowState) {
         }
         with_buttons(if short { text } else { "Done." }.to_owned(), near, vec!["Undo".into()], Some(UNDO_TIME))
     } else if on && belongs_on_screen(&live) {
+        buadive_cursor::answer_waits(now.asked.as_ref().is_some_and(|a| a.0 == live.goal && a.1.elapsed() >= LONG_JOB));
+        now.card = Some((live.goal.clone(), format!("{} {text}", live.goal), Instant::now()));
         buadive_cursor::show_answer(text, near);
         None
     } else {
@@ -205,6 +244,17 @@ mod tests {
         assert!(before.unwrap().ends_with("before noon."));
         let one = "and ".repeat(100) + "?";
         assert_eq!(split_question(&one), (None, one.as_str()));
+    }
+
+    #[test]
+    fn an_answer_makes_way_for_other_work_but_not_for_a_question_about_it() {
+        let answer = "What is the petrol price today? Petrol in Dar es Salaam: TZS 3,608 per litre.";
+        for about in ["And diesel?", "why did it go up", "compare petrol with last month", "show that again", "what about Arusha"] {
+            assert!(related(about, answer), "{about}");
+        }
+        for other in ["Open my email", "play some music on YouTube", "make this window smaller", "fungua YouTube"] {
+            assert!(!related(other, answer), "{other}");
+        }
     }
 
     #[test]

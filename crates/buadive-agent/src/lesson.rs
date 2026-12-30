@@ -21,6 +21,8 @@ const MOST_STEPS: usize = 8;
 /// The most things that are marked together.
 const MOST_MARKS: usize = buadive_cursor::MAX_NOTES;
 const MOST_WORDS: usize = 24;
+/// Who does nothing for this long may be stuck, and is offered help once.
+const STUCK: Duration = Duration::from_secs(14);
 /// After this long without the user, the lesson ends by itself.
 const LEFT_ALONE: Duration = Duration::from_secs(300);
 /// Numbers to choose from do not wait as long.
@@ -188,6 +190,8 @@ pub(crate) enum Event {
     Said(Word),
     /// The words were read, or read aloud.
     Told,
+    /// Nothing happened for a while.
+    Stuck,
 }
 
 /// What to do about it.
@@ -258,6 +262,8 @@ impl Course {
                 self.misses += 1;
                 match self.misses { 1 => Do::Hint, 2 => Do::Offer, _ => Do::Nothing }
             }
+            // It was not offered yet, so "yes" means it from now on.
+            (Way::Lesson, Stuck) if self.misses < 2 => { self.misses = 2; Do::Offer }
             (Way::Lesson, Said(Word::ClickIt)) => Do::Press,
             (Way::Lesson, Said(Word::Yes)) if self.misses >= 2 => Do::Press,
             (Way::Parts, Touched(Touch::On(_))) if self.held => self.onward(true),
@@ -280,6 +286,8 @@ struct Stop {
     /// How it is found again. Empty for a place in a picture.
     name: String,
     say: String,
+    /// What the step is good for. It is spoken after the mark is there, or written if there is no voice.
+    why: String,
     /// Where it was when the plan was made.
     place: Option<Edges>,
     /// Typing is part of this step.
@@ -301,18 +309,22 @@ fn stops(args: &Value, way: Way, snap: Option<&UiSnapshot>, on_screen: impl Fn(&
     let mut out = Vec::new();
     for item in items {
         let say = first_text(item, &["say", "label", "text"]).unwrap_or_default();
-        let mut short: Vec<&str> = say.split_whitespace().take(MOST_WORDS).collect();
-        if say.split_whitespace().count() > MOST_WORDS { short.push("…"); }
-        let say = short.join(" ");
+        let shorten = |text: &str| {
+            let mut short: Vec<&str> = text.split_whitespace().take(MOST_WORDS).collect();
+            if text.split_whitespace().count() > MOST_WORDS { short.push("…"); }
+            short.join(" ")
+        };
+        let say = shorten(say);
+        let why = if way == Way::Lesson { shorten(first_text(item, &["why"]).unwrap_or_default()) } else { String::new() };
         let at = first_text(item, &["at", "id", "name"]).unwrap_or_default();
         let node = note_target(item, snap);
         let px = item.get("px").filter(|v| v.is_array());
         let stop = match (node, px) {
-            (Some(node), _) => Stop { name: node.name.trim().into(), say, place: Some(edges(&node.rect)), writes: node.role == "edit" },
-            (None, Some(px)) => Stop { name: String::new(), say, place: Some(on_screen(px)?), writes: false },
+            (Some(node), _) => Stop { name: node.name.trim().into(), say, why, place: Some(edges(&node.rect)), writes: node.role == "edit" },
+            (None, Some(px)) => Stop { name: String::new(), say, why, place: Some(on_screen(px)?), writes: false },
             // Only a lesson leads to things that are not there yet.
             (None, None) if way == Way::Lesson && !at.is_empty() && !is_id(at) =>
-                Stop { name: at.into(), say, place: None, writes: false },
+                Stop { name: at.into(), say, why, place: None, writes: false },
             (None, None) if way == Way::Choose || way == Way::Best && !out.is_empty() => continue,
             _ => return Err(anyhow!("'{at}' is not on the screen. Use an id from the current list, an exact name, or px.")),
         };
@@ -474,6 +486,25 @@ fn out_of_sight(place: Edges, window: &Rect) -> Option<&'static str> {
     if window.is_empty() { None } else if y > window.bottom { Some("down") } else if y < window.top { Some("up") } else { None }
 }
 
+impl Stop {
+    fn aloud(&self) -> String {
+        together(&self.say, &self.why)
+    }
+
+    /// What stands beside the mark. With a voice only what to do, so that little is covered.
+    fn written(&self, aloud: bool) -> String {
+        let both = together(&self.say, &self.why);
+        let fits = both.split_whitespace().count() <= buadive_cursor::MAX_NOTE_WORDS;
+        if aloud || !fits { self.say.clone() } else { both }
+    }
+}
+
+fn together(say: &str, why: &str) -> String {
+    if why.is_empty() { return say.into() }
+    let end = if say.is_empty() || say.ends_with(['.', '!', '?', '…']) { "" } else { "." };
+    format!("{say}{end} {why}").trim().into()
+}
+
 impl ToolExecutor {
     /// Runs a whole lesson, or the choice, story or winner. Dropping this future takes everything away.
     pub(crate) async fn teach(
@@ -575,7 +606,7 @@ impl ToolExecutor {
                 },
             };
             let known = learned.as_ref().is_some_and(|l| l.knows(&app(&shown), &stop.name)) && !std::mem::take(&mut full);
-            let text = if known || way == Way::Best { "" } else { stop.say.as_str() };
+            let text = if known || way == Way::Best { String::new() } else { stop.written(aloud) };
             // An explained part comes with its words, and the next one waits right behind it.
             let mut spoken = None;
             if way != Way::Lesson && aloud && !stop.say.is_empty() {
@@ -589,7 +620,7 @@ impl ToolExecutor {
             stage.quiet();
             let writes = stop.writes || shown.as_ref().and_then(|s| named(s, &stop.name)).is_some_and(|n| n.role == "edit");
             let look = Guiding { dim: way != Way::Lesson, numbers: false, lively };
-            touches = show_guide(vec![Note { target, text: text.into(), over: false }], look)?;
+            touches = show_guide(vec![Note { target, text, over: false }], look)?;
             let count = stop.say.split_whitespace().count();
             match way {
                 Way::Lesson if stops.len() == 1 => notch_line(live, "Your turn"),
@@ -606,7 +637,7 @@ impl ToolExecutor {
                 voice.hush();
                 if !known && !stop.say.is_empty() {
                     stage.spoke = true;
-                    spoken = Some((voice.add(i, &stop.say), None));
+                    spoken = Some((voice.add(i, &stop.aloud()), None));
                 }
             }
             let extra = if way == Way::Best { 8 } else { 0 };
@@ -620,6 +651,9 @@ impl ToolExecutor {
             let only_seen = way == Way::Lesson && !stop.name.is_empty() && is_theirs(&stop.name, cfg);
             let mut has_told = way == Way::Lesson && !only_seen;
             let end = tokio::time::Instant::now() + LEFT_ALONE;
+            // Listening is not being stuck, and neither is typing.
+            let help = tokio::time::Instant::now() + STUCK + pace(if aloud { stop.aloud().split_whitespace().count() } else { 0 });
+            let mut may_be_stuck = way == Way::Lesson && !only_seen && !writes;
             // This step until something leads away from it.
             loop {
                 let event = tokio::select! {
@@ -630,6 +664,7 @@ impl ToolExecutor {
                         has_told = true;
                         if only_seen { Event::Said(Word::Next) } else { Event::Told }
                     }
+                    _ = tokio::time::sleep_until(help), if may_be_stuck => { may_be_stuck = false; Event::Stuck }
                     _ = tokio::time::sleep_until(end) => Event::Said(Word::Stop),
                 };
                 let mut act = course.on(event);
@@ -914,6 +949,19 @@ mod tests {
         lesson.arrive(2);
         assert_eq!(lesson.on(OFF), Do::Hint, "a new step starts afresh");
         assert_eq!(lesson.on(ON), Do::End);
+    }
+
+    #[test]
+    fn who_is_stuck_is_offered_help_once() {
+        let mut lesson = Course::new(Way::Lesson, 2);
+        assert_eq!(lesson.on(Event::Stuck), Do::Offer);
+        assert_eq!(lesson.on(Event::Stuck), Do::Nothing);
+        assert_eq!(lesson.on(Event::Said(Word::Yes)), Do::Press);
+        assert_eq!(Course::new(Way::Parts, 2).on(Event::Stuck), Do::Nothing);
+        let items = json!({"items": [{"at": "Insert", "say": "Click Insert", "why": "Charts and pictures live here."}]});
+        let step = stops(&items, Way::Lesson, None, |_| Err(anyhow!("no"))).unwrap().remove(0);
+        assert_eq!(step.aloud(), "Click Insert. Charts and pictures live here.");
+        assert_eq!((step.written(true).as_str(), step.written(false)), ("Click Insert", step.aloud()));
     }
 
     #[test]

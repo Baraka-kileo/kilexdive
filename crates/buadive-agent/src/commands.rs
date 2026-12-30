@@ -236,9 +236,15 @@ pub(crate) fn plain(cmd: &str) -> String {
 }
 
 fn clears_drawings(plain: &str) -> Option<Action> {
+    // The answer that has just gone is still known, so this needs no AI.
+    if ["show again", "bring back", "show answer again", "bring back answer", "nionyeshe tena", "onyesha tena", "ionyeshe tena",
+        "tunjukkan lagi", "tampilkan lagi"].contains(&plain) {
+        return Some(("note", json!({"again": true})));
+    }
     let what = ["clear ", "remove ", "erase ", "hide ", "clean "].iter().find_map(|verb| plain.strip_prefix(verb))?;
     let what = what.strip_prefix("all ").unwrap_or(what);
-    matches!(what, "drawing" | "drawings" | "annotations" | "highlights" | "marks" | "your drawings" | "your notes" | "your writing")
+    matches!(what, "drawing" | "drawings" | "annotations" | "highlights" | "marks" | "your drawings" | "your notes" | "your writing"
+        | "answer" | "your answer" | "card")
         .then(|| ("clear_annotations", json!({})))
 }
 
@@ -468,5 +474,9 @@ mod tests {
             assert_eq!(find(said), None, "{said}");
         }
         assert_eq!(find("clear all the drawings").unwrap().0, "clear_annotations");
+        assert_eq!(find("hide the answer").unwrap().0, "clear_annotations");
+        for said in ["show that again", "bring it back", "show me the answer again"] {
+            assert_eq!(find(said).unwrap(), ("note", json!({"again": true})), "{said}");
+        }
     }
 }

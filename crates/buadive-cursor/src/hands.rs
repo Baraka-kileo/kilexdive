@@ -18,6 +18,16 @@ fn is_moved(from: (i32, i32), to: (i32, i32)) -> bool {
     dx * dx + dy * dy > i64::from(MOVED) * i64::from(MOVED)
 }
 
+/// How long nobody touched the mouse or the keyboard.
+pub(crate) fn idle() -> Duration {
+    platform::idle()
+}
+
+/// Whether Ctrl, Alt or the Windows key is down.
+pub(crate) fn holds_command() -> bool {
+    platform::holds_command()
+}
+
 impl Hands {
     /// What was moved or pressed until now does not count: it was us, or an answer to our question.
     pub fn rest(&mut self) {
@@ -78,6 +88,10 @@ mod platform {
         Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(last.dwTime)))
     }
 
+    pub fn holds_command() -> bool {
+        [0x11, 0x12, 0x5B, 0x5C].into_iter().any(|key| unsafe { GetAsyncKeyState(key) } < 0)
+    }
+
     /// Reading in the notch or pressing its buttons is not work of their own.
     pub fn is_over_our_window((x, y): (i32, i32)) -> bool {
         let mut process = 0;
@@ -91,6 +105,7 @@ mod platform {
 mod platform {
     pub fn keys_pressed() -> usize { 0 }
     pub fn idle() -> std::time::Duration { std::time::Duration::MAX }
+    pub fn holds_command() -> bool { false }
     pub fn is_over_our_window(_: (i32, i32)) -> bool { false }
 }
 

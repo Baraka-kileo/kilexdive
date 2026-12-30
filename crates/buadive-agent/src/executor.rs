@@ -1760,6 +1760,14 @@ impl ToolExecutor {
                 }
             }
 
+            "note" if args.get("again").and_then(Value::as_bool) == Some(true) => {
+                if !buadive_cursor::show_again() {
+                    return Err(anyhow!("There was no answer on the screen yet"));
+                }
+                summary = "Showed the last answer again".into();
+                output = summary.clone();
+            }
+
             "note" | "annotate_screen" | "highlight"
                 if tool == "note" || is_only_notes(args, last_snap) =>
             {
@@ -1827,6 +1835,7 @@ impl ToolExecutor {
                     None => {
                         clear_screen_annotations()?;
                         self.numbers.clear();
+                        buadive_cursor::clear_caption();
                     }
                 }
                 summary = "Cleared screen annotations".into();

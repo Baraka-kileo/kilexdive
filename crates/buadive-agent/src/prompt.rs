@@ -115,12 +115,45 @@ const GUIDES: &[(&[&str], &str)] = &[
 - DROPPING FILES/IMAGES INTO BROWSER/EXCALIDRAW/DRIVE: NEVER just `window_control("focus")` and claim done! To drop an image from Downloads into Excalidraw/Figma/Paint/Docs in ONE instant batch (<100ms across monitors): `clipboard_copy_files {"path":"Downloads\\<exact filename>","as_image":true}` -> `window_control {"action":"focus","title":"Excalidraw"}` -> `hotkey {"keys":"ctrl+v"}`! For general file drag-and-drop (e.g. PDF/DOCX into Google Drive or another window), call `drag_drop {"from_id":"e40","to_window":"Google Drive"}`."#),
 ];
 
-/// The guides that fit what was said or the window in front, each at most once per conversation.
-pub(crate) fn guides(said_and_window: &str, told: &mut Vec<usize>) -> String {
-    let low = said_and_window.to_lowercase();
+/// Pictures in an answer. Sent only when somebody asks to be shown, told or taught something.
+const SHOW: (&[&str], &str) = (&["graph", "chart", "diagram", "table", "compare", "difference between", " vs ", "versus", "explain", "how does", "how do ",
+    "show me how", "how is ", "how are ", "draw", "sketch", "mind map", "picture of", "percent", "calculate", "teach", "grafu", "jedwali", "chora", "mchoro",
+    "linganisha", "eleza", "fafanua", "fundish", "grafik", "tabel", "gambar", "bandingkan", "jelaskan", "ajar"], r#"[GUIDE: SHOW IT]
+An answer may hold one picture, if it shows more than words do. Write it inside the done text, one item a line. The app draws it:
+**Rent takes the most**
+~~~bars
+Rent: 300k
+Food: 210k
+~~~
+Kinds: line (change over time; two lines: "Jan: 12 | 9", with "Month: This year | Last year" first), bars (sizes), share (parts of a whole), flow (steps of a process), map (an idea, then its parts), sum (maths, the result last), sketch (how a thing looks or works: "circle 20,15 8 yellow fill", "line|curve|arrow 10,50 40,30 70,50 blue", "text 30,20 It cools"; x 0-100, y 0-60). To compare things: a table "| | A | B |". Only true figures. The conclusion in bold comes first. Open no app or site for it unless they named one. To draw on something that is on the screen use draw.
+"#);
+/// In these the user wants the drawing itself.
+const CANVASES: &[&str] = &["excalidraw", "figma", "paint", "blender", "canvas", "miro", "whiteboard", "canva", "excel", "in word", "microsoft word", "powerpoint", "sheets"];
+
+const TEACH: (&[&str], &str) = (&["teach", "lesson", "show me how", "how do i", "how to ", "help me learn", "want to learn", "fundish", "nionyeshe jinsi", "ajar"], r#"[GUIDE: TEACH]
+In an app or site you do it together: one note step, "mode":"lesson", items {"at":"Insert","say":"Click Insert","why":"Charts and pictures live here."}. say = the one thing to do now, under 8 words, with the exact text to type. why = one short sentence, spoken. Up to 8 items, also ones that open later, named as the app shows them. If the app is not open, open it in the same answer first. If more is left, send the next lesson once these are done. A subject such as maths: explain in done, one idea at a time, and end with one small question.
+"#);
+const EXTRA: [&(&[&str], &str); 2] = [&SHOW, &TEACH];
+
+/// The guides that fit what was said or the window in front, each at most once per conversation. `written`:
+/// answers are shown on the screen, where they can hold a picture.
+pub(crate) fn guides(said: &str, window: &str, written: bool, told: &mut Vec<usize>) -> String {
+    let (said, window) = (said.to_lowercase(), window.to_lowercase());
+    let low = format!("{said}  {window}");
     let mut out = String::new();
+    let has = |text: &str, words: &[&str]| words.iter().any(|w| text.contains(w));
+    // "Draw me a graph" belongs in the answer, "draw a house in Paint" in Paint.
+    let shows = written && has(&said, SHOW.0) && !has(&said, CANVASES);
+    let on_canvas = has(&low, &CANVASES[..8]);
+    for (i, (words, text)) in EXTRA.into_iter().enumerate() {
+        let id = GUIDES.len() + i;
+        if !told.contains(&id) && if i == 0 { shows } else { has(&said, words) } {
+            told.push(id);
+            out.push_str(&localized(text, SYSTEM_ON_MAC));
+        }
+    }
     for (i, (words, text)) in GUIDES.iter().enumerate() {
-        if !told.contains(&i) && words.iter().any(|w| low.contains(w)) {
+        if !told.contains(&i) && words.iter().any(|w| low.contains(w)) && (i > 0 || on_canvas || !shows) {
             told.push(i);
             out.push_str(&localized(text, SYSTEM_ON_MAC));
             out.push('\n');
@@ -263,11 +296,17 @@ mod job_rules_tests {
     #[test]
     fn a_guide_is_sent_only_when_it_is_needed_and_only_once() {
         let mut told = Vec::new();
-        assert_eq!(guides("open youtube and play lo-fi  YouTube - Opera", &mut told), "");
-        let drawing = guides("draw a house  Untitled - Paint", &mut told);
+        assert_eq!(guides("open youtube and play lo-fi", "YouTube - Opera", true, &mut told), "");
+        let drawing = guides("draw a house in paint", "Untitled - Paint", true, &mut told);
         assert!(drawing.contains("[GUIDE: DRAWING]") && !drawing.contains("[GUIDE: BLENDER]"));
-        assert_eq!(guides("now paint the roof red", &mut told), "");
-        assert!(guides("send it on WhatsApp", &mut told).contains("(You)"));
+        assert_eq!(guides("now paint the roof red", "Untitled - Paint", true, &mut told), "");
+        assert!(guides("send it on WhatsApp", "", true, &mut told).contains("(You)"));
+        let graph = guides("draw me a graph of my sales", "Inbox - Opera", true, &mut Vec::new());
+        assert!(graph.contains("SHOW IT") && !graph.contains("GUIDE: DRAWING"), "it belongs in the answer");
+        assert!(!guides("draw me a graph", "", false, &mut Vec::new()).contains("SHOW IT"), "answers are not on the screen");
+        let lesson = guides("teach me how to add a chart in excel", "Book1 - Excel", true, &mut Vec::new());
+        assert!(lesson.contains("GUIDE: TEACH") && !lesson.contains("SHOW IT"));
+        assert!(SHOW.1.chars().count() + TEACH.1.chars().count() < 2100, "short, because every word costs tokens");
     }
 
     #[test]

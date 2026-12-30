@@ -206,7 +206,7 @@ fn words_of(text: &str, whole: bool) -> Vec<String> {
     while let Some(line) = lines.next() {
         let ended = lines.peek().is_some() || whole || after.starts_with('\n');
         let line = line.trim();
-        if line.starts_with("```") {
+        if line.starts_with("```") || line.starts_with("~~~") {
             code = !code;
             continue;
         }
@@ -276,6 +276,7 @@ mod tests {
             ("Done. More at https://example.com/a/b", "Done. More at."),
             ("Two things to buy:\n- Milk\n- Eggs\n1. Flour\n☐ Salt", "Two things to buy:"),
             ("# Result\nIt is ready.", "It is ready."),
+            ("Rent takes the most.\n~~~bars\nRent: 300\nFood: 210\n~~~", "Rent takes the most."),
             ("Run this:\n```\nlet x = 1;\n```\nThen press Enter.", "Run this: Then press Enter."),
             ("{\"a\": 1,\n\"b\": 2}", ""),
             ("Ready - shall I send it?", "Ready, shall I send it?"),

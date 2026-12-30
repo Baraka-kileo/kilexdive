@@ -133,8 +133,33 @@ fn word(text: &str, x: f32, size: f32, bold: bool, soft: bool) -> Word {
     Word { text: text.to_owned(), bold, x, size, soft }
 }
 
-/// Lays an answer out. `whole`: all of it is there, so it may be as narrow as its longest line.
+/// Lays an answer out, with its pictures. `whole`: all of it is there, so it may be as narrow as its longest
+/// line.
 pub(super) fn compose(text: &str, width: f32, limit: usize, whole: bool) -> Vec<Line> {
+    if !picture::any(text) {
+        return compose_words(text, width, limit, whole, true);
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let (mut below, mut used) = (0., 0);
+    for (i, piece) in picture::pieces(text, limit.saturating_sub(2)).into_iter().enumerate() {
+        if used >= limit { break }
+        let top = below + if lines.is_empty() { 0. } else { GAPS.0 + 3. };
+        let new = match piece {
+            picture::Piece::Text(text) => compose_words(&text, width, limit - used, whole, i == 0),
+            picture::Piece::Art(art) => {
+                let edge = Word { text: String::new(), bold: false, x: art.width, size: SIZE, soft: false };
+                vec![Line { words: vec![edge], mark: None, top: 0., tall: art.tall, row: false, art: Some(std::sync::Arc::new(art)) }]
+            }
+        };
+        used += new.iter().map(|l| l.art.as_ref().map_or(1, |art| picture::lines_of(art))).sum::<usize>();
+        lines.extend(new.into_iter().map(|mut line| { line.top += top; line }));
+        below = lines.last().map_or(0., |l| l.top + l.tall);
+    }
+    lines
+}
+
+/// `first`: the answer begins here, so the fact that was asked for may be in it.
+fn compose_words(text: &str, width: f32, limit: usize, whole: bool, first: bool) -> Vec<Line> {
     let rows: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !only_signs(l)).collect();
     let fits = |(name, value, _): &(String, String, bool)| measure_text(name, SIZE, inter(false)) + APART + measure_text(value, SIZE, inter(true)) <= width;
     let pairs: Vec<_> = rows.iter().map(|l| pair(l).filter(&fits)).collect();
@@ -167,11 +192,11 @@ pub(super) fn compose(text: &str, width: f32, limit: usize, whole: bool) -> Vec<
             let name = word(name, 0., SIZE, false, true);
             let value = word(value, 0., SIZE, true, false);
             widest_row = widest_row.max(name.width() + APART + value.width());
-            lines.push(Line { words: vec![name, value], mark: listed.then_some(Mark::Row), top, tall: LINE, row: true });
+            lines.push(Line { words: vec![name, value], mark: listed.then_some(Mark::Row), top, tall: LINE, row: true, art: None });
             (below, quiet) = (top + LINE, true);
             continue;
         }
-        let fact = if i == 0 { fact(row) } else { None };
+        let fact = if i == 0 && first { fact(row) } else { None };
         if let Some(fact) = fact && word(&fact.value, 0., BIG, true, false).width() <= width {
             if !fact.label.is_empty() {
                 add_text(&mut lines, &mut below, &fact.label, true);
@@ -183,7 +208,7 @@ pub(super) fn compose(text: &str, width: f32, limit: usize, whole: bool) -> Vec<
                 let unit = word(&fact.unit, words[0].width() + 9., SIZE, false, true);
                 if unit.x + unit.width() <= width { words.push(unit) } else { rest.insert(0, capital(&fact.unit)) }
             }
-            lines.push(Line { words, mark: None, top: below, tall: TALL, row: false });
+            lines.push(Line { words, mark: None, top: below, tall: TALL, row: false, art: None });
             below += TALL - 4.;
             quiet = true;
             for more in rest {
@@ -284,6 +309,8 @@ mod tests {
             assert_eq!(compose(text, WIDTH, MAX_LINES, true), layout(text, WIDTH, MAX_LINES));
         }
         assert!(compose("a\nb\nc\nd\ne\nf\ng\nh", WIDTH, 6, true).len() <= 6);
+        let art = compose("**Sales grew**\n~~~line\nJan: 1\nFeb: 2\n~~~\nMore than last year.", WIDTH, MAX_LINES, true);
+        assert!(art.len() == 3 && art[1].art.is_some() && art[2].top > art[1].top + art[1].tall && widest(&art) <= WIDTH + 0.5);
         assert!(!form_is_known("Petrol: TZS 3,608\nDies") && form_is_known("Petrol: 1\nDiesel: 2\n"));
     }
 }

@@ -25,7 +25,7 @@ const AFTER_STATE: &[&str] = &["now", "here", "again", "for", "in"];
 /// open." Also true while such a text is still being written. Answers, questions, problems, numbers and
 /// lists are not receipts.
 pub fn is_receipt(text: &str) -> bool {
-    if text.contains([':', '?'])
+    if text.contains([':', '?', '~', '|'])
         || text.chars().any(|c| c.is_ascii_digit())
         || text.split_whitespace().count() > RECEIPT_WORDS
         || crate::harness::mentions_problem(text)

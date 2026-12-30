@@ -130,7 +130,7 @@ pub fn bubble_area() -> Option<Bounds> {
 pub fn fits_bubble(text: &str) -> bool {
     let whole_bold = |l: &str| l.starts_with("**") && l.ends_with("**") && l.matches("**").count() == 2;
     let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let titled = text.lines().any(|l| l.trim_start().starts_with(['#', '|'])) || whole_bold(first) && text.trim().lines().count() > 1;
+    let titled = text.lines().any(|l| l.trim_start().starts_with(['#', '|', '~'])) || whole_bold(first) && text.trim().lines().count() > 1;
     !titled && layout(text, WIDTH, usize::MAX).len() <= SHORT
 }
 
