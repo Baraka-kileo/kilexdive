@@ -7,6 +7,7 @@ mod search;
 mod agenda;
 mod amounts;
 mod marks;
+mod opening;
 mod parts;
 mod proof;
 mod ahead;

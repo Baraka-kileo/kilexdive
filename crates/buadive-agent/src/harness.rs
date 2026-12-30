@@ -547,6 +547,8 @@ impl AgentHarness {
         let stopped = resume.is_some_and(|p| p.stopped);
         let continues = agenda::is_continue(&input.text) && !crate::rest::has_left();
         let mut new_job = continuation.is_none() && !continues;
+        if new_job { crate::opening::new_job(); }
+        crate::opening::heard(&input.text, false);
         let mut task_record = match resume.filter(|_| !stopped || continues).and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
                 if !stopped && prev_rec.try_fill_pending_draft(&input) {
@@ -1051,6 +1053,8 @@ impl AgentHarness {
                     }
                 } else {
                     log("New active task", &input.text);
+                    crate::opening::new_job();
+                    crate::opening::heard(&input.text, false);
                     round = 0;
                     needs_visual_verify = false;
                     verify_passes = 0;
@@ -2438,6 +2442,7 @@ impl AgentHarness {
             provider_turns_in_session += 1;
             model_calls_count += 1;
             let turn_plan_rev = exec_gate.next_plan_revision();
+            crate::opening::heard(&input.text, true);
             let stream_enabled = cfg.streaming_execution
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
             let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<TurnDelta>();

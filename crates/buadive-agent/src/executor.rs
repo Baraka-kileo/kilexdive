@@ -330,7 +330,8 @@ impl ToolExecutor {
             "open_url" | "open_app" => self.uia.list_windows().await.unwrap_or_default(),
             _ => Vec::new(),
         };
-        let mut app_window = None;
+        let mut app_window: Option<isize> = None;
+        let mut opened_new_page = false;
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -345,17 +346,42 @@ impl ToolExecutor {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     && link.is_web;
-                let reused_tab = if link.is_web && !incognito && place.is_none() {
-                    if let Some(site_key) = reusable_tab_query_for_url(url, args) {
-                        self.try_activate_existing_tab(&site_key, Some(url)).await
-                    } else {
-                        None
+                let reusable = link.is_web && !incognito && place.is_none();
+                let several = reusable && crate::opening::several_pages();
+                let words = crate::opening::words();
+                let asked_new = crate::opening::asks_new_tab(&words);
+                let same_page = if reusable && !asked_new {
+                    self.switch_to_page(url, last_snap, &windows_before).await
+                } else {
+                    None
+                };
+                let reused_tab = if reusable && !asked_new && same_page.is_none() {
+                    // The AI asks for new tabs by itself. Only the user, or a comparison, gets one.
+                    let mut args = args.clone();
+                    if !several && let Some(fields) = args.as_object_mut() {
+                        fields.remove("new_tab");
+                    }
+                    match reusable_tab_query_for_url(url, &args) {
+                        Some(site_key) => self.try_activate_existing_tab(&site_key, Some(url)).await,
+                        None => None,
                     }
                 } else {
                     None
                 };
+                let same_tab = reusable && !asked_new && !several && same_page.is_none() && reused_tab.is_none()
+                    && self.open_in_own_tab(url, &words, last_snap).await?;
+                opened_new_page = reusable && same_page.is_none() && reused_tab.is_none();
 
-                if let Some((win, tab)) = reused_tab {
+                if let Some(title) = same_page {
+                    summary = format!("Switched to {}", short_label(&title, 22));
+                    output = format!("Already open: \"{}\" is in front", short_label(&title, 40));
+                    need_dom_refresh = true;
+                } else if same_tab {
+                    summary = format!("Opening {}", short_label(url, 26));
+                    output = format!("Opened URL {url} in the same tab");
+                    need_dom_refresh = true;
+                    settle_ms = 85;
+                } else if let Some((win, tab)) = reused_tab {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
                         "Switched to already-open tab \"{}\" in {} (avoided duplicate tab for {})",
@@ -501,6 +527,13 @@ impl ToolExecutor {
                         }
                         need_dom_refresh = true;
                         settle_ms = 100;
+                    } else if let Some(running) = fallback_app.and_then(|app| running_window(&wins, &self.app_key(app).0))
+                        && self.bring_forward(running.hwnd).await
+                    {
+                        summary = format!("Focused {}", short_label(&running.title, 22));
+                        output = format!("Already open: \"{}\" is in front", short_label(&running.title, 40));
+                        need_dom_refresh = true;
+                        settle_ms = 45;
                     } else if let Some(app) = fallback_app {
                         // 4. Launch desktop app fallback
                         summary = format!("Opening {}", short_label(app, 22));
@@ -548,25 +581,23 @@ impl ToolExecutor {
                         "BUA Dive is already running as the overlay agent — never launch or focus BUA Dive's own window; target the user's app or browser instead"
                     ));
                 }
-                let reuse_existing = extra_args.is_none() && is_reuse_window_app(&app_low);
-                let existing_win = if reuse_existing {
-                    self.uia.list_windows().await.ok().and_then(|wins| {
-                        wins.into_iter().find(|w| {
-                            !w.title.is_empty()
-                                && (w.title.to_ascii_lowercase().contains(&app_low)
-                                    || w.process_name.to_ascii_lowercase().contains(&app_low))
-                        })
-                    })
-                } else {
-                    None
+                let (key, names) = self.app_key(app);
+                let words = crate::opening::words();
+                let mut existing = match extra_args {
+                    None if !crate::opening::asks_new_window(&words, &names) => running_window(&windows_before, &key),
+                    _ => None,
                 };
-                if let Some(existing) = existing_win {
-                    let _ = manage_window_hwnd(existing.hwnd, WindowAction::Focus);
+                // Side by side with itself takes a second window.
+                if place.is_some() && existing.as_ref().is_some_and(|w| crate::opening::is_placed(w.hwnd)) {
+                    existing = None;
+                }
+                if let Some(existing) = existing && self.bring_forward(existing.hwnd).await {
+                    app_window = Some(existing.hwnd);
                     summary = format!("Focused {}", short_label(&existing.title, 22));
-                    output = format!(
-                        "Focused already-open '{}' ({})",
-                        existing.title, existing.process_name
-                    );
+                    output = format!("Already open: \"{}\" is in front", short_label(&existing.title, 40));
+                    if words.split_whitespace().any(|w| w == "new") {
+                        output += ". For something new use its own New";
+                    }
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
                     output = self.apps.launch_app(app, extra_args)?;
@@ -583,11 +614,8 @@ impl ToolExecutor {
                             tokio::time::sleep(Duration::from_millis(60)).await;
                             if let Ok(wins) = self.uia.list_windows().await {
                                 // "File Explorer" calls its window "Home", so a new window counts as well.
-                                if let Some(launched) = new_window(&windows_before, &wins).cloned().or_else(|| wins.into_iter().find(|w| {
-                                    !w.title.is_empty()
-                                        && (w.title.to_ascii_lowercase().contains(&app_low)
-                                            || w.process_name.to_ascii_lowercase().contains(&app_low))
-                                })) {
+                                if let Some(launched) = new_window(&windows_before, &wins).cloned()
+                                    .or_else(|| running_window(&wins, &key)) {
                                     app_window = Some(launched.hwnd);
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
@@ -619,7 +647,11 @@ impl ToolExecutor {
             "open_path" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 summary = format!("Opening {}", short_label(path, 22));
-                output = AppCatalog::open_path(path)?;
+                if let Some(title) = self.switch_to_path(path).await {
+                    output = format!("Already open: \"{}\" is in front", short_label(&title, 40));
+                } else {
+                    output = AppCatalog::open_path(path)?;
+                }
                 need_dom_refresh = true;
                 settle_ms = 85;
             }
@@ -757,6 +789,9 @@ impl ToolExecutor {
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
+                    if matches!(action, WindowAction::Left | WindowAction::Right | WindowAction::Restore) {
+                        crate::opening::placed(target.hwnd);
+                    }
                     summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                     output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
                     need_dom_refresh = true;
@@ -2177,7 +2212,9 @@ impl ToolExecutor {
                 let new = new_window(&windows_before, &windows);
                 // An app with a single window, or a browser that takes no flag, uses the one it had.
                 let late = started.elapsed() > Duration::from_millis(1500);
-                found = new.or_else(|| windows.iter().filter(theirs).find(|w| late && w.is_foreground)).map(|w| w.hwnd);
+                found = app_window.or_else(|| {
+                    new.or_else(|| windows.iter().filter(theirs).find(|w| late && w.is_foreground)).map(|w| w.hwnd)
+                });
                 if found.is_none() {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                 }
@@ -2185,12 +2222,16 @@ impl ToolExecutor {
             match found {
                 Some(hwnd) => {
                     manage_window_hwnd(hwnd, place)?;
+                    crate::opening::placed(hwnd);
                     output += &format!(" Its window is in place: {}.", args["place"].as_str().unwrap_or(""));
                 }
                 None => output += " Its window did not appear in time, so it was not put in place.",
             }
         }
 
+        if look == Look::Arrived && place.is_none() && matches!(tool, "open_url" | "open_app") {
+            self.enlarge(tool, args, window, app_window, last_snap, cfg).await;
+        }
         let quick = if look == Look::Arrived && place.is_none() && matches!(tool, "open_url" | "open_app") {
             self.uia.snapshot_foreground(90).await.ok().filter(|now| has_arrived(tool, args, last_snap, now))
         } else {
@@ -2309,10 +2350,15 @@ impl ToolExecutor {
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
             }
+            // Before the screen is read, so that the places read are the new ones. Clicks and typing only
+            // when this is the last step of the plan, so that no later step uses an old place.
+            let enlarged = place.is_none()
+                && (look == Look::Settled || matches!(tool, "open_url" | "open_app" | "open_path" | "switch_tab" | "window_control" | "focus_window"))
+                && self.enlarge(tool, args, window, app_window, last_snap, cfg).await;
             // For static-chrome GPU apps (e.g. Blender / games exposing <=8 UIA nodes),
             // if the same HWND is still foreground after click/hotkey/drag/scroll/wait, reuse
             // `last_snap` in 0ms instead of stalling 400-2180ms re-walking an empty UIA tree!
-            let same_sparse_gpu_window = last_snap.is_some_and(|s| {
+            let same_sparse_gpu_window = !enlarged && last_snap.is_some_and(|s| {
                 s.nodes.len() <= 8
                     && window != 0
                     && matches!(
@@ -2344,6 +2390,7 @@ impl ToolExecutor {
             } else {
                 None
             };
+            let launched_key = launched_app_q.as_ref().map(|q| self.app_key(q).0);
             let cv_already_settled = cv_report.as_ref().is_some_and(|r| r.changed && r.settled);
             let is_yt_sort_tab = matches!(tool, "click" | "select")
                 && last_snap.is_some_and(|prev| {
@@ -2377,6 +2424,7 @@ impl ToolExecutor {
                         other => other,
                     };
                     app_window == Some(now.window.hwnd)
+                        || launched_key.as_ref().is_some_and(|k| crate::opening::is_app_window(&now.window, k))
                         || now.window.title.to_ascii_lowercase().contains(q_key)
                         || now.window.process_name.to_ascii_lowercase().contains(q_key)
                 } else {
@@ -2385,16 +2433,9 @@ impl ToolExecutor {
                 // If an already-open minimized app (e.g. Notepad) didn't jump to foreground on launch,
                 // automatically restore & focus its window instead of wasting 3 LLM turns!
                 if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
-                    if let Some(ref q) = launched_app_q {
-                        let q_key = match q.as_str() {
-                            "calc" => "calculator",
-                            other => other,
-                        };
+                    if let Some(ref key) = launched_key {
                         if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(found) = wins.into_iter().find(|w| {
-                                w.title.to_ascii_lowercase().contains(q_key)
-                                    || w.process_name.to_ascii_lowercase().contains(q_key)
-                            }) {
+                            if let Some(found) = running_window(&wins, key) {
                                 tried_restore_existing = true;
                                 if found.is_minimized {
                                     let _ = manage_window_hwnd(found.hwnd, WindowAction::Restore);
@@ -2467,6 +2508,7 @@ impl ToolExecutor {
         proven |= tool == "open_url" && new_snapshot.as_ref().is_some_and(|now| has_arrived(tool, args, last_snap, now))
             || tool == "open_app" && new_snapshot.as_ref().is_some_and(|now| has_arrived(tool, args, None, now));
         crate::commands::remember(tool, args);
+        note_what_changed(tool, args, window, last_snap, new_snapshot.as_ref(), &windows_before, opened_new_page);
         Ok(ExecutedAction {
             tool: tool.to_string(),
             summary,
@@ -2478,6 +2520,192 @@ impl ToolExecutor {
             proven,
             still_opening,
         })
+    }
+
+    fn app_key(&self, app: &str) -> (crate::opening::AppKey, Vec<String>) {
+        let (names, target) = self.apps.resolve_app(app);
+        let linked = buadive_cursor::shortcut_program(&target);
+        let linked = linked.as_ref().map(|(path, args)| (path.as_str(), *args));
+        (crate::opening::app_key(&names, &target, linked), names)
+    }
+
+    /// Brings a window to the front and checks that it came.
+    async fn bring_forward(&self, hwnd: isize) -> bool {
+        if manage_window_hwnd(hwnd, WindowAction::Focus).is_err() {
+            return false;
+        }
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_millis(300) {
+            if foreground_window_rect().is_some_and(|w| w.0 == hwnd) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// Makes the window that is worked in large, once per window and job.
+    async fn enlarge(
+        &self, tool: &str, args: &Value, before: isize, app_window: Option<isize>,
+        last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
+    ) -> bool {
+        if !cfg.maximize_windows {
+            return false;
+        }
+        let Some(front) = foreground_window_rect().map(|w| w.0) else { return false };
+        let worked_in = match tool {
+            "open_app" => app_window == Some(front) || app_window.is_none() && front != before,
+            "open_path" => front != before,
+            "open_url" | "switch_tab" => self.uia.foreground_window_info().await
+                .is_ok_and(|w| buadive_uia::is_browser_process(&w.process_name)),
+            "window_control" | "focus_window" => args.get("action").and_then(Value::as_str)
+                .is_none_or(|a| a.eq_ignore_ascii_case("focus")),
+            "type_text" => front == before,
+            // A button may open a menu, which a change of size would close.
+            "click" => front == before && last_snap
+                .and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str()))
+                .is_some_and(|n| matches!(n.role.as_str(), "edit" | "doc" | "link" | "tab")),
+            _ => false,
+        };
+        if !worked_in || !crate::opening::first_look(front)
+            || !buadive_cursor::window_shape(front).is_some_and(|s| crate::opening::should_maximise(&s))
+        {
+            return false;
+        }
+        tokio::task::spawn_blocking(move || buadive_cursor::maximise_and_settle(front)).await.unwrap_or(false)
+    }
+
+    /// Goes to a tab that shows exactly this page, if one is known. Returns its title.
+    async fn switch_to_page(&self, url: &str, last_snap: Option<&UiSnapshot>, windows: &[WindowInfo]) -> Option<String> {
+        if crate::opening::always_new(url) {
+            return None;
+        }
+        let wanted = crate::opening::normal_url(url);
+        let front = windows.iter().find(|w| w.is_foreground && buadive_uia::is_browser_process(&w.process_name));
+        if let (Some(front), Some(snap)) = (front, last_snap)
+            && snap.window.hwnd == front.hwnd
+            && snap.window.title == front.title
+            && page_address(snap).is_some_and(|a| crate::opening::normal_url(&a) == wanted)
+        {
+            return Some(front.title.clone());
+        }
+        let known = crate::opening::remembered(&wanted)?;
+        let window = windows.iter().find(|w| w.hwnd == known.window && buadive_uia::is_browser_process(&w.process_name))?;
+        let tabs = tokio::time::timeout(Duration::from_millis(150), self.uia.list_browser_tabs(window.hwnd))
+            .await.ok()?.ok()?;
+        let tab = crate::opening::tab_for(tabs.iter().map(|t| t.title.as_str()), &known.title)?.to_string();
+        if !self.bring_forward(window.hwnd).await {
+            return None;
+        }
+        if !tabs.iter().any(|t| t.title == tab && t.is_selected) {
+            self.uia.activate_browser_tab(window.hwnd, vec![tab.clone()]).await.ok()??;
+        }
+        // Checked: the tab may have moved on since it was opened.
+        let checking = Instant::now();
+        loop {
+            let now = self.uia.foreground_window_info().await.ok()?;
+            if now.hwnd == window.hwnd && crate::opening::tab_for(std::iter::once(tab.as_str()), &now.title).is_some() {
+                break;
+            }
+            if checking.elapsed() > Duration::from_millis(250) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let snap = self.uia.snapshot_foreground(90).await.ok()?;
+        page_address(&snap)
+            .is_none_or(|a| crate::opening::normal_url(&a) == wanted)
+            .then_some(tab)
+    }
+
+    /// Loads the page in the tab this job opened, while that tab is in front and holds nothing typed.
+    /// False leaves everything as it was, or lets the caller open the page the usual way.
+    async fn open_in_own_tab(&self, url: &str, words: &str, last_snap: Option<&UiSnapshot>) -> Result<bool> {
+        let Some(own) = crate::opening::own_tab() else { return Ok(false) };
+        if !crate::opening::may_replace(&own.url, url, words) {
+            return Ok(false);
+        }
+        let Ok(front) = self.uia.foreground_window_info().await else { return Ok(false) };
+        if front.hwnd != own.window || front.title != own.title || last_snap.is_some_and(|s|
+            s.window.hwnd == own.window && crate::opening::unsent_text(&s.nodes, &page_address(s).unwrap_or_else(|| own.url.clone())))
+        {
+            return Ok(false);
+        }
+        let before = match clipboard_read(32_000) {
+            Ok(ClipboardContent::Text(text)) if text.chars().count() < 32_000 => Some(text),
+            Ok(ClipboardContent::Empty) => None,
+            _ => return Ok(false),
+        };
+        // The address box, told by what it holds, so that nothing goes into a box of the page.
+        let shown = |wanted: String, whole: bool| async move {
+            let asked = Instant::now();
+            loop {
+                let value = self.focused_box().await.filter(|b| b.role == "edit").and_then(|b| b.value);
+                if value.is_some_and(|v| {
+                    let v = crate::opening::normal_url(&v);
+                    if whole { v == wanted } else { v.starts_with(&wanted) }
+                }) {
+                    return true;
+                }
+                if asked.elapsed() > Duration::from_millis(150) {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let host = crate::opening::normal_url(&own.url);
+        let host = host.split(['/', '?', '#']).next().unwrap_or("").to_string();
+        send_hotkey(ADDRESS_BAR)?;
+        if !shown(host, false).await || clipboard_write_text(url).is_err() {
+            return Ok(false);
+        }
+        send_hotkey(PASTE)?;
+        let pasted = shown(crate::opening::normal_url(url), true).await;
+        if let Some(before) = before {
+            let _ = clipboard_write_text(&before);
+        }
+        if !pasted {
+            send_hotkey("escape")?;
+            return Ok(false);
+        }
+        send_hotkey("enter")?;
+        let entered = Instant::now();
+        while entered.elapsed() < Duration::from_millis(1200) {
+            if self.uia.foreground_window_info().await.is_ok_and(|w| w.title != own.title) {
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Ok(false)
+    }
+
+    /// Goes to the window that already shows this folder or file. Only when it is certain.
+    async fn switch_to_path(&self, path: &str) -> Option<String> {
+        let path = AppCatalog::resolve_known_path(path);
+        let name = path.file_name()?.to_string_lossy().to_string();
+        let full = path.to_string_lossy().to_lowercase().trim_end_matches('\\').to_string();
+        let windows = self.uia.list_windows().await.ok()?;
+        let mut found = None;
+        if path.is_dir() {
+            for w in windows.iter().filter(|w| w.class_name == "CabinetWClass"
+                && w.title.to_lowercase().starts_with(&name.to_lowercase()))
+            {
+                if self.uia.folder_of(w.hwnd).await.ok().flatten()
+                    .is_some_and(|shown| shown.trim_end_matches('\\').to_lowercase() == full)
+                {
+                    found = Some(w);
+                    break;
+                }
+            }
+        } else if path.is_file() {
+            let known = crate::opening::remembered(&full);
+            found = windows.iter().find(|w| {
+                w.title.to_lowercase().contains(&full)
+                    || known.as_ref().is_some_and(|k| k.window == w.hwnd) && crate::opening::shows_file(&w.title, &name)
+            });
+        }
+        let window = found?;
+        self.bring_forward(window.hwnd).await.then(|| window.title.clone())
     }
 
     async fn focused_box(&self) -> Option<UiNode> {
@@ -2738,13 +2966,70 @@ fn channel_loading(snap: &UiSnapshot) -> bool {
     is_channel(snap) && first_video(snap).is_none()
 }
 
-fn is_reuse_window_app(app_low: &str) -> bool {
-    [
-        "blender", "spotify", "discord", "slack", "obsidian", "notion", "figma", "dia", "chrome",
-        "edge", "msedge", "firefox", "brave", "arc", "teams", "steam", "obs",
-    ]
-    .iter()
-    .any(|k| app_low == *k)
+/// The window of an app that is already running: the topmost, one that is not minimised first.
+fn running_window(windows: &[WindowInfo], key: &crate::opening::AppKey) -> Option<WindowInfo> {
+    let usable = |w: &&WindowInfo| {
+        !buadive_uia::is_self_window(w) && !w.title.is_empty() && crate::opening::is_app_window(w, key)
+            && buadive_cursor::window_shape(w.hwnd).is_none_or(|s| !s.tool && (!s.hidden || s.minimised))
+    };
+    windows.iter().filter(usable).find(|w| !w.is_minimized)
+        .or_else(|| windows.iter().find(usable))
+        .cloned()
+}
+
+fn page_address(snap: &UiSnapshot) -> Option<String> {
+    let page = snap.nodes.iter().find(|n| n.role == "doc")?;
+    page.value.clone().filter(|url| url.starts_with("http"))
+}
+
+/// Keeps track of which tab the job may use again, and of the pages and files it opened.
+fn note_what_changed(
+    tool: &str, args: &Value, window: isize, last: Option<&UiSnapshot>, now: Option<&UiSnapshot>,
+    windows_before: &[WindowInfo], opened_new_page: bool,
+) {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    let role = || last.and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str())).map(|n| n.role.as_str());
+    match tool {
+        "open_url" => {
+            // A title that did not change yet belongs to the page before.
+            let old = windows_before.iter().find(|w| w.is_foreground).map(|w| w.title.as_str());
+            let now = now.filter(|s| {
+                buadive_uia::is_browser_process(&s.window.process_name) && Some(s.window.title.as_str()) != old
+            });
+            let Some(snap) = now else { return };
+            let url = arg("url");
+            let (hwnd, title) = (snap.window.hwnd, snap.window.title.clone());
+            if !crate::opening::always_new(url) {
+                crate::opening::remember(crate::opening::normal_url(url), hwnd, title.clone());
+            }
+            let own = opened_new_page && !crate::opening::always_new(url) || url.ends_with(".new");
+            crate::opening::set_own_tab(own.then(|| crate::opening::OwnTab {
+                window: hwnd, title, url: page_address(snap).unwrap_or_else(|| url.to_string()),
+            }));
+        }
+        "open_path" => {
+            let path = AppCatalog::resolve_known_path(arg("path"));
+            if let (Some(snap), Some(name)) = (now, path.file_name())
+                && crate::opening::shows_file(&snap.window.title, &name.to_string_lossy())
+            {
+                crate::opening::remember(path.to_string_lossy().to_lowercase(), snap.window.hwnd, snap.window.title.clone());
+            }
+        }
+        "switch_tab" | "close_tabs" | "window_control" | "focus_window" => crate::opening::set_own_tab(None),
+        "type_text" | "toggle" | "select" | "drag" | "draw_strokes" | "hotkey" => crate::opening::touched(window),
+        "click" if matches!(role(), Some("chk" | "rad" | "combo" | "tab") | None) => crate::opening::touched(window),
+        // A link in our own tab leads on, and the tab is still ours.
+        "click" => {
+            if let (Some(own), Some(snap)) = (crate::opening::own_tab(), now)
+                && own.window == window && snap.window.hwnd == window
+                && let Some(url) = page_address(snap)
+                && crate::opening::normal_url(&url).split('/').next() == crate::opening::normal_url(&own.url).split('/').next()
+            {
+                crate::opening::set_own_tab(Some(crate::opening::OwnTab { window, title: snap.window.title.clone(), url }));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_slow_launch_app(app_low: &str) -> bool {
@@ -3017,12 +3302,8 @@ fn has_arrived(tool: &str, args: &Value, before: Option<&UiSnapshot>, now: &UiSn
         return crate::reply::name_to_open(tool, args)
             .is_some_and(|name| crate::reply::name_in_window(&name, &now.window.title, &now.window.process_name).is_some());
     }
-    let address = |snap: &UiSnapshot| {
-        let page = snap.nodes.iter().find(|n| n.role == "doc")?;
-        page.value.clone().filter(|url| url.starts_with("http"))
-    };
-    let now = address(now);
-    tool == "open_url" && now.is_some() && now != before.and_then(address)
+    let now = page_address(now);
+    tool == "open_url" && now.is_some() && now != before.and_then(page_address)
 }
 
 /// Said when typed text did not go into a text box.
@@ -3150,6 +3431,7 @@ fn middle_in_view((cx, cy): (i32, i32), rect: buadive_uia::Rect, window: Option<
 }
 
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
+const ADDRESS_BAR: &str = if cfg!(target_os = "macos") { "cmd+l" } else { "ctrl+l" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
 
 fn is_web_browser_process(process_name: &str) -> bool {

@@ -134,6 +134,23 @@ impl AppCatalog {
         Ok(format!("Launched '{}'", q))
     }
 
+    /// The names `launch_app` would go by and what it would start, without starting anything.
+    pub fn resolve_app(&self, app_query: &str) -> (Vec<String>, String) {
+        let q = app_query.trim();
+        let mut names = vec![q.to_string()];
+        if let Some(target) = platform::alias(&q.to_ascii_lowercase()) {
+            names.extend(self.apps.read().iter().find(|a| a.launch_target == target).map(|a| a.name.clone()));
+            return (names, target.to_string());
+        }
+        match self.search(Some(q), 1).into_iter().next() {
+            Some(best) => {
+                names.push(best.name);
+                (names, best.launch_target)
+            }
+            None => (names, q.to_string()),
+        }
+    }
+
     /// The link was checked and has its scheme.
     pub fn open_link(link: &str) -> Result<String> {
         shell_execute(link, None)?;
@@ -279,6 +296,35 @@ impl AppCatalog {
     }
 }
 
+/// The program a Start menu shortcut starts, and whether it passes it anything.
+pub fn shortcut_program(path: &str) -> Option<(String, bool)> {
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    parse_shortcut(&std::fs::read(path).ok()?)
+}
+
+/// The part of the shortcut file format that holds a local program's path.
+fn parse_shortcut(bytes: &[u8]) -> Option<(String, bool)> {
+    let number = |at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
+    };
+    let flags = number(0x14)?;
+    if number(0)? != 0x4C || flags & 0x2 == 0 {
+        return None;
+    }
+    let mut at = 0x4C;
+    if flags & 0x1 != 0 {
+        at += 2 + usize::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
+    }
+    if number(at + 8)? & 0x1 == 0 {
+        return None;
+    }
+    let path = bytes.get(at.checked_add(number(at + 16)?)?..)?;
+    let path = &path[..path.iter().position(|&b| b == 0)?];
+    Some((String::from_utf8_lossy(path).into_owned(), flags & 0x20 != 0))
+}
+
 pub(crate) fn home() -> PathBuf {
     buadive_core::paths::home_dir().unwrap_or_else(|| {
         if cfg!(windows) { r"C:\Users\Public".into() } else { std::env::temp_dir() }
@@ -346,6 +392,23 @@ fn collect_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shortcut_tells_its_program() {
+        let mut file = vec![0u8; 0x4C];
+        file[0] = 0x4C;
+        file[0x14] = 0x1 | 0x2;
+        file.extend([2, 0, 0, 0]);
+        // Size, header size, flags, volume, and where the path starts.
+        for field in [40u32, 28, 1, 0, 28] {
+            file.extend(field.to_le_bytes());
+        }
+        file.extend([0u8; 8]);
+        file.extend(b"C:\\o\\WINWORD.EXE\0");
+        assert_eq!(parse_shortcut(&file), Some((r"C:\o\WINWORD.EXE".to_string(), false)));
+        assert_eq!(parse_shortcut(&file[..80]), None);
+        assert_eq!(parse_shortcut(b"not a shortcut"), None);
+    }
 
     #[test]
     fn fast_catalog_indexes_builtins_and_resolves_known_folders() {

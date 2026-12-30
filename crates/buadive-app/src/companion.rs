@@ -2785,6 +2785,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     .key("btn-look-example"),
             ))
             .child(toggle_row(
+                "Large windows",
+                "Windows it opens or works in are made to fill the screen.",
+                s.cfg_snapshot.maximize_windows,
+                "sw-maximize-windows",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.maximize_windows = !s.cfg_snapshot.maximize_windows;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Pointer",
                 "Shows where it is working.",
                 s.cfg_snapshot.animate_cursor,

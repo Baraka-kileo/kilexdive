@@ -112,6 +112,10 @@ impl Backend {
         }
     }
 
+    pub fn folder_of_window(&self, hwnd: isize) -> Result<Option<String>> {
+        Ok(self.folder_of(&window_info_from_hwnd(HWND(hwnd as *mut core::ffi::c_void), false)))
+    }
+
     /// The nearest thing with a name or value at a point, the word there, and the texts around it.
     pub fn look_at(&mut self, (x, y): (i32, i32)) -> Result<SeenAt> {
         let start = Instant::now();

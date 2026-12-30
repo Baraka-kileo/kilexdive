@@ -735,6 +735,10 @@ impl Backend {
         Err(anyhow!("This is not available on macOS yet"))
     }
 
+    pub fn folder_of_window(&self, _hwnd: isize) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     pub fn page_text(&mut self, _hwnd: isize, _most: usize) -> Result<String> {
         Err(anyhow!("Reading a whole page at once is not available on macOS yet"))
     }

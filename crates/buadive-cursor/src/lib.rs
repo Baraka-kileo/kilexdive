@@ -26,9 +26,11 @@ pub mod sketch;
 pub mod som;
 pub mod style;
 pub mod typography;
+mod window_shape;
+pub use window_shape::{maximise_and_settle, window_shape, WindowShape};
 
 pub use annotate::{clear_marks, clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
-pub use apps::{AppCatalog, FileEntry, InstalledApp};
+pub use apps::{shortcut_program, AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{
     bubble_answer, bubble_area, bubble_open, bubble_time, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
     show_guarded_bubble, time_bubble, Bubble, Near,

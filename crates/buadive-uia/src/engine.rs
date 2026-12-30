@@ -42,6 +42,10 @@ enum UiaCommand {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<UiNode>>>,
     },
+    FolderOf {
+        hwnd: isize,
+        reply: oneshot::Sender<Result<Option<String>>>,
+    },
     PageText {
         hwnd: isize,
         most: usize,
@@ -185,6 +189,9 @@ impl UiaEngine {
                         }
                         UiaCommand::QueryControls { hwnd, roles, name_hint, limit, reply } => {
                             let _ = reply.send(backend.query_controls(hwnd, &roles, name_hint.as_deref(), limit));
+                        }
+                        UiaCommand::FolderOf { hwnd, reply } => {
+                            let _ = reply.send(backend.folder_of_window(hwnd));
                         }
                         UiaCommand::PageText { hwnd, most, reply } => {
                             let _ = reply.send(backend.page_text(hwnd, most));
@@ -376,6 +383,13 @@ impl UiaEngine {
     }
 
     /// The whole text of the page or document in a window, also what is scrolled out of sight.
+    /// The folder the tab in front of a File Explorer window shows.
+    pub async fn folder_of(&self, hwnd: isize) -> Result<Option<String>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(UiaCommand::FolderOf { hwnd, reply }).map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "folder_of", Duration::from_millis(150)).await
+    }
+
     pub async fn page_text(&self, hwnd: isize, most: usize) -> Result<String> {
         let (reply, rx) = oneshot::channel();
         self.tx

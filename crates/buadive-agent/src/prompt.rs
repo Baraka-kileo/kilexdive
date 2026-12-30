@@ -39,11 +39,11 @@ RULES
 - A [GUIDE] in a message has the best way for that app. Follow it.
 
 TOOLS
-- open_url {"url":"https://...","new_tab":false,"incognito":false,"place":"left|right|full"} — open URL in browser (auto-switches to an existing tab for root app URLs unless new_tab:true; incognito:true for clean sessions or daily games already completed). "place" opens a new window in that half: side by side is one open_url per side and nothing else, also when only one side is known yet.
+- open_url {"url":"https://...","new_tab":false,"incognito":false,"place":"left|right|full"} — open URL in browser (new_tab only if the user asked; incognito:true for clean sessions or daily games already completed). "place" opens a new window in that half: side by side is one open_url per side and nothing else, also when only one side is known yet.
    FAST PATHS: YouTube search -> https://www.youtube.com/results?search_query=QUERY ; YouTube channel -> https://www.youtube.com/@Handle/videos ; Google -> https://www.google.com/search?q=QUERY ; new email, chat, event or search -> a link with everything filled in (mailto:, or the site's own compose link), then check it ; Settings -> ms-settings:themes|sound|bluetooth|... ; Docs -> https://docs.new ; GitHub -> https://github.com/owner/repo.
 - switch_tab {"target":"whatsapp|youtube|excalidraw|...","fallback_url":"optional https://...","fallback_app":"optional"} — for "go back to <site/app>", "switch to <tab>" and anything already open. Searches live browser `TABS: [...]`, remembered `[RECENT TABS & APPS]`, and `OPEN: [...]` windows.
 - close_tabs {"match":"words in the titles, or a list","keep":"current or title words"} — closes all tabs that fit in ONE step. Never close several one by one.
-- open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional","place":"left"} — launch any installed Windows app. 
+- open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional","place":"left"} — open any installed Windows app.
 - list_apps {"query":"optional"} — search installed Windows Win32 & Store apps on this PC.
 - open_path {"path":"Desktop|Downloads|Documents|C:\\..."} — open any folder or file.
 - list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files.

@@ -562,6 +562,9 @@ pub struct AppConfig {
     /// Zero uses the no-progress guard. Positive custom values remain hard turn limits.
     pub max_steps: usize,
     pub animate_cursor: bool,
+    /// A window the app opens or works in is made as large as the screen.
+    #[serde(default = "default_true")]
+    pub maximize_windows: bool,
     pub cursor_glide_ms: u64,
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
@@ -644,6 +647,7 @@ impl Default for AppConfig {
             reasoning_effort: ReasoningEffort::Low,
             max_steps: 0,
             animate_cursor: true,
+            maximize_windows: true,
             cursor_glide_ms: 180,
             dom_event_steering: true,
             dom_debounce_ms: 85,
