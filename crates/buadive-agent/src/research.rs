@@ -196,6 +196,26 @@ fn is_broad(queries: &[String]) -> bool {
     })
 }
 
+/// Asks what happened, where a news list says more than an encyclopedia.
+fn is_news(query: &str) -> bool {
+    let low = query.to_lowercase();
+    words(&low).any(|w| matches!(w, "news" | "habari" | "headlines" | "breaking"))
+}
+
+/// News is asked for news, or in place of the main source while that one rests. Elsewhere it is noise.
+fn sources_for(query: &str, main_rests: bool) -> Vec<Source> {
+    let news = is_news(query);
+    let mut sources = vec![Source::Duck, Source::Bing];
+    sources.push(if news { Source::BingNews } else { Source::Wiki });
+    if is_swahili(query) {
+        sources.push(Source::SwahiliWiki);
+    }
+    if !news && main_rests {
+        sources.push(Source::BingNews);
+    }
+    sources
+}
+
 fn is_swahili(query: &str) -> bool {
     const MARKS: &[&str] = &["bei", "habari", "jinsi", "nini", "gani", "leo", "kwa", "ya", "wa", "za", "kuhusu", "nani", "lini"];
     let low = query.to_lowercase();
@@ -527,11 +547,7 @@ async fn gather(queries: &[String], until: Instant) -> Vec<Hit> {
     let mut tasks = JoinSet::new();
     let mut main_left = 0;
     for (number, query) in queries.iter().enumerate() {
-        let mut sources = vec![Source::Duck, Source::BingNews, Source::Wiki, Source::Bing];
-        if is_swahili(query) {
-            sources.push(Source::SwahiliWiki);
-        }
-        for source in sources {
+        for source in sources_for(query, Source::Duck.resting()) {
             if source.resting() {
                 continue;
             }
@@ -556,14 +572,13 @@ async fn gather(queries: &[String], until: Instant) -> Vec<Hit> {
     merge(got)
 }
 
-/// Best first: the main source, then news, the encyclopedia and the rest, taking turns between queries.
+/// Best first: the main source and news, then the encyclopedia and the rest, taking turns between queries.
 fn merge(got: Vec<(usize, Source, Vec<Hit>)>) -> Vec<Hit> {
     let mut ranked: Vec<(usize, usize, Hit)> = Vec::new();
     for (number, source, hits) in got {
         let start = match source {
-            Source::Duck => 0,
+            Source::Duck | Source::BingNews => 0,
             Source::Wiki | Source::SwahiliWiki => 1,
-            Source::BingNews => 2,
             Source::Bing => 6,
         };
         ranked.extend(hits.into_iter().enumerate().map(|(place, hit)| (start + place, number, hit)));
@@ -596,7 +611,13 @@ async fn read_page(hit: Hit, words: Vec<String>, room: usize, until: Instant) ->
         return None;
     }
     let (title, date) = title_and_date(&html);
-    let text = passages(&blocks(&html), &words, room);
+    // The search engine's own excerpt comes first: it often holds the very number that was asked for.
+    let mut text = Vec::new();
+    if !hit.snippet.is_empty() {
+        text.push(clip(&hit.snippet, 240));
+    }
+    let used = text.first().map_or(0, |t| t.chars().count());
+    text.extend(passages(&blocks(&html), &words, room.saturating_sub(used)));
     (!text.is_empty()).then(|| Page {
         title: if hit.title.is_empty() { title } else { hit.title },
         url: hit.url,
@@ -802,6 +823,15 @@ mod tests {
     }
 
     #[test]
+    fn news_is_asked_only_when_it_helps() {
+        assert!(sources_for("latest news Tanzania", false).contains(&Source::BingNews));
+        assert!(!sources_for("latest news Tanzania", false).contains(&Source::Wiki));
+        assert!(!sources_for("Kilimanjaro height", false).contains(&Source::BingNews));
+        assert!(sources_for("Kilimanjaro height", true).contains(&Source::BingNews));
+        assert!(sources_for("habari za Arusha", false).contains(&Source::SwahiliWiki));
+    }
+
+    #[test]
     fn a_robot_check_is_left_alone() {
         assert!(refused(202, ""));
         assert!(refused(200, "<div class=\"anomaly-modal\">"));
@@ -891,7 +921,7 @@ mod tests {
             let ms = started.elapsed().as_millis();
             let pages = out.lines().filter(|l| l.starts_with('[')).count();
             println!("\n##### {question}: {ms} ms, {} chars (~{} tokens), {pages} pages", out.chars().count(), out.chars().count() / 4);
-            println!("{}", out.chars().take(700).collect::<String>());
+            println!("{}", out.chars().take(1100).collect::<String>());
             assert!(ms < 7000, "{ms}");
             times.push(ms);
             tokio::time::sleep(Duration::from_secs(2)).await;
