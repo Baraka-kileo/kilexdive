@@ -2544,7 +2544,7 @@ impl AgentHarness {
             let quick_pick = async {
                 match &quick_ask {
                     Some(ask) => providers.quick.pick(&cfg, ask).await,
-                    None => None,
+                    None => (None, String::new()),
                 }
             };
             tokio::pin!(quick_pick);
@@ -2732,17 +2732,24 @@ impl AgentHarness {
                             }
                         }
                     }
-                    id = &mut quick_pick, if quick_waiting => {
+                    (id, who) = &mut quick_pick, if quick_waiting => {
                         quick_waiting = false;
                         // Too late, or no longer what the user said or sees.
                         let still_fits = streamed_so_far == 0 && interrupted_by_steer.is_none() && !dom_changed_mid_turn
                             && foreground_hwnd() == plan_snap.as_ref().map(|s| s.window.hwnd)
                             && !(cfg.wait_for_my_hands && hands.are_busy());
+                        let picked = id.is_some();
                         quick_press = id.filter(|_| still_fits)
                             .and_then(|id| crate::quick::press(&id, plan_snap.as_ref()?));
+                        let why = match (&quick_press, picked) {
+                            (None, true) if !still_fits => ", but the screen or the words had changed",
+                            (None, true) => ", but that one needs care, so the main AI does it",
+                            _ => "",
+                        };
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                            "Quick brain", format!("{who}{why}")).with_duration(provider_started.elapsed().as_millis() as u64));
                         if quick_press.is_some() {
-                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
-                                "Quick brain", "").with_duration(provider_started.elapsed().as_millis() as u64));
+                            providers.quick.pressed();
                             let _ = tokio::time::timeout(Duration::from_millis(300),
                                 providers.cancel_inflight(&cfg.provider)).await;
                             break None;

@@ -3433,9 +3433,9 @@ fn quick_brain_rows(s: &CompanionState, k: &Kit) -> El {
     let brain = s.cfg_snapshot.quick_brain;
     let about = match brain {
         QuickBrain::Off => "No small AI. Talk near you may get into a job.",
-        QuickBrain::Included => "In use: a small Claude, on your Claude sign-in. No other company gets anything.",
-        QuickBrain::Google => "In use: Google. It gets your short requests, button names, and unclear sentences heard near you, never pictures. With a free key, Google may use them to improve its products.",
-        QuickBrain::Jev => "In use: Jev (TypeSafe). It gets your short requests, button names, and unclear sentences heard near you, never pictures. It costs a little per use.",
+        QuickBrain::Included => "A small Claude, on your Claude sign-in. No other company gets anything.",
+        QuickBrain::Google => "Google gets your short requests, button names, and unclear sentences heard near you, never pictures. With a free key, Google may use them to improve its products.",
+        QuickBrain::Jev => "Jev (TypeSafe) gets your short requests, button names, and unclear sentences heard near you, never pictures. It costs a little per use.",
     };
     let rows = col().w_full().gap(8.0).child(choice_row(
         "Quick brain", "A small, fast AI. It presses simple buttons and tells if talk is meant for the app.",
@@ -3472,6 +3472,12 @@ fn quick_brain_rows(s: &CompanionState, k: &Kit) -> El {
     let line = row().w_full().items_center().justify_between().gap(12.0).child(
         text(note).font(inter_style(11.5, 450.0).lh(15.0)).color(color).grow(1.0).shrink().min_w(0.0),
     );
+    let rows = match &s.deps {
+        Some(deps) if brain != QuickBrain::Off => rows.child(
+            text(deps.harness.providers.quick.report(&s.cfg_snapshot)).font(inter_style(11.5, 550.0).lh(15.0)).color(text_primary()).wrap(),
+        ),
+        _ => rows,
+    };
     rows.child(if brain == QuickBrain::Off { line } else {
         line.child(
             Button::new(if s.quick_testing { "Testing…" } else { "Test speed" })
