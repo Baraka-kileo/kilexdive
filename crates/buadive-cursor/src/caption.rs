@@ -422,7 +422,11 @@ impl Ink {
                 continue;
             }
             if word.is_big() {
-                draw_big(to, word, self.scale, (x as i32 + wx) as f32 + rest, y.floor() + wy as f32, self.color, part * ROLL);
+                // Digits roll behind the edges of their own line, not over the words around it.
+                let base = 37. * self.scale;
+                let Some(mut one) = Pixmap::new((word.width() * self.scale).ceil() as u32 + 8, (compose::TALL * self.scale) as u32) else { continue };
+                draw_big(&mut one, word, self.scale, 2. + rest, base.floor(), self.color, part * ROLL);
+                to.draw_pixmap(x as i32 + wx - 2, y as i32 + wy - base as i32, one.as_ref(), &whole, Transform::identity(), None);
                 continue;
             }
             let wide = (word.width() * self.scale).ceil() as u32 + 6;
@@ -537,6 +541,12 @@ fn height_for(lines: &[Line]) -> f32 {
     lines.last().map_or(LINE, |l| l.top + l.tall) + PAD.1 * 2.
 }
 
+/// As wide as the longest line, with room for the clock beside the first one.
+fn width_for(lines: &[Line]) -> f32 {
+    let first = lines.first().map_or(0., Line::right);
+    (widest(lines) + PAD.0 * 2.).max(first + PAD.0 + CLOCK.0 + CROSS + 7.)
+}
+
 struct Shown {
     ink: Ink,
     /// How much bigger than usual the user wants it.
@@ -591,7 +601,7 @@ impl Shown {
             return None;
         }
         // A card that is still filling up keeps its full width, so that it does not jump.
-        let width = if stay.is_some() { widest(&lines) } else { WIDTH } + PAD.0 * 2.;
+        let width = if stay.is_some() { width_for(&lines) } else { WIDTH + PAD.0 + CLOCK.0 + CROSS + 7. };
         let height = height_for(&lines);
         let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2.) };
         let size = ((width * unit) as i32, (expected * unit) as i32);
@@ -671,7 +681,7 @@ impl Shown {
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
-        self.ink.set(compose(text, self.width - PAD.0 * 2., self.limit, false));
+        self.ink.set(compose(text, WIDTH, self.limit, false));
         self.ink.writing = stay.is_none();
         (self.stay, self.end, self.landing) = (stay, None, None);
     }
@@ -1392,7 +1402,7 @@ mod tests {
                 }
                 let mut ink = Ink::new(scale).unwrap();
                 ink.set(compose(text, WIDTH, MAX_LINES, true));
-                let (w, h) = (widest(&ink.lines) + PAD.0 * 2., height_for(&ink.lines));
+                let (w, h) = (width_for(&ink.lines), height_for(&ink.lines));
                 let at = (100, 50);
                 let edge = (SHADOW * scale) as usize;
                 let (cw, ch) = (((w * scale) as usize).min(wide - 100 - edge), ((h * scale) as usize).min(high - 50 - edge));
