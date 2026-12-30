@@ -16,6 +16,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 type Edges = (i32, i32, i32, i32);
 
+/// The user did what was marked, and what comes next has to be seen first.
+const MORE: &str = "The next steps";
+
 /// The most steps of a lesson or parts of a story. They come one at a time.
 const MOST_STEPS: usize = 8;
 /// The most things that are marked together.
@@ -536,8 +539,10 @@ impl ToolExecutor {
             _ => self.walk(way, &stops, snap, &mut stage, &mut words, cfg, &hub, live).await,
         }?;
         Ok(ExecutedAction {
+            // Not proven means that the lesson is not over, and the AI sends the steps that are left.
+            proven: result.0 != MORE,
             tool: "note".into(), summary: result.0.into(), output: result.1, duration_ms: started.elapsed().as_millis() as u64,
-            new_snapshot: None, attached_image: None, aborted_by_user: false, proven: true, still_opening: false,
+            new_snapshot: None, attached_image: None, aborted_by_user: false, still_opening: false,
         })
     }
 
@@ -605,19 +610,35 @@ impl ToolExecutor {
         loop {
             let (i, stop) = (course.at, &stops[course.at]);
             let app = |s: &Option<UiSnapshot>| s.as_ref().map_or(String::new(), |s| s.window.process_name.clone());
-            let target = match place.take() {
+            // A place in a picture stays right for as long as the same window is there.
+            let spot = match (place.take(), stop.place) {
+                (Some(target), _) => Some(target),
+                (None, Some(target)) if way == Way::Lesson && stop.name.is_empty() => {
+                    self.settle_page(&mut shown).await;
+                    let same = |now: &UiSnapshot, then: &UiSnapshot| now.window.hwnd == then.window.hwnd && now.window.rect == then.window.rect;
+                    shown.as_ref().zip(snap).is_none_or(|(now, then)| same(now, then)).then_some(target)
+                }
+                _ => None,
+            };
+            let target = match spot {
                 Some(target) => target,
                 None => tokio::select! {
-                    found = self.look_for(stop, &mut shown) => found.inspect_err(|_| {
-                        // The AI needs a few seconds now, and the user should not stand there alone.
-                        show_bubble(Bubble { text: "It looks different here. One moment, I'm finding it.".into(), near: Near::Mouse,
-                            buttons: Vec::new(), stay: Some(Duration::from_secs(4)) });
-                    }).map_err(|e| anyhow!(
-                        "Step {} of {} is not there: {e:#}. The user has done the steps before it. If the lesson is not finished, send the rest of it for the current screen.",
-                        i + 1, stops.len()))?,
+                    found = self.look_for(stop, &mut shown) => match found {
+                        Ok(target) => target,
+                        // Only a guess was wrong. The user did everything right, and is told so.
+                        Err(_) if i > 0 => {
+                            notch_line(live, "Good. Getting the next step");
+                            return Ok((MORE, format!(
+                                "The user did {i} of {} steps, all right. The next one, \"{}\", is not on this screen under that name. Send what is left of the lesson now, only with things from the current list or px.",
+                                stops.len(), stop.say)));
+                        }
+                        Err(e) => return Err(anyhow!("{e:#}. Nothing was marked yet. Send the lesson again, only with things from the current list or px.")),
+                    },
                     Some(Word::Stop) = words.recv() => return give_up(hub).await,
                 },
             };
+            // The same place twice: it was clicked in the step before, and now something is typed there.
+            let types = way == Way::Lesson && i > 0 && stop.name.is_empty() && stops[i - 1].place == stop.place;
             if way == Way::Lesson {
                 *DOING.lock() = format!("Teaching step by step in {}. The user is at step {} of {}: {}", app(&shown), i + 1, stops.len(), stop.say);
                 let left = stops[i..].iter().map(|s| (s.name.clone(), s.say.clone())).collect();
@@ -671,7 +692,9 @@ impl ToolExecutor {
             let end = tokio::time::Instant::now() + LEFT_ALONE;
             // Listening is not being stuck, and neither is typing.
             let help = tokio::time::Instant::now() + STUCK + pace(if aloud { stop.aloud().split_whitespace().count() } else { 0 });
-            let mut may_be_stuck = way == Way::Lesson && !only_seen && !writes;
+            let mut may_be_stuck = way == Way::Lesson && !only_seen && !writes && !types;
+            let typing = typed_and_rested(LEFT_ALONE);
+            tokio::pin!(typing);
             // This step until something leads away from it.
             loop {
                 let event = tokio::select! {
@@ -682,12 +705,20 @@ impl ToolExecutor {
                         has_told = true;
                         if only_seen { Event::Said(Word::Next) } else { Event::Told }
                     }
+                    _ = &mut typing, if types => Event::Touched(Touch::On(0)),
                     _ = tokio::time::sleep_until(help), if may_be_stuck => { may_be_stuck = false; Event::Stuck }
                     _ = tokio::time::sleep_until(end) => Event::Said(Word::Stop),
                 };
                 let mut act = course.on(event);
                 if event == Event::Touched(Touch::On(0)) && way == Way::Lesson {
                     if let Some(learned) = &mut learned { learned.add(&app(&shown), &stop.name); }
+                    // Nobody knows what was clicked in a picture. If they type there, that is part of it.
+                    if stop.name.is_empty() && !types && stops.get(i + 1).is_none_or(|n| n.place != stop.place) {
+                        tokio::select! {
+                            _ = typed_and_rested(Duration::from_millis(2500)) => {}
+                            Some(word) = words.recv() => if word == Word::Stop { act = Do::Stop; }
+                        }
+                    }
                     // Writing something is part of the step.
                     if writes && act != Do::End {
                         stage.quiet();
@@ -865,6 +896,18 @@ impl ToolExecutor {
         };
         self.execute_observed("click", &args, shown, cfg, true, Some(hub.clone())).await
             .map(|_| ()).map_err(|_| "I could not click it. Please click it yourself.")
+    }
+}
+
+/// Ends when the user has typed something and rests, or did not begin for this long.
+async fn typed_and_rested(begins: Duration) {
+    let since = Instant::now();
+    buadive_cursor::typed_keys();
+    let mut typed = false;
+    while typed || since.elapsed() < begins {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        typed |= buadive_cursor::typed_keys() > 0;
+        if typed && buadive_cursor::untouched_for() >= Duration::from_millis(1600) { return; }
     }
 }
 

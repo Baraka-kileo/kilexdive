@@ -199,7 +199,18 @@ fn only_sounds(s: &str) -> bool {
 /// While nothing runs, this speech asks for nothing and must not start a job: "mm-hmm", "hold on".
 pub fn is_only_noise(ev: &SteerEvent) -> bool {
     matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal)
-        && (only_sounds(&ev.text) || is_bare_hold(&ev.text))
+        && (only_sounds(&ev.text) || is_bare_hold(&ev.text) || is_lone_letter(&ev.text) || is_thanks(&ev.text))
+}
+
+/// Nice to hear, and nothing to do.
+fn is_thanks(text: &str) -> bool {
+    matches!(spoken_words(text).join(" ").as_str(), "thank you" | "thanks" | "thank you so much" | "thank you very much" | "bye" | "bye bye" | "asante" | "asante sana")
+}
+
+/// One letter is a cut off word or a sound of the room. In scripts without capitals it can be a word.
+fn is_lone_letter(text: &str) -> bool {
+    let mut letters = text.chars().filter(|c| c.is_alphanumeric());
+    letters.next().is_some_and(|c| c.is_lowercase() || c.is_uppercase()) && letters.next().is_none()
 }
 
 /// Speech that must not become part of the request: "um", "thank you", or a cough heard as "うん。".
@@ -1239,7 +1250,7 @@ mod tests {
 
     #[test]
     fn sounds_never_start_a_job() {
-        for text in ["Mm-hmm.", "Mhm", "Uh-huh.", "Hmm", "um, so", "Hold on.", "Wait", "..."] {
+        for text in ["Mm-hmm.", "Mhm", "Uh-huh.", "Hmm", "um, so", "Hold on.", "Wait", "...", "S", "Thank you.", "Asante sana."] {
             assert!(is_only_noise(&voice(1, text)), "{text}");
         }
         for text in ["Okay.", "Yes", "no", "yeah", "Hello", "Hmm, open YouTube", "wait for the page", "hold on to that file"] {

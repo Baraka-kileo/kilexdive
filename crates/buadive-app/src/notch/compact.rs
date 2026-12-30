@@ -5,10 +5,14 @@ use buadive_cursor::typography::{draw_text_at, fit, measure_text};
 
 type Area = (f32, f32, f32, f32);
 
-/// The open notch always has this width, so that it does not grow and shrink with its words.
+/// The island has this width during a job, so that it does not grow and shrink with its words.
 pub(super) const MAX_W: f32 = 400.;
+/// And this one while it only listens, or says a word or two.
+const SMALL_W: f32 = 232.;
+/// It floats this far below the edge of the screen.
+pub(super) const GAP: f32 = 6.;
 /// Width and height while nothing happens.
-pub(super) const REST: [f32; 2] = [66., 28.];
+pub(super) const REST: [f32; 2] = [64., 26.];
 /// Height of the first row, with the face, the text and the buttons at the right.
 const ROW: f32 = 42.;
 const TEXT_X: f32 = 51.;
@@ -155,6 +159,8 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
     } else {
         fit(&full, TEXT, bold, room)
     };
+    // One small and one large size. A job is always large.
+    let small = !rows.running && heard.is_empty() && !rows.show_compact_output && measure_text(&text, TEXT, bold) <= SMALL_W - TEXT_X - right;
     let mut h = ROW;
     let list = (h, rows.list.iter().map(|part| Part {
         text: fit(&part.text, SMALL, bold, MAX_W - TEXT_X - SIDE),
@@ -171,7 +177,7 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
             h += output.1.len() as f32 * LINE + 14.;
         }
     }
-    Layout { size: [MAX_W, h], mood, text, kind, progress, stop, listening: rows.listening, loader: rows.loader, list, output }
+    Layout { size: [if small { SMALL_W } else { MAX_W }, h], mood, text, kind, progress, stop, listening: rows.listening, loader: rows.loader, list, output }
 }
 
 fn part_height(part: &Part) -> f32 {
@@ -295,9 +301,14 @@ pub(super) fn paint(
     let mut frame = Pixmap::new(pw as u32, ph as u32)?;
     let open = open.clamp(0., 1.);
     let mut ink = Paint { anti_alias: true, ..Paint::default() };
-    ink.set_color(Color::from_rgba8(16, 24, 26, 255));
-    let body = notch_path(pw, ph, (13. + open * 6.) * scale)?;
-    frame.fill_path(&body, &ink, FillRule::Winding, Transform::identity(), None);
+    ink.set_color(Color::from_rgba8(0, 0, 0, 255));
+    let round = 21. * scale;
+    frame.fill_path(&island_path(pw, ph, round, 0.)?, &ink, FillRule::Winding, Transform::identity(), None);
+    // A thin light edge, so that it can be seen on black.
+    if let Some(edge) = island_path(pw, ph, round, 0.5 * scale) {
+        ink.set_color(Color::from_rgba8(255, 255, 255, 38));
+        frame.stroke_path(&edge, &ink, &Stroke { width: scale, ..Stroke::default() }, Transform::identity(), None);
+    }
 
     let mix = |a: f32, b: f32| a + (b - a) * open;
     motion.face.draw(&mut frame, mix(w * 0.5, 27.) * scale, mix(h * 0.5, ROW * 0.5 + 1.) * scale, mix(10., 14.5) * scale);
@@ -351,7 +362,7 @@ pub(super) fn paint(
         let (x, y) = (w - 10. - STOP_W * 0.5, ROW * 0.5);
         let shade = if hovered == NotchHit::Stop { 255 } else { 236 };
         fill(&mut frame, (x - 11., y - 11., x + 11., y + 11.), 11., Color::from_rgba8(shade, shade, shade, fade(255.)));
-        fill(&mut frame, (x - 4., y - 4., x + 4., y + 4.), 2., Color::from_rgba8(16, 24, 26, fade(255.)));
+        fill(&mut frame, (x - 4., y - 4., x + 4., y + 4.), 2., Color::from_rgba8(0, 0, 0, fade(255.)));
     }
     let now = layout.list.1.iter().position(|part| part.state == PartState::Open);
     let (mut top, mut above) = (layout.list.0, 0.);
@@ -368,7 +379,7 @@ pub(super) fn paint(
         let color = if look { Color::from_rgba8(255, 190, 92, fade(255.)) } else { Color::from_rgba8(255, 255, 255, fade(90.)) };
         fill(&mut frame, dot(4.5), 4.5, if part.state == PartState::Done || current { accent } else { color });
         if matches!(part.state, PartState::Open | PartState::Failed) {
-            fill(&mut frame, dot(2.6), 2.6, Color::from_rgba8(16, 24, 26, fade(255.)));
+            fill(&mut frame, dot(2.6), 2.6, Color::from_rgba8(0, 0, 0, fade(255.)));
         }
         let shade = if current { 1. } else { 0.7 };
         write(&mut frame, if current { bold } else { regular }, &part.text, SMALL, TEXT_X, y + 4.5, (255, 255, 255), shade);
@@ -443,6 +454,7 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         ("watching", false, NotchRows { loader: Some(0.1), ..base }),
         ("watched", true, NotchRows { loader: Some(0.6), watched: Some("your export"), ..base }),
         ("watching-too", true, NotchRows { loader: Some(0.3), listening: true, ..base }),
+        ("ready", true, NotchRows { listening: true, ..base }),
         ("listening", true, NotchRows { listening: true, speaking: true, partial: "Which bag is best for a week away", ..base }),
         ("working", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing three bags", steps: (1, 3), ..base }),
         ("list", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing hotels", steps: (1, 3), list: &PARTS, ..base }),
@@ -477,9 +489,11 @@ mod tests {
     }
 
     #[test]
-    fn the_notch_keeps_its_width() {
+    fn the_island_has_two_widths() {
         let sizes: Vec<[f32; 2]> = samples().iter().map(|(_, _, rows)| fitted(rows).size).collect();
-        assert!(sizes.iter().all(|s| s[0] == MAX_W), "the width never changes");
+        assert!(sizes.iter().all(|s| s[0] == MAX_W || s[0] == SMALL_W));
+        assert!(["working", "list", "listening", "reply"].iter().all(|n| fitted(&sample(n)).size[0] == MAX_W), "a job never changes it");
+        assert_eq!(fitted(&NotchRows { listening: true, ..sample("resting") }).size, [SMALL_W, ROW]);
         assert_eq!(fitted(&sample("working")).size[1], ROW);
         assert_eq!(fitted(&sample("listening")).size[1], ROW);
         assert!(fitted(&sample("list")).size[1] > ROW + PART * 3., "the list opens below");
@@ -505,8 +519,8 @@ mod tests {
         };
         let (none, one) = (draw(None), draw(Some(0.)));
         assert!(one != draw(Some(0.5)), "it moves");
-        let changed: Vec<usize> = none.pixels().iter().zip(one.pixels()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i % 132).collect();
-        assert!(!changed.is_empty() && changed.iter().all(|x| *x > 92), "only at the right side, away from the face");
+        let changed: Vec<usize> = none.pixels().iter().zip(one.pixels()).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i % 128).collect();
+        assert!(!changed.is_empty() && changed.iter().all(|x| *x > 88), "only at the right side, away from the face");
         // The mouse on it says what is watched, and the button there ends that.
         let open = fitted(&sample("watched"));
         assert_eq!(open.text, "Watching your export");

@@ -294,6 +294,13 @@ pub fn remove(name: &str) -> std::io::Result<()> {
     change(|l| l.retain(|s| s.name != name))
 }
 
+/// The AI found the way after something had changed. From now on that way is repeated.
+pub fn repair(name: &str, steps: Vec<Step>) -> bool {
+    let fits = |old: &Shortcut| !old.needs_ai() && !steps.is_empty() && steps.len() <= old.steps.len() * 2 + 2 && !steps.iter().any(|s| s.ai);
+    if !with(|l| l.iter().any(|s| s.name == name && fits(s))) { return false; }
+    change(|l| for s in l.iter_mut().filter(|s| s.name == name) { s.steps = steps.clone(); }).is_ok()
+}
+
 pub fn took(name: &str, ms: u64) {
     let _ = change(|l| for s in l.iter_mut().filter(|s| s.name == name) { s.took_ms = ms; });
 }
@@ -316,6 +323,18 @@ mod tests {
 
     fn did(tool: &str, args: Value) -> [TraceEvent; 2] {
         [TraceEvent::new(1, TraceEventKind::ToolCall, "", "").with_tool(tool, args), TraceEvent::new(1, TraceEventKind::ToolResult, "", "")]
+    }
+
+    #[test]
+    fn a_shortcut_learns_the_new_way() {
+        let steps = |tool: &str| steps_from(&did(tool, json!({"app": "Paint"})), "", "");
+        add(Shortcut { steps: steps("open_app"), ..one("Repair me") }).unwrap();
+        let new: Vec<Step> = [steps("open_app"), steps("open_app")].concat();
+        assert!(repair("Repair me", new.clone()));
+        assert_eq!(named("repair me").unwrap().steps, new);
+        assert!(!repair("Repair me", vec![]), "nothing was done, so the old way stays");
+        assert!(!repair("Repair me", new.repeat(9)), "far more than before is something else");
+        assert!(!repair("Nobody", new));
     }
 
     #[test]

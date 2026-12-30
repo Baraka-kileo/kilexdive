@@ -408,6 +408,19 @@ fn spring(at: &mut f32, speed: &mut f32, target: f32, rate: f32, dt: f32) {
     *speed = (*speed - rate * v * dt) * decay;
 }
 
+/// Like `spring`, but it goes a little too far and comes back, as something soft would.
+fn soft_spring(at: &mut f32, speed: &mut f32, target: f32, dt: f32) {
+    const RATE: f32 = 21.;
+    const FIRM: f32 = 0.8;
+    let turn = RATE * (1. - FIRM * FIRM).sqrt();
+    let off = *at - target;
+    let side = (*speed + FIRM * RATE * off) / turn;
+    let fade = (-FIRM * RATE * dt).exp();
+    let (sin, cos) = (turn * dt).sin_cos();
+    *at = target + fade * (off * cos + side * sin);
+    *speed = -FIRM * RATE * (*at - target) + fade * turn * (side * cos - off * sin);
+}
+
 /// Everything the notch shows, read once per frame.
 struct View {
     voice: buadive_voice::VoiceUiState,
@@ -559,7 +572,7 @@ fn tick_notch_animation(hwnd: Window) {
         let wanted = if st.expanded { layout.size } else { compact::REST };
         let mut resting = true;
         for (i, goal) in wanted.into_iter().enumerate() {
-            spring(&mut st.size[i], &mut st.size_vel[i], goal, 20.0, dt);
+            soft_spring(&mut st.size[i], &mut st.size_vel[i], goal, dt);
             if (st.size[i] - goal).abs() < 0.2 && st.size_vel[i].abs() < 1.0 {
                 (st.size[i], st.size_vel[i]) = (goal, 0.0);
             } else {
@@ -668,8 +681,8 @@ fn a_reply_stays_until_it_is_hidden_and_a_new_one_shows_again() {
 fn the_notch_settles_at_its_new_size() {
     let (mut at, mut speed) = (66., 0.);
     for _ in 0..60 {
-        spring(&mut at, &mut speed, 300., 20., 0.016);
-        assert!((66. ..=300.5).contains(&at));
+        soft_spring(&mut at, &mut speed, 300., 0.016);
+        assert!((66. ..=305.).contains(&at));
     }
     assert!((at - 300f32).abs() < 0.2 && speed.abs() < 1.);
 }
@@ -742,15 +755,22 @@ fn wrap_text_lines(
     out
 }
 
-fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
-    let r = bottom_r.min(w * 0.45).min(h * 0.85);
+/// The island: round at every corner, and `edge` smaller on all sides.
+fn island_path(w: f32, h: f32, r: f32, edge: f32) -> Option<tiny_skia::Path> {
+    let r = (r.min(w * 0.5).min(h * 0.5) - edge).max(0.);
+    // This far along the side, a curve is a part of a circle.
+    let k = r * 0.4477;
+    let (l, t, w, h) = (edge, edge, w - edge, h - edge);
     let mut pb = PathBuilder::new();
-    pb.move_to(0.0, 0.0);
-    pb.line_to(w, 0.0);
+    pb.move_to(l + r, t);
+    pb.line_to(w - r, t);
+    pb.cubic_to(w - k, t, w, t + k, w, t + r);
     pb.line_to(w, h - r);
-    pb.quad_to(w, h, w - r, h);
-    pb.line_to(r, h);
-    pb.quad_to(0.0, h, 0.0, h - r);
+    pb.cubic_to(w, h - k, w - k, h, w - r, h);
+    pb.line_to(l + r, h);
+    pb.cubic_to(l + k, h, l, h - k, l, h - r);
+    pb.line_to(l, t + r);
+    pb.cubic_to(l, t + k, l + k, t, l + r, t);
     pb.close();
     pb.finish()
 }

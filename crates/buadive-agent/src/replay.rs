@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// How long an item may take to appear. A slow page is still quicker than asking the AI.
 const APPEARS: Duration = Duration::from_secs(8);
+/// The right window is open and nothing on it moves any more, so nothing more will come.
+const STANDS_STILL: Duration = Duration::from_millis(2500);
 /// After this long the window is asked for the name, because the usual list leaves some items out.
 const ASK_FOR_IT: Duration = Duration::from_millis(700);
 
@@ -53,6 +55,18 @@ fn pick<'a>(nodes: &'a [UiNode], item: &'a Item) -> Option<&'a UiNode> {
         n if n > 1 && n == item.of => found.get(item.nth).copied(),
         _ => None,
     }
+}
+
+/// The one item whose name changed only a little, such as "Liked Songs, pinned" that is no longer pinned.
+fn nearly<'a>(nodes: &'a [UiNode], item: &Item) -> Option<&'a UiNode> {
+    let was = words(&item.name);
+    if was.len() < 3 { return None; }
+    let mut alike = nodes.iter().filter(|n| n.role == item.role && n.is_enabled && !n.is_protected && !n.rect.is_empty() && {
+        let is = words(&n.name);
+        let shared = was.iter().filter(|w| is.contains(w)).count();
+        shared >= 3 && shared * 10 >= was.len().max(is.len()) * 7
+    });
+    alike.next().filter(|_| alike.next().is_none())
 }
 
 /// Adds what the step was done on and in which program, so that it can be saved and found again.
@@ -117,6 +131,7 @@ impl AgentHarness {
             return Some(args);
         }
         let started = Instant::now();
+        let mut moved = started;
         loop {
             if let Some(now) = snap.as_mut().filter(|s| in_app(s, step)) {
                 let Some(item) = &step.item else { return Some(args) };
@@ -127,18 +142,25 @@ impl AgentHarness {
                         now.nodes.push(node.clone());
                     }
                 }
-                if let Some(node) = pick(&now.nodes, item) {
+                // What sends or deletes must have exactly its name.
+                let loose = started.elapsed() >= ASK_FOR_IT && !asks_first(step, "");
+                if let Some(node) = pick(&now.nodes, item).or_else(|| loose.then(|| nearly(&now.nodes, item)).flatten()) {
                     let map = args.as_object_mut()?;
                     map.insert("id".into(), json!(node.id));
                     map.insert("name".into(), json!(node.name));
                     return Some(args);
                 }
             }
-            if started.elapsed() >= APPEARS {
+            let here = snap.as_ref().is_some_and(|s| in_app(s, step));
+            if started.elapsed() >= APPEARS || (here && moved.elapsed() >= STANDS_STILL) {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
-            *snap = self.executor.uia.snapshot_foreground(90).await.ok();
+            let fresh = self.executor.uia.snapshot_foreground(90).await.ok();
+            if !snap.as_ref().zip(fresh.as_ref()).is_some_and(|(before, now)| crate::ahead::at_rest(before, now)) {
+                moved = Instant::now();
+            }
+            *snap = fresh;
         }
     }
 
@@ -263,6 +285,16 @@ mod tests {
         let mut secret = node("e5", "Password");
         secret.is_protected = true;
         assert!(pick(&[secret], &item("Password", 0, 1)).is_none());
+    }
+
+    #[test]
+    fn a_name_that_changed_a_little_is_still_found() {
+        let item = |name: &str| Item { name: name.into(), role: "btn".into(), nth: 0, of: 1 };
+        let nodes = [node("e1", "Liked Songs Baraka"), node("e2", "Save all"), node("e3", "Save as a new file"), node("e4", "Save as a new copy")];
+        assert_eq!(nearly(&nodes, &item("Liked Songs Pinned Baraka")).unwrap().id, "e1");
+        assert!(nearly(&nodes, &item("Save")).is_none(), "short names must be exact");
+        assert!(nearly(&nodes, &item("Save as a new page")).is_none(), "two are alike, so neither is taken");
+        assert!(nearly(&nodes, &item("Delete these songs now")).is_none());
     }
 
     #[test]

@@ -131,7 +131,7 @@ pub(crate) fn may_start_early(step: &PlannedStep, snap: Option<&UiSnapshot>, scr
 }
 
 /// Two readings of a page that has stopped growing. The list has a limit, so its length says nothing.
-fn at_rest(before: &UiSnapshot, now: &UiSnapshot) -> bool {
+pub(crate) fn at_rest(before: &UiSnapshot, now: &UiSnapshot) -> bool {
     let known = |n: &&UiNode| !before.nodes.iter().any(|b| b.name == n.name && b.role == n.role);
     now.nodes.len() >= 5 && now.window.title == before.window.title && now.nodes.iter().filter(known).count() <= 2
 }

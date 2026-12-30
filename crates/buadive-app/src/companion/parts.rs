@@ -29,6 +29,11 @@ line_icon!(I_BRAIN, "brain", r#"<path d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.
 line_icon!(I_SAFE, "safe", r#"<path d="M12 3 4.5 6v5.5c0 4.7 3.2 7.7 7.5 9.5 4.3-1.8 7.5-4.8 7.5-9.5V6z"/><path d="M8.8 12l2.3 2.3 4.2-4.6"/>"#);
 line_icon!(I_LOCK, "lock", r#"<rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7.7a4 4 0 0 1 8 0v2.8"/>"#);
 line_icon!(I_KEY, "key", r#"<rect x="2.8" y="6" width="18.4" height="12" rx="2.5"/><path d="M6.5 10h.1M10 10h.1M13.5 10h.1M17 10h.1M8 14h8"/>"#);
+line_icon!(I_GLOBE, "globe", r#"<circle cx="12" cy="12" r="8.7"/><path d="M3.3 12h17.4M12 3.3c2.6 2.4 3.8 5.3 3.8 8.7s-1.2 6.300-3.800 8.700c-2.600-2.400-3.800-5.300-3.800-8.700S9.400 5.700 12 3.300z"/>"#);
+line_icon!(I_WINDOW, "window", r#"<rect x="3.2" y="4.5" width="17.6" height="15" rx="2.6"/><path d="M3.2 9h17.6M6.300 6.800h.1M8.900 6.800h.1"/>"#);
+line_icon!(I_FOLDER, "folder", r#"<path d="M3.300 7a2 2 0 0 1 2-2h4l2.200 2.600h7.200a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5.300a2 2 0 0 1-2-2z"/>"#);
+line_icon!(I_TYPE, "type", r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#);
+line_icon!(I_TAP, "tap", r#"<path d="M6 4.500l12.500 5.200-5.200 1.900-2 5.200z"/><path d="M14 14.500l4.500 4.500"/>"#);
 pub(super) static I_PLAY: Icon = Icon { name: "doable-play", view: 24.0, body: r#"<path d="M8 5.2v13.6L19 12z" fill="currentColor"/>"# };
 pub(super) static I_STOP: Icon = Icon { name: "doable-stop", view: 24.0, body: r#"<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>"# };
 
@@ -40,6 +45,16 @@ static EYES_HAPPY: Icon = Icon { name: "doable-eyes-happy", view: 100.0, body: r
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mood { Calm, Listening, Happy }
+
+static EYES_SHUT: Icon = Icon { name: "doable-eyes-shut", view: 100.0, body: r#"<path d="M50 38H60M65 38H75" stroke="currentColor" stroke-width="4.5" stroke-linecap="round"/>"# };
+
+/// The large face on Home. It breathes and blinks.
+pub(super) fn living_face(size: f32, mood: Mood, shut: bool) -> El {
+    el().size(size, size).key("living-face").looping(rune::LoopSpec::scale(3.8, 0., 0.975, 1.03).fps(24.))
+        .child(if shut && mood == Mood::Calm {
+            el().size(size, size).child(icon(&FACE, size).color(accent()).absolute(0., 0.)).child(icon(&EYES_SHUT, size).color(Color::srgb(0x2A0616)).absolute(0., 0.))
+        } else { face(size, mood) })
+}
 
 pub(super) fn face(size: f32, mood: Mood) -> El {
     let eyes = match mood { Mood::Calm => &EYES, Mood::Listening => &EYES_WIDE, Mood::Happy => &EYES_HAPPY };
@@ -103,7 +118,7 @@ pub(super) fn button(kind: Kind, ic: Option<&'static Icon>, words: &str, key: im
         Kind::Bare => (Color::TRANSPARENT, bg_elevated(), text_muted()),
     };
     row().key(key.into()).h(40.).px(if ic.is_some() { 14. } else { 17. }).gap(7.).center().radius(10.).fill(fill).hover(over)
-        .role("button").label(words.to_owned()).on_press(act)
+        .press_scale(0.96).role("button").label(words.to_owned()).on_press(act)
         .children(ic.map(|i| icon(i, 16.).color(ink)))
         .child(say(words, 13.5, 560., ink))
 }
@@ -174,60 +189,120 @@ pub(super) fn keys(chord: &str) -> El {
     }))
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum Scene { Doc, Sheet, Mail, Slides, Plan, Shop, Files, Options }
+/// A picture for each kind of work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Scene { Calc, Options, Files, Paint, Notes, Sheet, Slides, Mail, Web, Shop, Plan, Doc, Music, Chat, App, Teach }
 
-/// A small desktop at work, drawn in a box of 160 by 100 and made `z` times as large.
-pub(super) fn scene(what: Scene, z: f32) -> El {
-    use Scene::*;
-    let c = Color::srgb;
-    let (title, back) = match what {
-        Doc => (c(0x2F6FED), c(0x3A3358)), Sheet => (c(0x1F9D61), c(0x22463D)), Mail => (c(0xE0563F), c(0x4E2F38)), Slides => (c(0xE8742C), c(0x4F3A2C)),
-        Plan => (c(0x7A5AF0), c(0x382F5C)), Shop => (c(0x3F74FF), c(0x2B3B62)), Files => (c(0xF0A71C), c(0x4D412A)), Options => (c(0x68606C), c(0x3A3440)),
+macro_rules! picture_files { ($($name:ident $file:literal),+) => { [$((Scene::$name, include_bytes!(concat!("../../../../assets/scenes/", $file, ".png")).as_slice())),+] } }
+static PICTURES: [(Scene, &[u8]); 16] = picture_files!(Calc "calc", Options "options", Files "files", Paint "paint", Notes "notes", Sheet "sheet", Slides "slides", Mail "mail",
+    Web "web", Shop "shop", Plan "plan", Doc "doc", Music "music", Chat "chat", App "app", Teach "teach");
+
+/// Half as wide and half as high, so that a small picture stays clean.
+fn halved(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            for c in 0..4 {
+                let at = |dx: usize, dy: usize| u32::from(rgba[((y * 2 + dy) * w + x * 2 + dx) * 4 + c]);
+                out.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Each picture is unpacked once, when it is first seen: whole, half and quarter.
+fn pixels_of(what: Scene, wide: f32) -> &'static rune::Pixels {
+    static MADE: [std::sync::OnceLock<[&'static rune::Pixels; 3]>; 16] = [const { std::sync::OnceLock::new() }; 16];
+    let at = PICTURES.iter().position(|p| p.0 == what).unwrap_or(0);
+    let sizes = MADE[at].get_or_init(|| {
+        let keep = |w: usize, h: usize, rgba: Vec<u8>| -> &'static rune::Pixels { Box::leak(Box::new(rune::Pixels::from_rgba(w as u32, h as u32, rgba))) };
+        let Ok(whole) = tiny_skia::Pixmap::decode_png(PICTURES[at].1) else { return [keep(1, 1, vec![0; 4]); 3] };
+        let (w, h) = (whole.width() as usize, whole.height() as usize);
+        let half = halved(whole.data(), w, h);
+        let quarter = halved(&half, w / 2, h / 2);
+        [keep(w, h, whole.data().to_vec()), keep(w / 2, h / 2, half), keep(w / 4, h / 4, quarter)]
+    });
+    if wide > 200. { sizes[0] } else if wide > 90. { sizes[1] } else { sizes[2] }
+}
+
+pub(super) fn scene_pixels(what: Scene) -> &'static rune::Pixels { pixels_of(what, 640.) }
+
+/// The picture, `wide` and in its own shape.
+pub(super) fn scene(what: Scene, wide: f32, round: f32) -> El {
+    el().size(wide, wide * 0.625).radius(round).pixels(pixels_of(what, wide))
+}
+
+/// What a task or shortcut looks like. It only chooses a picture, so a program that is not known here gets the one for all.
+pub(super) fn looks_like(steps: &[buadive_core::shortcuts::Step], answer: &str) -> Scene {
+    const PROGRAMS: [(&str, Scene); 30] = [
+        ("calc", Scene::Calc), ("settings", Scene::Options), ("systemsettings", Scene::Options), ("control panel", Scene::Options), ("explorer", Scene::Files), ("paint", Scene::Paint), ("photos", Scene::Paint),
+        ("notepad", Scene::Notes), ("sticky", Scene::Notes), ("excel", Scene::Sheet), ("sheets", Scene::Sheet), ("powerp", Scene::Slides), ("slides", Scene::Slides), ("word", Scene::Doc), ("docs", Scene::Doc), ("acro", Scene::Doc),
+        ("outlook", Scene::Mail), ("mail", Scene::Mail), ("calendar", Scene::Plan), ("clock", Scene::Plan), ("spotify", Scene::Music), ("music", Scene::Music), ("youtube", Scene::Music), ("vlc", Scene::Music),
+        ("amazon", Scene::Shop), ("ebay", Scene::Shop), ("chrome", Scene::Web), ("edge", Scene::Web), ("firefox", Scene::Web), ("http", Scene::Web),
+    ];
+    let known = |text: &str| { let text = text.to_lowercase(); PROGRAMS.iter().find(|(name, _)| text.contains(name)).map(|p| p.1) };
+    let word = |s: &buadive_core::shortcuts::Step, key: &str| s.args.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    // What was opened says more than where that was started from.
+    let opened = steps.iter().find_map(|s| match s.tool.as_str() {
+        "open_app" => Some(known(&word(s, "app")).unwrap_or(Scene::App)),
+        "open_path" => Some(Scene::Files),
+        "open_url" if word(s, "url").starts_with("ms-settings") => Some(Scene::Options),
+        "open_url" => { let url = word(s, "url"); known(url.split(['?', '#']).next().unwrap_or("")).or(Some(Scene::Web)) }
+        "switch_tab" => known(&word(s, "target")),
+        _ => None,
+    });
+    opened.or_else(|| steps.iter().find_map(|s| known(&s.app)))
+        .unwrap_or(if answer.trim().is_empty() || steps.iter().any(|s| !s.ai) { Scene::App } else { Scene::Chat })
+}
+
+/// Two colours for each kind of thing, so that no two signs next to each other look the same.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tone { Pink, Blue, Amber, Green, Violet, Orange, Teal, Grey }
+
+/// A white sign on a small coloured tile.
+pub(super) fn badge(ic: &'static Icon, tone: Tone, size: f32) -> El {
+    let (top, low) = match tone {
+        Tone::Pink => (0xFF8CC6, 0xF0287F), Tone::Blue => (0x62B6FF, 0x2563F0), Tone::Amber => (0xFFC83D, 0xEB7A00), Tone::Green => (0x4FE08F, 0x0C9A52),
+        Tone::Violet => (0xB794FF, 0x6B3BEF), Tone::Orange => (0xFF9A62, 0xE23D28), Tone::Teal => (0x4FE3D2, 0x0B8C93), Tone::Grey => (0x9A9AA6, 0x575763),
     };
-    let ink = |a: f32| c(0x2A2430).alpha(a);
-    let b = |x: f32, y: f32, w: f32, h: f32, r: f32, color: Color| el().size(w * z, h * z).radius(r * z).fill(color).absolute(x * z, y * z);
-    let hit = |x: f32, y: f32, w: f32, h: f32| el().size(w * z, h * z).radius(3. * z).fill(accent().alpha(0.16)).border(1.3 * z, accent()).absolute(x * z, y * z);
-    let line = |x: f32, y: f32, w: f32| b(x, y, w, 3., 1.5, ink(0.18));
-    let mut all = el().size(160. * z, 100. * z).fill(back).clip_rounded(0.)
-        .child(b(-20., 62., 120., 90., 45., c(0xFFFFFF).alpha(0.07))).child(b(80., 74., 120., 90., 45., c(0).alpha(0.14)))
-        .child(b(24., 15., 112., 85., 5., c(0xFFFFFF)))
-        .child(b(24., 15., 112., 11., 5., c(0xF1EDF2))).child(b(24., 21., 112., 5., 0., c(0xF1EDF2)))
-        .child(b(29., 18.5, 4., 4., 1.2, title)).child(b(36., 19., 26., 3., 1.5, ink(0.35)));
-    let (marks, at): (Vec<El>, (f32, f32)) = match what {
-        Doc => (vec![b(33., 33., 44., 5., 2., ink(0.75)), line(33., 44., 92.), line(33., 51., 84.), hit(31., 57., 84., 9.), line(33., 60., 78.), line(33., 70., 90.), line(33., 77., 60.)], (106., 62.)),
-        Sheet => {
-            let mut m = vec![b(31., 32., 98., 9., 1., c(0xE3F4EA))];
-            for r in 0..4 { let y = 35. + 12. * r as f32; for (x, w) in [(35., 22.), (70., 16.), (102., 18.)] { m.push(b(x, y, w, 3., 1.5, ink(if r == 0 { 0.5 } else { 0.2 }))); } m.push(b(31., y + 8., 98., 0.7, 0., ink(0.12))); }
-            m.push(hit(31., 55., 98., 11.));
-            (m, (110., 61.))
-        }
-        Mail => (vec![b(33., 33., 52., 4., 2., ink(0.7)), line(33., 43., 26.), line(33., 50., 88.), line(33., 57., 70.), b(33., 68., 26., 12., 3., c(0x2F6FED)), b(39., 72.5, 14., 3., 1.5, c(0xFFFFFF)), hit(31., 66., 30., 16.)], (52., 76.)),
-        Slides => (vec![b(30., 32., 20., 13., 2., c(0xEDE8EF)), b(30., 49., 20., 13., 2., c(0xEDE8EF)), b(30., 66., 20., 13., 2., c(0xEDE8EF)), b(56., 32., 73., 50., 3., c(0x22304F)), b(63., 41., 40., 5., 2., c(0xFFFFFF)),
-            b(63., 62., 6., 12., 1., c(0xFF8CC3)), b(73., 56., 6., 18., 1., c(0xFF8CC3)), b(83., 50., 6., 24., 1., c(0xFF8CC3)), hit(54., 30., 77., 54.)], (112., 66.)),
-        Plan => {
-            let mut m = Vec::new();
-            for d in 0..5 { let x = 31. + 20. * d as f32; m.push(b(x + 3., 32., 11., 3., 1.5, ink(0.45))); for r in 0..3 { m.push(b(x, 39. + 15. * r as f32, 17., 12., 2., c(if (d * 2 + r) % 3 == 1 { 0xD6CBFB } else { 0xF3F0F5 }))); } }
-            m.push(hit(70., 53., 19., 14.));
-            (m, (82., 62.))
-        }
-        Shop => (vec![b(31., 33., 29., 26., 3., c(0xFFD9C9)), b(65., 33., 29., 26., 3., c(0xCFE0FF)), b(99., 33., 29., 26., 3., c(0xD5F1DE)), line(31., 63., 20.), line(65., 63., 20.), line(99., 63., 20.),
-            b(31., 70., 13., 4., 2., ink(0.65)), b(65., 70., 13., 4., 2., ink(0.65)), b(99., 70., 13., 4., 2., ink(0.65)), hit(62., 30., 35., 48.)], (84., 66.)),
-        Files => {
-            let mut m = Vec::new();
-            for r in 0..4 { let y = 33. + 12.5 * r as f32; m.push(b(33., y, 9., 7., 1.5, c(0xF6B73C))); m.push(b(47., y + 2., 34., 3., 1.5, ink(0.45))); m.push(b(112., y + 2., 14., 3., 1.5, ink(0.2))); }
-            m.push(hit(30., 43., 99., 12.));
-            (m, (92., 50.))
-        }
-        Options => {
-            let mut m = Vec::new();
-            for r in 0..4 { let y = 34. + 12. * r as f32; m.push(b(34., y, 36., 3., 1.5, ink(0.45))); m.push(b(112., y - 2., 13., 7., 3.5, if r == 1 { accent() } else { ink(0.2) })); m.push(b(if r == 1 { 118.5 } else { 112.8 }, y - 1.2, 5.4, 5.4, 2.7, c(0xFFFFFF))); }
-            m.push(hit(108., 41., 21., 13.));
-            (m, (120., 50.))
-        }
+    row().size(size, size).center().radius(size * 0.29).linear_gradient(std::f32::consts::PI, [(0., Color::srgb(top)), (1., Color::srgb(low))])
+        .border_gradient(1., Color::srgb(0xFFFFFF).alpha(0.35), Color::srgb(0xFFFFFF).alpha(0.04))
+        .child(icon(ic, size * 0.58).color(Color::srgb(0xFFFFFF)))
+}
+
+/// The sign for one step.
+pub(super) fn step_badge(step: &buadive_core::shortcuts::Step, size: f32) -> El {
+    if step.ai { return row().size(size, size).center().radius(size * 0.29).fill(accent().alpha(0.18)).child(face(size * 0.66, Mood::Calm)); }
+    let (ic, tone) = match step.tool.as_str() {
+        "open_url" => (&I_GLOBE, Tone::Blue), "open_app" => (&I_WINDOW, Tone::Violet), "open_path" => (&I_FOLDER, Tone::Amber), "switch_tab" => (&I_WINDOW, Tone::Teal),
+        "type_text" | "set_value" => (&I_TYPE, Tone::Green), "hotkey" => (&I_KEY, Tone::Grey), "scroll" => (&I_DOWN, Tone::Grey), "toggle" => (&I_GEAR, Tone::Orange),
+        _ => (&I_TAP, Tone::Pink),
     };
-    all = all.children(marks);
-    all.child(pointer(0, 17. * z).absolute(at.0 * z, at.1 * z))
+    badge(ic, tone, size)
+}
+
+/// Words of the AI without its marks: "**Total:** 5" is "Total: 5", and a list gets dots.
+pub(super) fn plain(words: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in words.trim().lines().filter(|l| !l.trim_start().starts_with("~~~") && !l.trim_start().starts_with("```")) {
+        let line = line.trim().trim_start_matches('#').trim_start().replace("**", "").replace('`', "");
+        if line.chars().all(|c| "|-: ".contains(c)) && line.contains("--") { continue; }
+        let line = line.strip_prefix("- ").or(line.strip_prefix("* ")).map_or(line.clone(), |rest| format!("•  {rest}"));
+        let line = if line.starts_with('|') { line.trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("   ") } else { line };
+        if !(line.is_empty() && out.last().is_none_or(String::is_empty)) { out.push(line); }
+    }
+    out.join("\n")
+}
+
+/// It comes up softly, one after the other.
+pub(super) fn arrives(one: El, nth: usize) -> El {
+    one.transition(rune::Transition::offset(0., 14.).combined(rune::Transition::opacity())).enter_delay(0.035 * nth.min(10) as f32)
+}
+
+/// A button that is only a round play sign, on top of a picture.
+pub(super) fn play(size: f32) -> El {
+    row().size(size, size).center().radius(size * 0.5).fill(Color::srgb(0xFFFFFF)).child(icon(&I_PLAY, size * 0.5).color(Color::srgb(0x111114)))
 }
 
 /// The soft light at the top of Home.

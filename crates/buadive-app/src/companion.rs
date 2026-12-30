@@ -51,19 +51,19 @@ static ICON_WIN_CLOSE: Icon = Icon {
 static DARK: AtomicBool = AtomicBool::new(true);
 fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
 fn shade(dark: u32, light: u32) -> Color { Color::srgb(if is_dark() { dark } else { light }) }
-fn bg_void() -> Color { shade(0x151116, 0xFFFFFF) }
-fn bg_sidebar() -> Color { shade(0x0F0C10, 0xF6F4F6) }
-fn bg_surface() -> Color { shade(0x1F1A21, 0xF8F6F8) }
-fn bg_elevated() -> Color { shade(0x2B252D, 0xECE8ED) }
-fn bg_hover() -> Color { shade(0x383039, 0xE2DCE3) }
+fn bg_void() -> Color { shade(0x000000, 0xFFFFFF) }
+fn bg_sidebar() -> Color { shade(0x000000, 0xF7F7F9) }
+fn bg_surface() -> Color { shade(0x111113, 0xF6F6F8) }
+fn bg_elevated() -> Color { shade(0x1D1D20, 0xEAEAEE) }
+fn bg_hover() -> Color { shade(0x2A2A2F, 0xDFDFE5) }
 /// The chosen one of a few small buttons.
-fn bg_chosen() -> Color { shade(0x4A404C, 0xFFFFFF) }
-fn bg_code() -> Color { shade(0x100D11, 0xF1EEF2) }
-fn border_subtle() -> Color { shade(0x352E38, 0xE2DCE3) }
-fn border_strong() -> Color { shade(0x4A414D, 0xCFC7D1) }
-fn text_primary() -> Color { shade(0xF7F3F6, 0x1B151C) }
-fn text_muted() -> Color { shade(0xAEA5AE, 0x675E69) }
-fn text_dim() -> Color { shade(0x8D838F, 0x7D737F) }
+fn bg_chosen() -> Color { shade(0x3C3C43, 0xFFFFFF) }
+fn bg_code() -> Color { shade(0x0A0A0B, 0xF0F0F3) }
+fn border_subtle() -> Color { shade(0x222226, 0xE1E1E6) }
+fn border_strong() -> Color { shade(0x3A3A41, 0xCACAD2) }
+fn text_primary() -> Color { shade(0xF7F7F9, 0x141417) }
+fn text_muted() -> Color { shade(0xA3A3AD, 0x5F5F69) }
+fn text_dim() -> Color { shade(0x82828D, 0x74747F) }
 fn good() -> Color { shade(0x4ADE80, 0x15803D) }
 fn bad() -> Color { shade(0xF87171, 0xB91C1C) }
 /// The chosen colour, light enough on dark and dark enough on white.
@@ -1153,7 +1153,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
         .w_full()
         .h(34.0)
         .fill(bg_void())
-        .border_sides([0.0, 0.0, 1.0, 0.0], border_subtle())
         .items_center()
         .child(
             row()
@@ -1163,13 +1162,6 @@ fn build_custom_titlebar(s: &CompanionState) -> El {
                 .gap(8.0)
                 .items_center()
                 .window_drag()
-                .child(parts::face(17., parts::Mood::Calm))
-                .child(
-                    text(parts::NAME)
-                        .font(inter_style(11.5, 550.0).lh(14.0))
-                        .color(text_muted()),
-                )
-                .child(el().w(8.0))
                 .child(status_pill)
                 .child(el().grow(1.0)),
         )
@@ -1713,10 +1705,14 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             pulse_rt.spawn(async move {
                 let mut was_active = false;
                 let mut was_running = false;
+                let mut beat = 0u32;
                 let mut voice_state = None;
                 let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
+                    // The face on Home blinks now and then.
+                    beat = (beat + 1) % 43;
+                    if beat <= 1 { pulse_handle.update(move |s, _| if s.tab == ActiveTab::Home { s.p.blink = beat == 0; }); }
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
                         pulse_handle.quit();
                         break;

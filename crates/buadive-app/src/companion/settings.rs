@@ -10,8 +10,8 @@ pub(super) const CONTROL: usize = 3;
 pub(super) const PRIVACY: usize = 4;
 pub(super) const START: usize = 5;
 
-static SECTIONS: [(&str, &Icon); 6] =
-    [("Appearance", &I_LOOK), ("Voice", &I_MIC), ("AI", &I_BRAIN), ("Control", &I_SAFE), ("Privacy", &I_LOCK), ("Start and keys", &I_KEY)];
+static SECTIONS: [(&str, &Icon, Tone); 6] =
+    [("Appearance", &I_LOOK, Tone::Pink), ("Voice", &I_MIC, Tone::Orange), ("AI", &I_BRAIN, Tone::Violet), ("Control", &I_SAFE, Tone::Green), ("Privacy", &I_LOCK, Tone::Blue), ("Start and keys", &I_KEY, Tone::Grey)];
 
 /// For the search: each setting, other words for it, and its section.
 const FIND: [(&str, &str, usize); 41] = [
@@ -52,12 +52,12 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
     let find = TextInput::new(&s.p.settings_find).width(None).height(40.).placeholder("Search").on_edit(|s: &mut CompanionState| &mut s.p.settings_find)
         .build(k).label("Search settings");
     let nav = col().w(208.).gap(3.).child(el().pl(6.).pb(14.).child(h1("Settings"))).child(find).child(el().h(7.))
-        .children(SECTIONS.iter().enumerate().map(|(i, &(name, ic))| {
+        .children(SECTIONS.iter().enumerate().map(|(i, &(name, ic, tone))| {
             let on = s.settings_page == i && wanted.is_empty();
             row().key(format!("section-{i}")).w_full().h(42.).px(12.).gap(11.).items_center().radius(11.).role("button").label(name)
                 .fill(if on { bg_elevated() } else { Color::TRANSPARENT }).hover(if on { bg_elevated() } else { bg_surface() })
                 .on_press(move |s: &mut CompanionState| { s.settings_page = i; s.p.settings_find = TextEdit::new(""); s.p.sure = None; })
-                .child(icon(ic, 18.).color(if on { accent() } else { text_muted() }))
+                .child(badge(ic, tone, 25.))
                 .child(say(name, 14., if on { 600. } else { 480. }, if on { text_primary() } else { text_muted() }))
         }));
     let (heading, inside) = if wanted.is_empty() {

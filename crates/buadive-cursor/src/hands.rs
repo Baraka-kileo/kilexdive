@@ -28,6 +28,16 @@ pub(crate) fn holds_command() -> bool {
     platform::holds_command()
 }
 
+/// Writing keys pressed since the last call.
+pub fn typed_keys() -> usize {
+    platform::keys_pressed()
+}
+
+/// How long nobody touched the mouse or the keyboard.
+pub fn untouched_for() -> Duration {
+    platform::idle()
+}
+
 impl Hands {
     /// What was moved or pressed until now does not count: it was us, or an answer to our question.
     pub fn rest(&mut self) {

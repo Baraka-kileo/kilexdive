@@ -685,7 +685,9 @@ impl AgentHarness {
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
         let mut last_action_report = String::new();
-        let mut lesson_lost = false;
+        let mut lesson_lost = 0;
+        // A shortcut that no longer fitted the screen, and the words it was started with.
+        let mut repairs: Option<(String, String)> = None;
         let mut last_tool_sig = String::new();
         let mut repeat_count = 0usize;
         let mut recovery_note = mouse_note;
@@ -1155,6 +1157,7 @@ impl AgentHarness {
                         }
                         crate::replay::End::HandOver(note) => {
                             half_done = count > 0;
+                            if !note.is_empty() && !saved.needs_ai() { repairs = Some((saved.name.clone(), input.text.clone())); }
                             if half_done { last_action_report = note.clone(); }
                             recovery_note = note;
                         }
@@ -4435,7 +4438,8 @@ impl AgentHarness {
                                 if let Some(way) = crate::lesson::way(&exec.tool, &planned.args) {
                                     // The user has clicked since, so nothing is where it was.
                                     if pinned_hwnd.is_none() { last_snap = None; }
-                                    if way == crate::lesson::Way::Choose {
+                                    lesson_lost = 0;
+                                    if way == crate::lesson::Way::Choose || !exec.proven {
                                         // What comes next depends on the choice.
                                         plan_log.failed(&planned_for.text);
                                         break;
@@ -4556,9 +4560,10 @@ impl AgentHarness {
                                 if takes_the_desktop(&planned) { hands.rest(); }
                                 if crate::lesson::way(&planned.tool, &planned.args).is_some() {
                                     if pinned_hwnd.is_none() { last_snap = None; }
-                                    // The AI is asked once for the rest of a lesson, not again and again.
-                                    if std::mem::replace(&mut lesson_lost, true) {
-                                        final_summary = "I can't find the next step on this screen.".into();
+                                    // The AI may look again, but not for ever.
+                                    lesson_lost += 1;
+                                    if lesson_lost > 2 {
+                                        final_summary = "I can't mark that on this screen. Say “continue” and I look again.".into();
                                         final_success = false;
                                         aborted = true;
                                     }
@@ -4638,6 +4643,10 @@ impl AgentHarness {
             m.verification_state = verification_state;
         });
         self.traces.finish_run(&run_id, final_success, &final_summary);
+        if let Some((name, _)) = repairs.filter(|(_, said)| final_success && *said == input.text && really_done(&final_summary, &task_record))
+            && let Some(task) = self.traces.runs().iter().find(|r| r.run_id == run_id).and_then(|r| buadive_core::activity::tasks_of(r).pop()) {
+            buadive_core::shortcuts::repair(&name, task.steps);
+        }
         let about = crate::about::find(&final_summary, last_snap.as_ref(), started);
         if !self.hub.is_cancelled() { marks.answered(&final_summary, final_success); }
         {

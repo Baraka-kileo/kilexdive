@@ -107,7 +107,7 @@ pub(super) fn follow_display(st: &mut NotchWindowState, active: bool) {
 /// The middle of the notch.
 pub(super) fn home() -> (i32, i32) {
     let (left, top, right, _) = DISPLAY.lock().0;
-    ((left + right) / 2, top + 20)
+    ((left + right) / 2, top + 26)
 }
 
 #[test]
@@ -571,9 +571,10 @@ pub(super) fn escape_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
 }
 
-pub(super) fn present(hwnd: Window, frame: &Pixmap, _scale: f32) {
+pub(super) fn present(hwnd: Window, frame: &Pixmap, scale: f32) {
     let (left, top, right, _) = DISPLAY.lock().0;
     let x = (left + right - frame.width() as i32) / 2;
+    let top = top + (compact::GAP * scale).round() as i32;
     present_layered(hwnd, x, top, frame);
     buadive_cursor::record_layer(hwnd.0 as isize, x, top, frame);
 }

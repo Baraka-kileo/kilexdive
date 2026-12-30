@@ -40,7 +40,11 @@ pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
                         goal = full.to_owned();
                     }
                 }
-                TraceEventKind::RunCompleted => (ok, answer) = (Some(ev.title != "Needs Input"), ev.content.clone()),
+                TraceEventKind::RunCompleted => {
+                    // A lesson that ends with a small question has still been given.
+                    let gave = ev.content.trim().lines().count() > 2;
+                    (ok, answer) = (Some(ev.title != "Needs Input" || gave), ev.content.clone());
+                }
                 TraceEventKind::RunCancelled => (ok, answer) = (Some(false), ev.content.clone()),
                 _ => {}
             }

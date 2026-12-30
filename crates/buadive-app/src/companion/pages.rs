@@ -30,6 +30,10 @@ pub(super) struct Pages {
     pub more: bool,
     /// The choices before "Use the best settings".
     pub before: Option<AppConfig>,
+    /// The eyes on Home are shut for a moment.
+    pub blink: bool,
+    /// Activity: all, only what worked, or only what stopped.
+    pub show: usize,
 }
 
 impl Pages {
@@ -37,37 +41,41 @@ impl Pages {
         Self {
             tasks, shortcuts, now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
-            private: TextEdit::new(""), more: false, before: None,
+            private: TextEdit::new(""), more: false, before: None, blink: false, show: 0,
         }
     }
 }
 
+/// Everything here opens what every Windows computer has, so it works for everyone and looks the same every time.
 const IDEAS: [(&str, [(&str, &str, Scene); 4]); 3] = [
+    ("Everyday", [
+        ("Turn on dark mode", "Turn on dark mode in Windows", Scene::Options),
+        ("Look through downloads", "Open my Downloads folder and tell me what is in it", Scene::Files),
+        ("Find the best price", "Find the best price for wireless headphones and compare three shops", Scene::Shop),
+        ("Play some music", "Open YouTube and play calm music", Scene::Music),
+    ]),
     ("Work", [
-        ("Fix my document", "Make the document on my screen clear and correct", Scene::Doc),
-        ("Turn a page into a table", "Turn the web page on my screen into a table in a spreadsheet", Scene::Sheet),
-        ("Answer an email", "Write an answer to the email on my screen, and let me read it before it goes", Scene::Mail),
-        ("Turn notes into slides", "Make slides from the notes on my screen", Scene::Slides),
+        ("Write a to-do list", "Open Notepad and write a to-do list with five things for a working day", Scene::Notes),
+        ("Fix my text", "Make the text on my screen clear and correct", Scene::Doc),
+        ("Read a page for me", "Tell me what the page on my screen says, in three short lines", Scene::Web),
+        ("Plan my week", "Help me plan my week with time for work and rest", Scene::Plan),
     ]),
     ("Study", [
-        ("Explain my screen", "Explain what is on my screen in simple words", Scene::Doc),
+        ("Explain my screen", "Explain what is on my screen in simple words", Scene::Chat),
+        ("Draw a picture", "Open Paint and draw a house with a red roof and a sun", Scene::Paint),
+        ("Work out a percentage", "Open Calculator and work out 15 percent of 240", Scene::Calc),
         ("Make a revision plan", "Make me a revision plan for the next 7 days", Scene::Plan),
-        ("Teach me a formula", "Teach me how to add up a column in a spreadsheet", Scene::Sheet),
-        ("Notes into slides", "Turn the notes on my screen into slides, one idea on each", Scene::Slides),
-    ]),
-    ("Everyday", [
-        ("Find the best price", "Find the best price for wireless headphones and compare three shops", Scene::Shop),
-        ("Look through downloads", "Open my Downloads folder and tell me what is in it", Scene::Files),
-        ("Plan my week", "Help me plan my week with time for work and rest", Scene::Plan),
-        ("Change a setting", "Turn on dark mode in Windows", Scene::Options),
     ]),
 ];
 
-const LESSONS: [(&str, &str, Scene); 4] = [
-    ("Make a chart in a spreadsheet", "Teach me how to make a chart in a spreadsheet", Scene::Sheet),
-    ("Write a good email", "Teach me how to write a good email", Scene::Mail),
-    ("Change how my computer looks", "Teach me how to change how my computer looks", Scene::Options),
-    ("Build my first slides", "Teach me how to build my first slides", Scene::Slides),
+/// Lessons in programs that are part of Windows: name, program, what is asked, picture.
+const LESSONS: [(&str, &str, &str, Scene); 6] = [
+    ("Change the colours", "Settings", "Teach me how to change the colours of Windows in Settings", Scene::Options),
+    ("Make a new folder", "File Explorer", "Teach me how to make a new folder in File Explorer", Scene::Files),
+    ("Draw and colour a shape", "Paint", "Teach me how to draw a shape in Paint and fill it with a colour", Scene::Paint),
+    ("Work out a percentage", "Calculator", "Teach me how to work out a percentage in Calculator", Scene::Calc),
+    ("Make the letters bigger", "Notepad", "Teach me how to make the letters bigger in Notepad", Scene::Notes),
+    ("Save a page for later", "Edge", "Teach me how to save a page as a favourite in Microsoft Edge", Scene::Web),
 ];
 const FIRST_TASK: &str = "Open Calculator and work out 57 times 8";
 const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -184,13 +192,13 @@ fn title(words: &str, note: &str, right: El) -> El {
 }
 
 pub(super) fn menu(s: &CompanionState) -> El {
-    let item = |name: &'static str, ic: &'static Icon, tab: ActiveTab| {
+    let item = |name: &'static str, ic: &'static Icon, tone: Tone, tab: ActiveTab| {
         let on = s.tab == tab;
         let ink = if on { text_primary() } else { text_muted() };
-        row().key(format!("menu-{name}")).w_full().h(44.).px(13.).gap(12.).items_center().radius(11.).role("button").label(name)
+        row().key(format!("menu-{name}")).w_full().h(46.).px(10.).gap(12.).items_center().radius(12.).press_scale(0.98).role("button").label(name)
             .fill(if on { bg_elevated() } else { Color::TRANSPARENT }).hover(if on { bg_elevated() } else { bg_surface() })
             .on_press(move |s: &mut CompanionState| { s.tab = tab; s.p.sure = None; })
-            .child(icon(ic, 19.).color(if on { accent() } else { text_muted() }))
+            .child(badge(ic, tone, 27.))
             .child(say(name, 14.5, if on { 600. } else { 480. }, ink))
     };
     let missing = if s.installing.is_some() { Some("Getting your voice ready") } else if !s.ai_ready() { Some("Connect your AI") }
@@ -206,11 +214,11 @@ pub(super) fn menu(s: &CompanionState) -> El {
     });
     col().w(236.).h_full().px(14.).py(16.).gap(4.).fill(bg_sidebar()).border_sides([0., 1., 0., 0.], border_subtle())
         .child(row().px(9.).pt(4.).pb(18.).gap(11.).items_center().child(face(32., mood(s))).child(say(NAME, 19., 650., text_primary())))
-        .child(item("Home", &I_HOME, ActiveTab::Home))
-        .child(item("Activity", &I_CLOCK, ActiveTab::Activity))
-        .child(item("Shortcuts", &I_BOLT, ActiveTab::Shortcuts))
-        .child(item("Learn", &I_BOOK, ActiveTab::Learn))
-        .child(item("Settings", &I_GEAR, ActiveTab::Settings))
+        .child(item("Home", &I_HOME, Tone::Pink, ActiveTab::Home))
+        .child(item("Activity", &I_CLOCK, Tone::Blue, ActiveTab::Activity))
+        .child(item("Shortcuts", &I_BOLT, Tone::Amber, ActiveTab::Shortcuts))
+        .child(item("Learn", &I_BOOK, Tone::Green, ActiveTab::Learn))
+        .child(item("Settings", &I_GEAR, Tone::Grey, ActiveTab::Settings))
         .child(el().grow(1.))
         .children(finish)
 }
@@ -228,8 +236,9 @@ fn ask(s: &CompanionState, k: &Kit, hint: &str) -> El {
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
         .build(k).label("Tell it what to do");
-    row().w_full().px(8.).py(8.).gap(8.).items_center().radius(17.).fill(bg_surface())
-        .border(if listening { 2. } else { 1. }, if listening { accent() } else { border_strong() })
+    let rim = accent().alpha(if listening { 1. } else { 0.75 });
+    row().w_full().px(9.).py(9.).gap(8.).items_center().radius(20.).fill(bg_surface())
+        .border_linear_gradient(if listening { 2.5 } else { 1.5 }, 1.9, [(0., rim), (0.5, Color::srgb(0x8A6BFF).alpha(if listening { 1. } else { 0.55 })), (1., Color::srgb(0x4FA8FF).alpha(if listening { 1. } else { 0.5 }))])
         .child(el().grow(1.).shrink().min_w(0.).child(input))
         .child(button(Kind::Plain, Some(&I_MIC), if listening { "Listening" } else { "Talk" }, "ask-talk", |s| s.toggle_voice()).h(44.))
         .child(button(Kind::Main, None, "Do it", "ask-go", |s| s.submit_goal()).h(44.))
@@ -252,20 +261,19 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     if s.live_status.running || s.p.watching { return job(s, k); }
     let listening = s.voice_ui.listening;
     let hero = col().w_full().items_center().gap(12.).pb(34.)
-        .child(face(76., mood(s)))
-        .child(say(if listening { "I’m listening" } else { "What can I do for you?" }, 31., 640., text_primary()))
+        .child(living_face(84., mood(s), s.p.blink))
+        .child(say(if listening { "I’m listening" } else { "What can I do for you?" }, 34., 660., text_primary()))
         .child(el().h(4.))
         .child(col().w_full().max_w(680.).gap(12.).child(ask(s, k, "Say or write anything")).children(notices(s))
             .child(row().w_full().center().gap(8.).child(quiet("In any app, press")).child(keys(&s.cfg_snapshot.hotkeys.toggle_notch)).child(quiet("and just talk"))));
     let ideas = IDEAS[s.p.ideas.min(2)].1.into_iter().enumerate().map(|(i, (name, words, what))| {
-        col().key(format!("idea-{i}")).w(191.).radius(15.).fill(bg_surface()).border(1., border_subtle()).hover(bg_elevated()).hover_border(accent().alpha(0.7)).clip_rounded(15.)
-            .role("button").label(name)
+        arrives(col().key(format!("idea-{}-{i}", s.p.ideas)).w(191.).gap(11.).hover_group().press_scale(0.97).role("button").label(name)
             .on_press(move |s: &mut CompanionState| {
                 s.goal_edit = TextEdit::new(words);
                 s.toast = Some("Change the words if you like, then press Do it".into());
             })
-            .child(scene(what, 1.2))
-            .child(el().px(14.).py(13.).child(say(name, 14., 570., text_primary()).truncate()))
+            .child(el().radius(17.).clip_rounded(17.).child(scene(what, 191., 17.).group_scale(1.05)))
+            .child(el().px(3.).child(say(name, 14., 570., text_primary()).truncate())), i)
     });
     let mut inside = col().child(hero)
         .child(row().w_full().pb(14.).items_center().child(h2("Try one of these").grow(1.))
@@ -277,44 +285,54 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
             line(t, false, true).on_press(move |s: &mut CompanionState| { s.p.task_open = Some(id.clone()); s.tab = ActiveTab::Activity; })
         });
         inside = inside
-            .child(row().w_full().pt(32.).pb(10.).items_center().child(h2("Recent").grow(1.))
+            .child(row().w_full().pt(34.).pb(6.).items_center().child(h2("Recent").grow(1.))
                 .child(button(Kind::Bare, None, "See all", "see-all", |s| s.tab = ActiveTab::Activity)))
-            .child(group(recent).py(4.));
+            .child(col().w_full().gap(2.).children(recent));
     }
     // The light stands still behind the page.
     el().w_full().grow(1.).shrink().min_h(0.)
-        .child(row().absolute(0., 0.).w_full().justify_center().child(glow(860., 330.)))
+        .child(row().absolute(0., 0.).w_full().justify_center().child(glow(980., 400.)))
         .child(col().w_full().h_full().child(sheet("page-home", 874., inside)))
 }
 
-/// One task in a list.
+/// One task in a list, with its picture. Only what did not work is marked.
 fn line(t: &Task, chosen: bool, with_day: bool) -> El {
-    let (sign, color) = if t.ok == Some(true) { (&I_OK, accent()) } else { (&I_STOP, text_dim()) };
     let when = if with_day { format!("{}, {}", day(t.at), clock(t.at)) } else { format!("{}, took {}", clock(t.at), took(t.ms)) };
-    row().key(format!("task-{}", t.id)).w_full().px(10.).py(10.).gap(13.).items_center().radius(11.).role("button").label(t.goal.clone())
-        .fill(if chosen { bg_elevated() } else { Color::TRANSPARENT }).hover(bg_elevated())
-        .child(row().size(34., 34.).center().radius(10.).fill(color.alpha(0.14)).child(icon(sign, 17.).color(color)))
-        .child(col().grow(1.).shrink().min_w(0.).gap(1.).child(say(t.goal.clone(), 14., 550., text_primary()).truncate()).child(quiet(when)))
+    row().key(format!("task-{}", t.id)).w_full().px(9.).py(8.).gap(14.).items_center().radius(14.).role("button").label(t.goal.clone()).hover_group()
+        .fill(if chosen { bg_elevated() } else { Color::TRANSPARENT }).hover(if chosen { bg_elevated() } else { bg_surface() })
+        .child(el().radius(9.).clip_rounded(9.).child(scene(looks_like(&t.steps, &t.answer), 68., 9.).group_scale(1.07)))
+        .child(col().grow(1.).shrink().min_w(0.).gap(1.).child(say(t.goal.clone(), 14., 560., text_primary()).truncate())
+            .child(row().gap(7.).items_center().children((t.ok != Some(true)).then(|| say("Not finished", 13., 560., bad()))).child(quiet(when))))
 }
 
-/// What was done, one step below the other.
+/// What was done, as a path with one sign for each step.
 fn steps(t: &Task, running: Option<&str>) -> El {
+    let now = running.filter(|w| !w.trim().is_empty());
+    let count = t.steps.len() + usize::from(now.is_some());
     let one = |n: usize, sign: El, words: String, color: Color, tags: Vec<&str>| {
-        row().key(format!("step-{n}")).w_full().py(8.).gap(12.).items_center()
-            .child(row().size(24., 24.).center().child(sign))
-            .child(say(words, 14., 480., color).shrink().min_w(0.).wrap())
-            .children(tags.into_iter().map(tag))
+        let path = |on: bool| el().w(2.).grow(1.).min_h(7.).fill(if on { border_strong() } else { Color::TRANSPARENT });
+        arrives(row().key(format!("step-{n}")).w_full().gap(14.).items_stretch()
+            .child(col().w(32.).items_center().child(path(n > 0)).child(sign).child(path(n + 1 < count)))
+            .child(row().grow(1.).shrink().min_w(0.).py(13.).gap(10.).items_center().child(say(words, 14.5, 500., color).shrink().min_w(0.).wrap()).children(tags.into_iter().map(tag))), n)
     };
     let mut all = col().w_full();
     for (n, step) in t.steps.iter().enumerate() {
         let mut tags = Vec::new();
-        if running.is_none() && buadive_agent::replay::asks_first(step, &t.goal) { tags.push("Asks you first"); }
-        all = all.child(one(n, icon(&I_OK, 17.).color(accent()), shortcuts::label(step), text_primary(), tags));
+        if running.is_none() && step.ai { tags.push("New each time"); }
+        else if running.is_none() && buadive_agent::replay::asks_first(step, &t.goal) { tags.push("Asks you first"); }
+        all = all.child(one(n, step_badge(step, 32.), shortcuts::label(step), text_primary(), tags));
     }
-    if let Some(now) = running.filter(|w| !w.trim().is_empty()) {
-        all = all.child(one(t.steps.len(), el().size(10., 10.).radius(5.).fill(accent()), now.to_owned(), text_muted(), Vec::new()));
+    if let Some(now) = now {
+        let dot = row().size(32., 32.).center().child(el().size(13., 13.).radius(6.5).fill(accent()).key("now-dot").looping(rune::LoopSpec::scale(1.1, 0., 0.7, 1.15).fps(30.)));
+        all = all.child(one(t.steps.len(), dot, now.to_owned(), text_muted(), Vec::new()));
     }
     all
+}
+
+/// An answer of the AI, large and easy to read.
+fn answer_card(words: &str) -> El {
+    el().w_full().px(20.).py(17.).radius(17.).fill(accent().alpha(0.10)).border_gradient(1., accent().alpha(0.45), accent().alpha(0.08))
+        .child(say(plain(words), 15., 480., text_primary()).wrap())
 }
 
 /// The task that runs now, and what came out of it.
@@ -330,13 +348,13 @@ fn job(s: &CompanionState, k: &Kit) -> El {
             .child(col().grow(1.).shrink().min_w(0.).gap(3.).child(say(goal.clone(), 23., 620., text_primary()).wrap()).child(quiet(state))))
         .children(notices(s));
     if running || !t.steps.is_empty() {
-        inside = inside.child(col().w_full().px(18.).py(10.).radius(15.).fill(bg_surface()).border(1., border_subtle()).child(steps(t, running.then_some(now.as_str()))));
+        inside = inside.child(col().w_full().px(18.).py(8.).radius(18.).fill(bg_surface()).border(1., border_subtle()).child(steps(t, running.then_some(now.as_str()))));
     }
     if running {
         inside = inside.child(row().child(button(Kind::Plain, Some(&I_STOP), "Stop", "job-stop", |s| s.stop_active())));
     } else {
         if !t.answer.trim().is_empty() {
-            inside = inside.child(col().w_full().px(20.).py(17.).radius(15.).fill(accent().alpha(0.11)).child(say(t.answer.trim().to_owned(), 15., 480., text_primary()).wrap()));
+            inside = inside.child(answer_card(&t.answer));
         }
         let (save, open) = (t.id.clone(), t.id.clone());
         let known = shortcuts_has(s, &t.goal);
@@ -364,14 +382,14 @@ fn delete(s: &CompanionState, id: String, act: impl Fn(&mut CompanionState, &str
 
 pub(super) fn activity_page(s: &CompanionState, k: &Kit) -> El {
     let wanted = s.p.find.text.trim().to_lowercase();
-    let found: Vec<&Task> = s.p.tasks.iter().filter(|t| wanted.is_empty() || t.goal.to_lowercase().contains(&wanted) || t.answer.to_lowercase().contains(&wanted)).collect();
+    let found: Vec<&Task> = s.p.tasks.iter().filter(|t| match s.p.show { 1 => t.ok == Some(true), 2 => t.ok != Some(true), _ => true }).filter(|t| wanted.is_empty() || t.goal.to_lowercase().contains(&wanted) || t.answer.to_lowercase().contains(&wanted)).collect();
     if s.p.tasks.is_empty() {
         return sheet("page-activity", 800., col().child(title("Activity", "Everything it did, and how it did it.", el()))
-            .child(col().w_full().py(60.).items_center().gap(14.).child(face(64., Mood::Calm)).child(quiet("Your tasks will be here, so you can look back or do them again."))
+            .child(col().w_full().py(60.).items_center().gap(14.).child(scene(Scene::App, 250., 20.)).child(quiet("Your tasks will be here, so you can look back or do them again."))
                 .child(button(Kind::Main, None, "Start with one", "activity-first", |s| s.tab = ActiveTab::Home))));
     }
     let open = found.iter().find(|t| Some(&t.id) == s.p.task_open.as_ref()).or(found.first()).copied();
-    let mut list = col().w_full().gap(2.);
+    let mut list = col().w_full().gap(3.);
     let mut last = String::new();
     for t in &found {
         let of = day(t.at);
@@ -384,24 +402,21 @@ pub(super) fn activity_page(s: &CompanionState, k: &Kit) -> El {
     }
     if found.is_empty() { list = list.child(el().px(10.).py(20.).child(quiet("Nothing found. Try another word."))); }
     let find = TextInput::new(&s.p.find).width(None).height(40.).placeholder("Search").on_edit(|s: &mut CompanionState| &mut s.p.find).build(k).label("Search activity");
-    let left = col().w(330.).h_full().shrink().min_h(0.).gap(12.).child(find)
+    let left = col().w(350.).h_full().shrink().min_h(0.).gap(12.).child(find)
+        .child(chips(["All", "Worked", "Not finished"], Some(s.p.show), "show", |s, i| s.p.show = i))
         .child(list.grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()));
     let right = open.map(|t| {
         let (again, save) = (t.goal.clone(), t.id.clone());
-        let mut side = col().w_full().gap(16.)
-            .child(col().gap(4.).child(say(t.goal.clone(), 21., 620., text_primary()).wrap())
+        let mut side = col().w_full().gap(18.)
+            .child(el().w_full().h(190.).radius(20.).clip_rounded(20.).child(el().w_full().h(420.).absolute(0., -58.).pixels_fit(scene_pixels(looks_like(&t.steps, &t.answer)), rune::SurfaceFit::Fill)))
+            .child(col().gap(5.).child(say(plain(&t.goal), 23., 640., text_primary()).wrap())
                 .child(quiet(format!("{}, {}. {} {}.", day(t.at), clock(t.at), if t.ok == Some(true) { "It took" } else { "It stopped after" }, took(t.ms)))));
-        if !t.answer.trim().is_empty() {
-            side = side.child(el().w_full().px(18.).py(15.).radius(14.).fill(accent().alpha(0.11)).child(say(t.answer.trim().to_owned(), 14.5, 470., text_primary()).wrap()));
-        }
+        if !t.answer.trim().is_empty() { side = side.child(answer_card(&t.answer)); }
         side = side.child(row().flex_wrap().gap(9.)
-            .child(button(Kind::Main, None, "Do it again", "task-again", move |s| { s.tab = ActiveTab::Home; s.send(&again); }))
+            .child(button(Kind::Main, Some(&I_PLAY), "Do it again", "task-again", move |s| { s.tab = ActiveTab::Home; s.send(&again); }))
             .children((t.ok == Some(true) && !shortcuts_has(s, &t.goal)).then(|| button(Kind::Plain, Some(&I_BOLT), "Save as shortcut", "task-save", move |s| s.begin_shortcut(Some(save.clone())))))
             .child(delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.tasks = activity::list(); })));
-        if !t.steps.is_empty() {
-            side = side.child(col().w_full().gap(6.).child(h2("How it did it"))
-                .child(col().w_full().px(16.).py(8.).radius(14.).fill(bg_surface()).border(1., border_subtle()).child(steps(t, None))));
-        }
+        if !t.steps.is_empty() { side = side.child(col().w_full().gap(4.).child(h2("How it did it")).child(steps(t, None))); }
         if let Some(run) = s.runs.iter().find(|r| t.id.starts_with(&r.run_id)) { side = side.child(details(s, k, run)); }
         side
     });
@@ -444,46 +459,50 @@ fn details(s: &CompanionState, k: &Kit, run: &RunTrace) -> El {
 
 pub(super) fn shortcuts_page(s: &CompanionState, k: &Kit) -> El {
     let new = if s.p.adding { el() } else { button(Kind::Main, Some(&I_PLUS), "New shortcut", "shortcut-new", |s| s.begin_shortcut(None)) };
-    let how = row().w_full().gap(12.).pb(22.).children([("1", "Do it once", "Ask for a task as usual."), ("2", "Save it", "Press “Save as shortcut”."), ("3", "Say its name", "Or let it start by itself.")]
-        .map(|(n, what, note)| row().grow(1.).flex_basis(0.).min_w(0.).px(16.).py(15.).gap(13.).items_center().radius(14.).fill(bg_surface())
-            .child(row().size(28., 28.).center().radius(14.).fill(accent()).child(say(n, 13.5, 650., on_accent())))
+    let how = row().w_full().gap(12.).pb(26.).children([(&I_WINDOW, Tone::Violet, "Do it once", "Ask for a task as usual."), (&I_BOLT, Tone::Amber, "Save it", "Press “Save as shortcut”."), (&I_MIC, Tone::Pink, "Say its name", "Or let it start by itself.")]
+        .map(|(ic, tone, what, note)| row().grow(1.).flex_basis(0.).min_w(0.).px(15.).py(14.).gap(13.).items_center().radius(17.).fill(bg_surface()).border(1., border_subtle())
+            .child(badge(ic, tone, 36.))
             .child(col().shrink().min_w(0.).gap(1.).child(say(what, 14., 600., text_primary())).child(quiet(note).wrap()))));
     let mut inside = col().child(title("Shortcuts", "Something it did well once, saved so it can do it again fast.", new)).child(how);
     if s.p.adding { inside = inside.child(new_shortcut(s, k)).child(el().h(20.)); }
     if s.p.shortcuts.is_empty() && !s.p.adding {
-        inside = inside.child(row().w_full().py(26.).center().child(quiet("Nothing saved yet. Do a task, then save it here.")));
+        inside = inside.child(col().w_full().py(26.).gap(15.).items_center().child(scene(Scene::App, 250., 20.)).child(quiet("Nothing saved yet. Do a task, then save it here.")));
     }
-    if !s.p.shortcuts.is_empty() { inside = inside.child(group(s.p.shortcuts.iter().map(|x| shortcut_row(s, x)))); }
+    // Three beside each other. The open one shows its steps right below its line.
+    for three in s.p.shortcuts.chunks(3) {
+        inside = inside.child(row().w_full().gap(15.).pb(22.).items_start().children(three.iter().enumerate().map(|(i, x)| arrives(shortcut_card(s, x), i))));
+        inside = inside.children(three.iter().find(|x| s.p.shortcut_open.as_deref() == Some(x.name.as_str())).map(|x| shortcut_steps(s, x)));
+    }
     sheet("page-shortcuts", 860., inside)
 }
 
-fn shortcut_row(s: &CompanionState, x: &Shortcut) -> El {
+fn shortcut_card(s: &CompanionState, x: &Shortcut) -> El {
     let open = s.p.shortcut_open.as_deref() == Some(x.name.as_str());
     let (toggle, run) = (x.name.clone(), x.name.clone());
-    let how = plan_words(x.plan).map_or(format!("Say “{}”", x.name), |plan| format!("Say “{}”, or {plan}", x.name));
-    let head = row().w_full().py(11.).gap(12.).items_center()
-        .child(row().key(format!("shortcut-{}", x.name)).grow(1.).shrink().min_w(0.).gap(12.).items_center().radius(9.).py(4.).role("button").label(x.name.clone()).hover(bg_elevated())
-            .on_press(move |s: &mut CompanionState| { s.p.shortcut_open = (s.p.shortcut_open.as_ref() != Some(&toggle)).then(|| toggle.clone()); s.p.sure = None; })
-            .child(icon(if open { &I_DOWN } else { &I_GO }, 17.).color(text_muted()))
-            .child(col().grow(1.).shrink().min_w(0.).gap(1.).child(say(x.name.clone(), 14.5, 580., text_primary()).truncate()).child(quiet(how).truncate())))
-        .child(quiet(if x.took_ms > 0 { took(x.took_ms) } else { String::new() }))
-        .child(button(Kind::Plain, Some(&I_PLAY), "Run", format!("run-{}", x.name), move |s| { s.tab = ActiveTab::Home; s.send(&run); }));
-    if !open { return head; }
-    let mut list = col().w_full().pl(4.);
-    for (n, step) in x.steps.iter().enumerate() {
-        let mark = if step.ai { Some("AI does this new each time") } else if buadive_agent::replay::asks_first(step, &x.goal) { Some("Asks you first") } else { None };
-        list = list.child(row().key(format!("part-{n}")).w_full().py(6.).gap(12.).items_center()
-            .child(say(format!("{}", n + 1), 13., 600., text_muted()).w(20.))
-            .child(say(shortcuts::label(step), 14., 470., text_primary()).shrink().min_w(0.).wrap()).children(mark.map(tag)));
-    }
+    let what = looks_like(&x.steps, "");
+    let how = plan_words(x.plan).map_or_else(|| "When you say it".to_owned(), |plan| { let mut all = plan.chars(); all.next().map(|c| c.to_uppercase().chain(all).collect()).unwrap_or_default() });
+    col().key(format!("shortcut-{}", x.name)).w(254.).radius(20.).fill(bg_surface()).border(if open { 2. } else { 1. }, if open { accent() } else { border_subtle() }).clip_rounded(20.).hover_group().hover(bg_elevated())
+        .role("button").label(x.name.clone())
+        .on_press(move |s: &mut CompanionState| { s.p.shortcut_open = (s.p.shortcut_open.as_ref() != Some(&toggle)).then(|| toggle.clone()); s.p.sure = None; })
+        .child(el().size(254., 128.).clip_rounded(0.).child(scene(what, 254., 0.).group_scale(1.04).absolute(0., -8.))
+            .child(play(42.).key(format!("run-{}", x.name)).role("button").label(format!("Run {}", x.name)).press_scale(0.92).hover_scale(1.08)
+                .on_press(move |s: &mut CompanionState| { s.tab = ActiveTab::Home; s.send(&run); }).absolute(200., 74.)))
+        .child(col().px(16.).pt(13.).pb(15.).gap(2.).child(say(x.name.clone(), 15.5, 620., text_primary()).truncate())
+            .child(row().gap(8.).items_center().child(quiet(how).truncate().grow(1.).shrink().min_w(0.)).children((x.took_ms > 0).then(|| quiet(took(x.took_ms))))))
+}
+
+fn shortcut_steps(s: &CompanionState, x: &Shortcut) -> El {
     let about = if x.steps.is_empty() { "The AI does this one from start to end." }
         else if x.needs_ai() { "The AI does the marked part. The rest repeats by itself." }
-        else { "No AI needed, so it is fast and uses none of your plan. If the screen has changed, the AI takes over from that step." };
-    col().w_full().child(head).child(col().w_full().pl(29.).pb(15.).gap(10.).child(list).child(quiet(about).wrap())
-        .child(row().child(delete(s, x.name.clone(), |s, name| {
-            if let Err(e) = shortcuts::remove(name) { s.toast = Some(format!("It was not deleted: {e}")); }
-            s.p.shortcuts = shortcuts::list();
-        }))))
+        else { "No AI needed, so it is fast and uses none of your plan. If something on the screen has changed, the AI finds the new way and it is saved here." };
+    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone() };
+    col().key(format!("steps-{}", x.name)).w_full().px(22.).py(18.).gap(10.).mb(22.).radius(20.).fill(bg_surface()).border(1., border_subtle())
+        .child(row().w_full().items_center().child(col().grow(1.).shrink().min_w(0.).child(h2(&x.name)).child(quiet(format!("Say “{}” in any app", x.name))))
+            .child(delete(s, x.name.clone(), |s, name| {
+                if let Err(e) = shortcuts::remove(name) { s.toast = Some(format!("It was not deleted: {e}")); }
+                s.p.shortcuts = shortcuts::list();
+            })))
+        .child(steps(&shown, None)).child(quiet(about).wrap())
 }
 
 fn new_shortcut(s: &CompanionState, k: &Kit) -> El {
@@ -521,30 +540,32 @@ fn new_shortcut(s: &CompanionState, k: &Kit) -> El {
 }
 
 pub(super) fn learn(s: &CompanionState) -> El {
-    let play = |key: String, words: &'static str| button(Kind::Plain, Some(&I_PLAY), "Start", key, move |s| { s.tab = ActiveTab::Home; s.send(words); });
-    let first = row().w_full().gap(24.).px(22.).py(22.).items_center().radius(18.).fill(bg_surface()).border(1., border_subtle())
+    let first = row().w_full().gap(26.).px(26.).py(26.).items_center().radius(24.).fill(bg_surface()).border(1., border_subtle())
         .child(col().grow(1.).shrink().min_w(0.).gap(8.).items_start()
-            .child(tag("Start here, 1 minute")).child(say("Your first task", 21., 620., text_primary()))
-            .child(quiet("It opens the calculator and works out 57 times 8, while you watch.").wrap()).child(el().h(4.))
+            .child(tag("Start here, 1 minute")).child(say("Your first task", 25., 640., text_primary()))
+            .child(quiet("It opens the calculator and works out 57 times 8, while you watch.").wrap()).child(el().h(5.))
             .child(button(Kind::Main, Some(&I_PLAY), "Start", "learn-first", |s| { s.tab = ActiveTab::Home; s.send(FIRST_TASK); })))
-        .child(el().radius(13.).clip_rounded(13.).child(scene(Scene::Sheet, 1.75)));
-    let know = |ic: &'static Icon, what: &str, note: &str| row().w_full().py(14.).gap(15.).items_center()
-        .child(row().size(38., 38.).center().radius(11.).fill(accent().alpha(0.14)).child(icon(ic, 19.).color(accent())))
+        .child(scene(Scene::Calc, 320., 18.));
+    let know = |ic: &'static Icon, tone: Tone, what: &str, note: &str| row().w_full().py(14.).gap(15.).items_center()
+        .child(badge(ic, tone, 38.))
         .child(col().grow(1.).shrink().min_w(0.).gap(1.).child(say(what, 14.5, 580., text_primary())).child(quiet(note).wrap()));
-    let lessons = LESSONS.into_iter().enumerate().map(|(i, (name, words, what))| row().w_full().py(12.).gap(15.).items_center()
-        .child(el().radius(8.).clip_rounded(8.).child(scene(what, 0.45)))
-        .child(say(name, 14.5, 560., text_primary()).grow(1.).shrink().min_w(0.)).child(play(format!("lesson-{i}"), words)));
+    let lessons = LESSONS.into_iter().enumerate().map(|(i, (name, program, words, what))| arrives(
+        col().key(format!("lesson-{i}")).w(254.).gap(11.).pb(8.).hover_group().press_scale(0.97).role("button").label(name)
+            .on_press(move |s: &mut CompanionState| { s.tab = ActiveTab::Home; s.send(words); })
+            .child(el().size(254., 158.75).radius(20.).clip_rounded(20.).child(scene(what, 254., 20.).group_scale(1.05)).child(play(38.).absolute(204., 109.)))
+            .child(col().px(3.).child(say(name, 14.5, 590., text_primary()).truncate()).child(quiet(program))), i));
     let careful = if s.cfg_snapshot.confirm_dialog_enabled { "You say yes before it sends, pays or deletes." } else { "Full control is on, so it asks only before paying or deleting for good." };
     sheet("page-learn", 860., col().child(title("Learn", "Try it once, and you know how it works.", el())).child(first)
+        .child(col().pt(32.).pb(15.).gap(2.).child(h2("Let it teach you")).child(quiet("It marks the place, and you do the clicking. These programs are on every Windows computer.")))
+        .child(row().w_full().flex_wrap().gap(15.).children(lessons))
+        .child(el().pt(4.).child(quiet("For anything else, say “teach me” and what you want, like a chart in Excel.")))
         .child(el().pt(30.).pb(12.).child(h2("Three things to know")))
         .child(group([
-            know(&I_MIC, "Talk to it", &format!("Press {} in any app and say what you want.", s.cfg_snapshot.hotkeys.toggle_notch)),
-            know(&I_STOP, "Stop it", if s.cfg_snapshot.wait_for_my_hands { "Press Esc, or say “stop”. When you use the mouse, it waits for you." } else { "Press Esc, or say “stop”." }),
-            know(&I_SAFE, "It asks first", careful),
+            know(&I_MIC, Tone::Pink, "Talk to it", &format!("Press {} in any app and say what you want.", s.cfg_snapshot.hotkeys.toggle_notch)),
+            know(&I_STOP, Tone::Orange, "Stop it", if s.cfg_snapshot.wait_for_my_hands { "Press Esc, or say “stop”. When you use the mouse, it waits for you." } else { "Press Esc, or say “stop”." }),
+            know(&I_SAFE, Tone::Green, "It asks first", careful),
         ]))
-        .child(col().pt(30.).pb(12.).gap(2.).child(h2("Let it teach you")).child(quiet("It marks the place, and you do the clicking.")))
-        .child(group(lessons))
-        .child(el().pt(14.).child(quiet("For anything else, say “teach me” and what you want to learn."))))
+    )
 }
 
 /// Seven bars that move with the voice.
@@ -578,9 +599,9 @@ pub(super) fn setup(s: &CompanionState, page: usize, k: &Kit) -> El {
     let head = |big: &str, small: &str| col().gap(8.).child(say(big, 32., 640., text_primary()).wrap()).child(say(small, 15.5, 430., text_muted()).wrap());
     let (body, go, picture) = match page {
         0 => (col().gap(26.).child(face(88., Mood::Happy)).child(head(&format!("Welcome to {NAME}"), "It uses your computer for you. You say it, it does it, and you can watch every step.")),
-            next("Get started"), Scene::Sheet),
+            next("Get started"), Scene::App),
         1 => (col().gap(20.).child(head("Which AI do you have?", "It thinks with that one. You sign in on its own page, and your password is never seen here.")).child(super::settings::which_ai(s, k, true)),
-            next(if s.ai_ready() { "Continue" } else { "Do this later" }), Scene::Doc),
+            next(if s.ai_ready() { "Continue" } else { "Do this later" }), Scene::Chat),
         2 => {
             let ready = s.voice_ui.ready && s.speech_installed;
             let try_it = if ready {
@@ -608,5 +629,5 @@ pub(super) fn setup(s: &CompanionState, page: usize, k: &Kit) -> El {
                 .children((page > 0).then(|| button(Kind::Plain, None, "Back", "setup-back", move |s| s.setup_page = Some(page - 1)).h(46.)))
                 .child(el().grow(1.)).child(button(Kind::Bare, None, "Skip", "setup-skip", |s| s.finish_setup()).h(46.))))
         .child(col().grow(1.).flex_basis(0.).min_w(0.).center().fill(bg_sidebar()).child(glow(560., 260.).absolute(0., 0.))
-            .child(el().radius(18.).clip_rounded(18.).child(scene(picture, 2.75))))
+            .child(scene(picture, 460., 24.)))
 }
