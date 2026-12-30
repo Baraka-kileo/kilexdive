@@ -5,12 +5,54 @@ use buadive_uia::{UiNode, WindowInfo};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 
-/// The tab this job opened itself, which its next page may use.
+/// The tab the app opened last, which its next page may use. It is known by its address: titles change
+/// while a page loads.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OwnTab {
     pub window: isize,
-    pub title: String,
+    /// The address that was asked for.
     pub url: String,
+    /// The address it had when it was last read.
+    pub seen: Option<String>,
+    /// The app went on from there with a link or Enter, so only the site is sure.
+    pub followed: bool,
+    /// Opened for an earlier request.
+    pub earlier: bool,
+}
+
+impl OwnTab {
+    /// Whether the page with this address is the one in the app's own tab.
+    pub fn shows(&self, address: &str) -> bool {
+        same_address(&self.url, address)
+            || self.seen.as_ref().is_some_and(|seen| same_address(seen, address))
+            || self.followed && site(&self.url) == site(address)
+    }
+
+    /// Whether the next page may take its place.
+    pub fn may_go_to(&self, next: &str, words: &str) -> bool {
+        if self.earlier {
+            site(&self.url) == site(next) || is_search_page(&self.url)
+        } else {
+            may_replace(&self.url, next, words)
+        }
+    }
+}
+
+/// The same page. Sites add their own parts to the end of an address, which do not count.
+fn same_address(asked: &str, now: &str) -> bool {
+    let (asked, now) = (decoded(&normal_url(asked)), decoded(&normal_url(now)));
+    let part = |s: &str| s.split_once('?').map_or((s.to_owned(), String::new()), |(a, b)| (a.to_owned(), b.to_owned()));
+    let ((page, query), (page_now, query_now)) = (part(&asked), part(&now));
+    let has: HashSet<&str> = query_now.split('&').collect();
+    page == page_now && query.split('&').filter(|q| !q.is_empty()).all(|q| has.contains(q))
+}
+
+/// A list of web results.
+pub(crate) fn is_search_page(url: &str) -> bool {
+    let page = normal_url(url);
+    let (site, rest) = page.split_once('/').unwrap_or((&page, ""));
+    let name = site.split('.').next().unwrap_or("");
+    rest.starts_with("search") && matches!(name, "google" | "bing") || site.ends_with("duckduckgo.com") && page.contains("q=")
 }
 
 /// A page or file the app opened, and the window it was in then.
@@ -25,7 +67,8 @@ pub(crate) struct Opened {
 struct Job {
     words: String,
     plan: u32,
-    page_plan: Option<u32>,
+    /// The plan that opened a page last, and that page.
+    page_plan: Option<(u32, String)>,
     several: bool,
     /// Windows already thought about. Each gets one chance, so a size the user sets stays.
     seen: HashSet<isize>,
@@ -48,7 +91,9 @@ fn job<T>(f: impl FnOnce(&mut Job) -> T) -> T {
 }
 
 pub(crate) fn new_job() {
-    STATE.lock().job = Some(Job::default());
+    let mut state = STATE.lock();
+    let own = state.job.take().and_then(|j| j.own).map(|own| OwnTab { earlier: true, followed: false, ..own });
+    state.job = Some(Job { own, ..Default::default() });
 }
 
 /// The user's request as it is now, and that the AI is about to be asked for a new plan.
@@ -63,13 +108,26 @@ pub(crate) fn words() -> String {
     job(|j| j.words.clone())
 }
 
-/// Called for every page the job opens. True when the job wants several pages side by side in tabs.
-pub(crate) fn several_pages() -> bool {
+/// Called for every page the job opens. True when the job wants several pages next to each other in tabs.
+pub(crate) fn several_pages(url: &str) -> bool {
     job(|j| {
-        j.several |= j.page_plan == Some(j.plan);
-        j.page_plan = Some(j.plan);
+        let before = j.page_plan.replace((j.plan, url.to_owned()));
+        // The front page of a site is only the way to the next page there.
+        if before.as_ref().is_some_and(|(_, before)| normal_url(before) == site(url)) {
+            return false;
+        }
+        j.several |= asks_several(&j.words)
+            || before.is_some_and(|(plan, before)| plan == j.plan && normal_url(&before) != normal_url(url));
         j.several
     })
+}
+
+/// The user wants to have several pages at once.
+fn asks_several(words: &str) -> bool {
+    let low = words.to_lowercase();
+    ["also open", "keep it open", "keep them open", "keep that open"].iter().any(|p| low.contains(p))
+        || tokens(&low).iter().any(|w| matches!(w.as_str(),
+            "compare" | "comparison" | "versus" | "vs" | "both" | "each" | "tabs" | "linganisha"))
 }
 
 pub(crate) fn own_tab() -> Option<OwnTab> {
@@ -78,6 +136,18 @@ pub(crate) fn own_tab() -> Option<OwnTab> {
 
 pub(crate) fn set_own_tab(tab: Option<OwnTab>) {
     job(|j| j.own = tab);
+}
+
+/// The app went on in that window with a link or Enter, and `address` is what the page says now.
+pub(crate) fn went_on(window: isize, follows: bool, address: Option<String>) {
+    job(|j| {
+        if let Some(own) = j.own.as_mut().filter(|t| t.window == window) {
+            own.followed |= follows;
+            if let Some(now) = address.filter(|now| own.followed && site(now) == site(&own.url)) {
+                own.seen = Some(now);
+            }
+        }
+    });
 }
 
 /// Something was typed or chosen in that window, so its tab is not ours to leave any more.
@@ -95,6 +165,14 @@ pub(crate) fn remember(at: String, window: isize, title: String) {
     state.opened.push(Opened { at, window, title });
     if state.opened.len() > MOST_OPENED {
         state.opened.remove(0);
+    }
+}
+
+/// A page's title is only final once it has loaded.
+pub(crate) fn note_title(address: &str, window: isize, title: &str) {
+    let at = normal_url(address);
+    if let Some(known) = STATE.lock().opened.iter_mut().find(|o| o.at == at && o.window == window) {
+        known.title = title.to_owned();
     }
 }
 
@@ -392,6 +470,31 @@ mod tests {
         assert_ne!(normal_url("https://m.com/#/inbox/1"), normal_url("https://m.com/#/inbox/2"));
         assert!(always_new("https://docs.new") && always_new("https://mail.google.com/mail/?view=cm&body=hi"));
         assert!(!always_new("https://news.com/a"));
+    }
+
+    #[test]
+    fn its_own_tab_is_known_by_the_address() {
+        let own = |url: &str| OwnTab { window: 1, url: url.into(), seen: None, followed: false, earlier: false };
+        let results = own("https://www.youtube.com/results?search_query=Diamond+Platnumz");
+        assert!(results.shows("https://www.youtube.com/results?search_query=diamond%20platnumz&themeRefresh=1"));
+        assert!(results.may_go_to("https://www.youtube.com/results?search_query=Zuchu", "open youtube and search for zuchu"));
+        assert!(own("https://www.youtube.com/").shows("youtube.com"));
+        // A video the user went to in another tab.
+        assert!(!results.shows("https://www.youtube.com/watch?v=abc"));
+        assert!(OwnTab { followed: true, ..results.clone() }.shows("https://www.youtube.com/watch?v=abc"));
+        // In a later request only the same site, or a list of web results, gives way.
+        let later = OwnTab { earlier: true, ..results };
+        assert!(later.may_go_to("https://www.youtube.com/", "youtube") && !later.may_go_to("https://bbc.com", "the news"));
+        assert!(OwnTab { earlier: true, ..own("https://www.google.com/search?q=a") }.may_go_to("https://bbc.com", ""));
+        assert!(is_search_page("https://duckduckgo.com/?q=a") && !is_search_page("https://github.com/search?q=a"));
+    }
+
+    #[test]
+    fn several_pages_only_when_they_are_wanted() {
+        for (words, several) in [("compare the iphone and the pixel", true), ("open both reviews", true),
+            ("also open the other one", true), ("search youtube for diamond then for zuchu", false)] {
+            assert_eq!(asks_several(words), several, "{words}");
+        }
     }
 
     #[test]

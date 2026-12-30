@@ -358,7 +358,7 @@ impl ToolExecutor {
                     .unwrap_or(false)
                     && link.is_web;
                 let reusable = link.is_web && !incognito && place.is_none();
-                let several = reusable && crate::opening::several_pages();
+                let several = reusable && crate::opening::several_pages(url);
                 let words = crate::opening::words();
                 let asked_new = crate::opening::asks_new_tab(&words);
                 let same_page = if reusable && !asked_new {
@@ -2633,12 +2633,12 @@ impl ToolExecutor {
     /// False leaves everything as it was, or lets the caller open the page the usual way.
     async fn open_in_own_tab(&self, url: &str, words: &str, last_snap: Option<&UiSnapshot>) -> Result<bool> {
         let Some(own) = crate::opening::own_tab() else { return Ok(false) };
-        if !crate::opening::may_replace(&own.url, url, words) {
+        if !own.may_go_to(url, words) {
             return Ok(false);
         }
         let Ok(front) = self.uia.foreground_window_info().await else { return Ok(false) };
-        if front.hwnd != own.window || front.title != own.title || last_snap.is_some_and(|s|
-            s.window.hwnd == own.window && crate::opening::unsent_text(&s.nodes, &page_address(s).unwrap_or_else(|| own.url.clone())))
+        if !buadive_uia::is_browser_process(&front.process_name) || last_snap.is_some_and(|s|
+            s.window.hwnd == front.hwnd && crate::opening::unsent_text(&s.nodes, &page_address(s).unwrap_or_else(|| own.url.clone())))
         {
             return Ok(false);
         }
@@ -2647,31 +2647,28 @@ impl ToolExecutor {
             Ok(ClipboardContent::Empty) => None,
             _ => return Ok(false),
         };
-        // The address box, told by what it holds, so that nothing goes into a box of the page.
-        let shown = |wanted: String, whole: bool| async move {
+        // The address box, told by what it holds, so that nothing goes into a box of the page. What it holds
+        // also says whether this is still the app's own tab.
+        let shown = |fits: Box<dyn Fn(&str) -> bool + Send>| async move {
             let asked = Instant::now();
             loop {
                 let value = self.focused_box().await.filter(|b| b.role == "edit").and_then(|b| b.value);
-                if value.is_some_and(|v| {
-                    let v = crate::opening::normal_url(&v);
-                    if whole { v == wanted } else { v.starts_with(&wanted) }
-                }) {
+                if value.is_some_and(|v| fits(&v)) {
                     return true;
                 }
-                if asked.elapsed() > Duration::from_millis(150) {
+                if asked.elapsed() > Duration::from_millis(400) {
                     return false;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let host = crate::opening::normal_url(&own.url);
-        let host = host.split(['/', '?', '#']).next().unwrap_or("").to_string();
         send_hotkey(ADDRESS_BAR)?;
-        if !shown(host, false).await || clipboard_write_text(url).is_err() {
+        if !shown(Box::new(move |v| own.shows(v))).await || clipboard_write_text(url).is_err() {
             return Ok(false);
         }
         send_hotkey(PASTE)?;
-        let pasted = shown(crate::opening::normal_url(url), true).await;
+        let wanted = crate::opening::normal_url(url);
+        let pasted = shown(Box::new(move |v| crate::opening::normal_url(v) == wanted)).await;
         if let Some(before) = before {
             let _ = clipboard_write_text(&before);
         }
@@ -2994,23 +2991,29 @@ fn note_what_changed(
     windows_before: &[WindowInfo], opened_new_page: bool,
 ) {
     let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+    for snap in [last, now].into_iter().flatten() {
+        if let Some(address) = page_address(snap) {
+            crate::opening::note_title(&address, snap.window.hwnd, &snap.window.title);
+        }
+    }
+    let here = |now: Option<&UiSnapshot>| now.filter(|s| s.window.hwnd == window).and_then(page_address);
     let role = || last.and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str())).map(|n| n.role.as_str());
     match tool {
         "open_url" => {
+            let url = arg("url");
             // A title that did not change yet belongs to the page before.
             let old = windows_before.iter().find(|w| w.is_foreground).map(|w| w.title.as_str());
             let now = now.filter(|s| {
                 buadive_uia::is_browser_process(&s.window.process_name) && Some(s.window.title.as_str()) != old
             });
-            let Some(snap) = now else { return };
-            let url = arg("url");
-            let (hwnd, title) = (snap.window.hwnd, snap.window.title.clone());
-            if !crate::opening::always_new(url) {
-                crate::opening::remember(crate::opening::normal_url(url), hwnd, title.clone());
+            if let Some(snap) = now && !crate::opening::always_new(url) {
+                crate::opening::remember(crate::opening::normal_url(url), snap.window.hwnd, snap.window.title.clone());
             }
+            // Known at once by the address asked for, also while the page is still loading.
             let own = opened_new_page && !crate::opening::always_new(url) || url.ends_with(".new");
             crate::opening::set_own_tab(own.then(|| crate::opening::OwnTab {
-                window: hwnd, title, url: page_address(snap).unwrap_or_else(|| url.to_string()),
+                window: now.map(|s| s.window.hwnd).or_else(|| foreground_window_rect().map(|w| w.0)).unwrap_or(0),
+                url: url.to_string(), seen: now.and_then(page_address), followed: false, earlier: false,
             }));
         }
         "open_path" => {
@@ -3022,18 +3025,14 @@ fn note_what_changed(
             }
         }
         "switch_tab" | "close_tabs" | "window_control" | "focus_window" => crate::opening::set_own_tab(None),
+        // Enter sends what was typed, and leads on in the same tab.
+        "type_text" if args["press_enter"].as_bool() == Some(true) => crate::opening::went_on(window, true, here(now)),
+        "hotkey" if arg("keys").to_lowercase().ends_with("enter") => crate::opening::went_on(window, true, here(now)),
+        "hotkey" if !arg("keys").to_lowercase().ends_with("+v") => {}
         "type_text" | "toggle" | "select" | "drag" | "draw_strokes" | "hotkey" => crate::opening::touched(window),
         "click" if matches!(role(), Some("chk" | "rad" | "combo" | "tab") | None) => crate::opening::touched(window),
-        // A link in our own tab leads on, and the tab is still ours.
-        "click" => {
-            if let (Some(own), Some(snap)) = (crate::opening::own_tab(), now)
-                && own.window == window && snap.window.hwnd == window
-                && let Some(url) = page_address(snap)
-                && crate::opening::normal_url(&url).split('/').next() == crate::opening::normal_url(&own.url).split('/').next()
-            {
-                crate::opening::set_own_tab(Some(crate::opening::OwnTab { window, title: snap.window.title.clone(), url }));
-            }
-        }
+        "click" => crate::opening::went_on(window, role() == Some("link"), here(now)),
+        "wait" | "inspect" | "scroll" => crate::opening::went_on(window, false, here(now)),
         _ => {}
     }
 }
@@ -4640,6 +4639,57 @@ pub(crate) fn resolve_scroll_target_point(
 
 #[cfg(test)]
 mod tests {
+    /// Different jobs in the real default browser. Run by hand on GitHub: it opens windows.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "opens a browser"]
+    async fn live_tabs() {
+        let uia = buadive_uia::UiaEngine::start().unwrap();
+        let ex = super::ToolExecutor::new(uia.clone(), None, buadive_cursor::AppCatalog::new_indexed());
+        let cfg = buadive_core::AppConfig::default();
+        let jobs: &[(&str, &[(u32, &str)], usize)] = &[
+            // What is said, the pages the AI opens with the number of its plan, and how many tabs that may add.
+            ("open youtube and search for diamond platnumz then for zuchu", &[(0, "https://www.youtube.com/"),
+                (1, "https://www.youtube.com/results?search_query=diamond"),
+                (2, "https://www.youtube.com/results?search_query=Diamond+Platnumz"),
+                (3, "https://www.youtube.com/results?search_query=Zuchu")], 1),
+            ("now search youtube for harmonize", &[(0, "https://www.youtube.com/results?search_query=harmonize")], 0),
+            ("read about lions and then about tigers", &[(0, "https://en.wikipedia.org/wiki/Lion"),
+                (1, "https://en.wikipedia.org/wiki/Tiger")], 1),
+            ("compare the lion and the tiger", &[(0, "https://en.wikipedia.org/wiki/Leopard"),
+                (1, "https://en.wikipedia.org/wiki/Jaguar")], 2),
+            ("open youtube and wikipedia", &[(0, "https://www.youtube.com/@NASA/videos"), (1, "https://en.wikipedia.org/wiki/Moon")], 2),
+            ("show me the moon page again", &[(0, "https://en.wikipedia.org/wiki/Moon")], 0),
+            ("open it in a new tab", &[(0, "https://en.wikipedia.org/wiki/Sun")], 1),
+        ];
+        let mut wrong = Vec::new();
+        let mut before = None;
+        for (said, pages, adds) in jobs {
+            crate::opening::new_job();
+            let mut snap = uia.snapshot_foreground(90).await.ok();
+            for (plan, url) in *pages {
+                crate::opening::heard(said, *plan > 0);
+                let started = std::time::Instant::now();
+                let done = ex.execute_observed("open_url", &serde_json::json!({"url": url, "new_tab": true}), snap.as_ref(), &cfg,
+                    super::Look::Arrived, None).await;
+                println!("  {url}: {} in {} ms", done.as_ref().map_or_else(|e| format!("{e:#}"), |d| d.output.clone()), started.elapsed().as_millis());
+                // Titles change now, as they do while the AI thinks.
+                tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+                snap = uia.snapshot_foreground(90).await.ok();
+            }
+            let front = uia.foreground_window_info().await.unwrap();
+            let tabs = uia.list_browser_tabs(front.hwnd).await.unwrap();
+            let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
+            println!("\"{said}\": {} tabs {titles:?}", tabs.len());
+            // The first job may start the browser with a tab of its own.
+            if let Some(before) = before && tabs.len() != before + adds {
+                wrong.push(format!("\"{said}\" added {} tabs, not {adds}", tabs.len() as i64 - before as i64));
+            }
+            if before.is_none() && tabs.len() > 2 { wrong.push(format!("\"{said}\" made {} tabs", tabs.len())); }
+            before = Some(tabs.len());
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn inspect_reports_missing_accessibility_permission() {

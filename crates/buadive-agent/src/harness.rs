@@ -2589,6 +2589,7 @@ impl AgentHarness {
                         streamed_so_far += 1;
                         let mut s_act = s_act;
                         crate::ahead::settle_target(&mut s_act.step, plan_snap.as_ref(), last_snap.as_ref());
+                        crate::research::instead(&mut s_act.step, &input.text, researched(&task_record));
                         let still_in_front = || foreground_hwnd() == last_snap.as_ref().map(|s| s.window.hwnd);
                         let early = !last_snap.as_ref().is_some_and(is_canvas_app_snap)
                             && crate::ahead::may_start_early(
@@ -3194,7 +3195,7 @@ impl AgentHarness {
                         && unexecuted_done_rejects == 0
                         && !self.hub.is_cancelled()
                         && should_reject_unexecuted_done(&input.text, &summary)
-                        && !researched(&task_record)
+                        && researched(&task_record) == 0
                     {
                         unexecuted_done_rejects += 1;
                         recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
@@ -3217,7 +3218,7 @@ impl AgentHarness {
                         && pinned_hwnd.is_none()
                         && !self.hub.is_cancelled()
                         && should_visually_verify_missing_claim(&summary)
-                        && !researched(&task_record)
+                        && researched(&task_record) == 0
                     {
                         missing_visual_checks += 1;
                         if let Ok(deep) = self.executor.uia.snapshot_foreground(160).await {
@@ -3399,6 +3400,8 @@ impl AgentHarness {
                         }
                     }
                     steps = crate::lesson::tidy(steps);
+                    let looked_up = researched(&task_record);
+                    steps.iter_mut().for_each(|s| crate::research::instead(s, &input.text, looked_up));
                     if ends_at_research(&mut steps) {
                         // Nothing after it can know what it found, least of all the answer.
                         task_record.reopen(&ticked);
@@ -5089,8 +5092,8 @@ fn traced_args(step: &PlannedStep) -> serde_json::Value {
 }
 
 /// What the web did not have is not on the screen either, and looking something up is work done.
-fn researched(task: &TaskRecord) -> bool {
-    task.completed_effects.iter().any(|e| e.tool == "research")
+fn researched(task: &TaskRecord) -> usize {
+    task.completed_effects.iter().filter(|e| e.tool == "research").count()
 }
 
 /// Cuts the plan after the research, so that the AI reads it before it goes on. True if steps were cut.
