@@ -3432,13 +3432,13 @@ fn quick_brain_rows(s: &CompanionState, k: &Kit) -> El {
     use buadive_core::QuickBrain;
     let brain = s.cfg_snapshot.quick_brain;
     let about = match brain {
-        QuickBrain::Off => "The main AI does every press itself.",
-        QuickBrain::Included => "A small Claude picks simple buttons. Works with a Claude sign-in only.",
-        QuickBrain::Google => "Google gets your short request and the button names, never pictures. With a free key, Google may use them to improve its products.",
-        QuickBrain::Jev => "Jev (TypeSafe) gets your short request and the button names, never pictures. It costs a little per use.",
+        QuickBrain::Off => "No small AI. Talk near you may get into a job.",
+        QuickBrain::Included => "In use: a small Claude, on your Claude sign-in. No other company gets anything.",
+        QuickBrain::Google => "In use: Google. It gets your short requests, button names, and unclear sentences heard near you, never pictures. With a free key, Google may use them to improve its products.",
+        QuickBrain::Jev => "In use: Jev (TypeSafe). It gets your short requests, button names, and unclear sentences heard near you, never pictures. It costs a little per use.",
     };
     let rows = col().w_full().gap(8.0).child(choice_row(
-        "Quick brain", "A small, fast AI that presses simple buttons.",
+        "Quick brain", "A small, fast AI. It presses simple buttons and tells if talk is meant for the app.",
         SegmentedControl::new(&["Off", "No key", "Google", "Jev"], QuickBrain::ALL.iter().position(|b| *b == brain))
             .key("seg-quick-brain")
             .fit()
