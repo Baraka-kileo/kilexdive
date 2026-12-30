@@ -141,7 +141,7 @@ pub(super) fn compose(text: &str, width: f32, limit: usize, whole: bool) -> Vec<
     }
     let mut lines: Vec<Line> = Vec::new();
     let (mut below, mut used) = (0., 0);
-    for (i, piece) in picture::pieces(text, limit.saturating_sub(2)).into_iter().enumerate() {
+    for (i, piece) in picture::pieces(text, limit).into_iter().enumerate() {
         if used >= limit { break }
         let top = below + if lines.is_empty() { 0. } else { GAPS.0 + 3. };
         let new = match piece {

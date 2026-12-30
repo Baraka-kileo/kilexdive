@@ -933,19 +933,31 @@ fn lines_in(height: f32) -> usize {
     (((height - (MARGIN + PAD.1) * 2.) / (LINE + GAPS.0)) as usize).clamp(6, MAX_LINES)
 }
 
+/// How many usual lines an answer needs.
+fn count(text: &str) -> usize {
+    if !picture::any(text) {
+        return layout(text, WIDTH, usize::MAX).len();
+    }
+    picture::pieces(text, MAX_LINES).iter().map(|piece| match piece {
+        picture::Piece::Text(text) => layout(text, WIDTH, usize::MAX).len(),
+        picture::Piece::Art(art) => picture::lines_of(art),
+    }).sum()
+}
+
 /// Splits an answer that is too long for one card, between its paragraphs.
 fn pages(text: &str, limit: usize) -> Vec<String> {
-    if picture::any(text) || layout(text, WIDTH, usize::MAX).len() <= limit {
+    if count(text) <= limit {
         return vec![text.to_owned()];
     }
     // One line says which part this is.
     let limit = limit - 1;
     let title = |line: &str| line.starts_with('#') || (line.starts_with("**") && line.trim_end().ends_with("**"));
+    let blocks = picture::blocks(text);
     let mut pages: Vec<Vec<&str>> = vec![Vec::new()];
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in blocks.iter().map(String::as_str) {
         let page = pages.last_mut().expect("never empty");
         page.push(line);
-        if page.len() > 1 && layout(&page.join("\n"), WIDTH, usize::MAX).len() > limit {
+        if page.len() > 1 && count(&page.join("\n")) > limit {
             page.pop();
             // A title goes along with what it belongs to.
             let mut next = Vec::new();
@@ -1166,7 +1178,7 @@ impl Cross {
 /// The first part of an answer that is still arriving.
 fn layout_start(text: &str) -> String {
     let limit = room().2;
-    if picture::any(text) || layout(text, WIDTH, usize::MAX).len() <= limit {
+    if count(text) <= limit {
         return text.to_owned();
     }
     let first = pages(text, limit).swap_remove(0);
@@ -1552,6 +1564,8 @@ mod tests {
         texts.extend(picture::tests::SAMPLES);
         for (name, text) in texts {
             for (stage, dark) in [("dark", true), ("light", false), ("writing", true), ("flying", true), ("cross", false)] {
+                // Every stage of each kind of picture would take many minutes.
+                if picture::any(text) && matches!(stage, "flying" | "cross") { continue }
                 let scale = 2.;
                 let (wide, high) = (900usize, 760usize);
                 let mut page = Pixmap::new(wide as u32, high as u32).unwrap();
@@ -1572,9 +1586,11 @@ mod tests {
                 ink.on(glass.as_ref().is_some_and(|g| g.light));
                 let half = if picture::any(text) { 90 } else { 45 };
                 let now = if stage == "writing" { for step in 0..=half { ink.advance(step as f32 / 100.); } half as f32 / 100. } else { ink.start_all(-9.); 0. };
-                let mut picture = Pixmap::new(1, 1).unwrap();
-                for _ in 0..9 {
-                    picture = glass::draw(glass.as_ref(), w, h, scale).unwrap();
+                let body = glass::draw(glass.as_ref(), w, h, scale).unwrap();
+                let mut picture = body.clone();
+                // The pen needs a few frames to arrive.
+                for _ in 0..if stage == "writing" { 6 } else { 2 } {
+                    picture = body.clone();
                     let bottom = picture.height() as f32;
                     ink.draw(&mut picture, (SHADOW + PAD.0) * scale, (SHADOW + PAD.1) * scale, bottom, now);
                 }

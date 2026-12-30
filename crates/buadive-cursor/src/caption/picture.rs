@@ -7,7 +7,7 @@ use crate::typography::fit;
 const SMALL: f32 = 13.;
 /// Height of a row of small words.
 const ROW: f32 = 18.;
-const MOST_TALL: f32 = 400.;
+const MOST_TALL: f32 = 470.;
 /// Units a second that the pen draws, and the longest a whole picture may take.
 const SPEED: f32 = 850.;
 const MOST_TIME: f32 = 2.6;
@@ -124,6 +124,23 @@ pub(super) fn outside(text: &str) -> (String, usize) {
         }
     }
     (words, count)
+}
+
+/// The lines of an answer, with each picture as one block that cannot be parted.
+pub(super) fn blocks(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let (mut fenced, mut tabled) = (false, false);
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let table = !fenced && (wide_row(line) || tabled && line.starts_with('|'));
+        let joins = fenced || table && tabled;
+        fenced = if fenced { !closes(line) } else { opens(line).is_some() };
+        tabled = table;
+        match out.last_mut().filter(|_| joins) {
+            Some(last) => { last.push('\n'); last.push_str(line); }
+            None => out.push(line.to_owned()),
+        }
+    }
+    out
 }
 
 /// How many usual lines a picture takes the place of.
@@ -539,6 +556,8 @@ fn sketch(rows: &[&str]) -> Option<Picture> {
     let mut pen = Pen::default();
     let mut low = 0f32;
     let mut drawn = 0;
+    // Where words are already, so that no two lie on each other.
+    let mut taken: Vec<(f32, f32, f32)> = Vec::new();
     for row in rows {
         let row = plain(row).replace(", ", ",");
         let mut words = row.split_whitespace().peekable();
@@ -579,8 +598,12 @@ fn sketch(rows: &[&str]) -> Option<Picture> {
             "text" | "label" if !rest.is_empty() => {
                 let text = fit(&rest.join(" "), SMALL, inter(true), WIDTH);
                 let x = first.0.min(WIDTH - wide(&text, SMALL, true)).max(0.);
-                pen.text(&text, x, first.1.max(12.), true, Shade::Words(1.));
-                reach += 4.;
+                let right = x + wide(&text, SMALL, true);
+                let mut base = first.1.max(12.);
+                while taken.iter().any(|t| x < t.1 + 4. && right + 4. > t.0 && (base - t.2).abs() < ROW - 2.) { base += 3.; }
+                taken.push((x, right, base));
+                pen.text(&text, x, base, true, Shade::Words(1.));
+                reach = base + 4.;
             }
             _ => return None,
         }
@@ -794,6 +817,21 @@ pub(super) mod tests {
         }
         assert!(matches!(&pieces(SAMPLES[0].1, 3)[..], [Piece::Text(t)] if t.contains("Dec: 48")), "too tall for this screen");
         assert!(!any("```rust\nlet x = 1;\n```") && any("~~~ bars\nA: 1"));
+    }
+
+    #[test]
+    fn a_long_answer_with_a_picture_loses_nothing() {
+        let more = "A sentence that explains it and needs two lines on the card, or even a little more.\n".repeat(9);
+        let text = format!("{}\n{more}The end.", SAMPLES[11].1);
+        assert_eq!(blocks(SAMPLES[5].1).len(), 2);
+        let pages = super::super::pages(&text, MAX_LINES);
+        assert!(pages.len() > 1 && outside(&pages[0]).1 == 1 && pages.last().unwrap().contains("The end."));
+        for page in &pages {
+            assert!(!compose(page, WIDTH, MAX_LINES, true).iter().flat_map(|l| &l.words).any(|w| w.text.ends_with('…')), "{page}");
+        }
+        let both = art("~~~sketch\nline 0,10 90,10\ntext 20,30 Water rises\ntext 24,31 It cools down\n~~~").unwrap();
+        let words = texts(&both);
+        assert!(words[0].4 <= words[1].2, "{words:?}");
     }
 
     #[test]
