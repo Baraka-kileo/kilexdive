@@ -75,4 +75,5 @@ jobs:
             Set-ItemProperty "HKLM:\SOFTWARE\Policies\$k" DefaultBrowserSettingEnabled 0 -Type DWord
           }
       - name: Lesson, talk in the room, and "do that for me"
+        timeout-minutes: 7
         run: cargo test --locked -p buadive-agent --test live_lesson -- --ignored --nocapture

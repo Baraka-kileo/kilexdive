@@ -139,7 +139,8 @@ async fn a_lesson_survives_talk_and_understands_do_that_for_me() {
         hub.send(said(2, "My brother came back yesterday."));
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(live.read().thinking_text, "Your turn, 1 of 3", "talk in the room moved the lesson");
-        assert_eq!((asked.lock().main.len(), asked.lock().ear.len()), (1, 1), "only the small question was asked");
+        let requests = { let asked = asked.lock(); (asked.main.len(), asked.ear.len()) };
+        assert_eq!(requests, (1, 1), "only the small question was asked");
         click(&uia, "Alpha step").await;
         println!("second mark {} ms after the click", shows("Your turn, 2 of 3").await);
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -165,11 +166,11 @@ async fn a_lesson_survives_talk_and_understands_do_that_for_me() {
     assert!(uia.snapshot_foreground(90).await.unwrap().window.title.contains("ABC"), "each step was done once");
 
     // Later, with nothing running: "that" is what was shown.
-    let second = harness.run_with_events(said(5, "Point at the alpha step"), cfg.clone(), None, Some(&first), &mut rx).await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(30), harness.run_with_events(said(5, "Point at the alpha step"), cfg.clone(), None, Some(&first), &mut rx)).await.unwrap().unwrap();
     println!("second job: {}", second.summary);
     let before = asked.lock().main.len();
     let since = Instant::now();
-    let third = harness.run_with_events(said(6, "Okay, do that for me"), cfg.clone(), None, Some(&second), &mut rx).await.unwrap();
+    let third = tokio::time::timeout(Duration::from_secs(30), harness.run_with_events(said(6, "Okay, do that for me"), cfg.clone(), None, Some(&second), &mut rx)).await.unwrap().unwrap();
     println!("\"do that for me\" took {} ms: {}", since.elapsed().as_millis(), third.summary);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(uia.snapshot_foreground(90).await.unwrap().window.title.contains("ABCA"), "it pressed what it had shown");
