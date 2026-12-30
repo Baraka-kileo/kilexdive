@@ -2632,13 +2632,15 @@ impl ToolExecutor {
     /// Loads the page in the tab this job opened, while that tab is in front and holds nothing typed.
     /// False leaves everything as it was, or lets the caller open the page the usual way.
     async fn open_in_own_tab(&self, url: &str, words: &str, last_snap: Option<&UiSnapshot>) -> Result<bool> {
-        let Some(own) = crate::opening::own_tab() else { return Ok(false) };
-        if !own.may_go_to(url, words) {
-            return Ok(false);
-        }
         let Ok(front) = self.uia.foreground_window_info().await else { return Ok(false) };
-        if !buadive_uia::is_browser_process(&front.process_name) || last_snap.is_some_and(|s|
-            s.window.hwnd == front.hwnd && crate::opening::unsent_text(&s.nodes, &page_address(s).unwrap_or_else(|| own.url.clone())))
+        let seen = last_snap.filter(|s| s.window.hwnd == front.hwnd);
+        // Said by the user, it holds for any page that has nothing typed in it.
+        let told = crate::opening::asks_same_tab(words);
+        let tabs: Vec<_> = crate::opening::own_tab().into_iter()
+            .chain(seen.and_then(page_address).map(|at| crate::opening::OwnTab::found(front.hwnd, at)))
+            .filter(|tab| told || tab.may_go_to(url, words)).collect();
+        if tabs.is_empty() && !told || !buadive_uia::is_browser_process(&front.process_name)
+            || seen.is_some_and(|s| crate::opening::unsent_text(&s.nodes, &page_address(s).unwrap_or_default()))
         {
             return Ok(false);
         }
@@ -2663,7 +2665,8 @@ impl ToolExecutor {
             }
         };
         send_hotkey(ADDRESS_BAR)?;
-        if !shown(Box::new(move |v| own.shows(v))).await || clipboard_write_text(url).is_err() {
+        let next = url.to_owned();
+        if !shown(Box::new(move |v| tabs.iter().any(|t| t.shows(v)) || crate::opening::passes(v, &next) || told && v.contains('.'))).await || clipboard_write_text(url).is_err() {
             return Ok(false);
         }
         send_hotkey(PASTE)?;
@@ -2998,6 +3001,13 @@ fn note_what_changed(
     }
     let here = |now: Option<&UiSnapshot>| now.filter(|s| s.window.hwnd == window).and_then(page_address);
     let role = || last.and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str())).map(|n| n.role.as_str());
+    // Its own tab stays its own when it comes back to it.
+    let went_to = |address: String| {
+        if !crate::opening::own_tab().is_some_and(|own| own.shows(&address)) {
+            let window = now.map(|s| s.window.hwnd).or_else(|| foreground_window_rect().map(|w| w.0)).unwrap_or(0);
+            crate::opening::set_own_tab((!address.is_empty()).then(|| crate::opening::OwnTab::found(window, address)));
+        }
+    };
     match tool {
         "open_url" => {
             let url = arg("url");
@@ -3011,9 +3021,14 @@ fn note_what_changed(
             }
             // Known at once by the address asked for, also while the page is still loading.
             let own = opened_new_page && !crate::opening::always_new(url) || url.ends_with(".new");
+            if !opened_new_page {
+                // It went to a tab that was there. The next page may use it if nothing is lost.
+                went_to(now.and_then(page_address).unwrap_or_else(|| url.to_string()));
+                return;
+            }
             crate::opening::set_own_tab(own.then(|| crate::opening::OwnTab {
                 window: now.map(|s| s.window.hwnd).or_else(|| foreground_window_rect().map(|w| w.0)).unwrap_or(0),
-                url: url.to_string(), seen: now.and_then(page_address), followed: false, earlier: false,
+                url: url.to_string(), seen: now.and_then(page_address), followed: false, earlier: false, theirs: false,
             }));
         }
         "open_path" => {
@@ -3024,7 +3039,9 @@ fn note_what_changed(
                 crate::opening::remember(path.to_string_lossy().to_lowercase(), snap.window.hwnd, snap.window.title.clone());
             }
         }
-        "switch_tab" | "close_tabs" | "window_control" | "focus_window" => crate::opening::set_own_tab(None),
+        "switch_tab" => went_to(now.filter(|s| buadive_uia::is_browser_process(&s.window.process_name)).and_then(page_address)
+            .unwrap_or_else(|| arg("fallback_url").to_string())),
+        "close_tabs" | "window_control" | "focus_window" => crate::opening::set_own_tab(None),
         // Enter sends what was typed, and leads on in the same tab.
         "type_text" if args["press_enter"].as_bool() == Some(true) => crate::opening::went_on(window, true, here(now)),
         "hotkey" if arg("keys").to_lowercase().ends_with("enter") => crate::opening::went_on(window, true, here(now)),
@@ -4660,6 +4677,13 @@ mod tests {
             ("open youtube and wikipedia", &[(0, "https://www.youtube.com/@NASA/videos"), (1, "https://en.wikipedia.org/wiki/Moon")], 2),
             ("show me the moon page again", &[(0, "https://en.wikipedia.org/wiki/Moon")], 0),
             ("go back to the nasa videos", &[(0, "https://www.youtube.com/@NASA/videos")], 0),
+            // Pages the user opened: a list of results gives way, a video does not, unless they say so.
+            ("now search youtube for mbosso", &[(0, "user:https://www.youtube.com/results?search_query=jay+melody"),
+                (0, "https://www.youtube.com/results?search_query=mbosso")], 1),
+            ("search youtube for nandy", &[(0, "user:https://www.youtube.com/watch?v=suIHOhNhgao"),
+                (0, "https://www.youtube.com/results?search_query=nandy")], 2),
+            ("search youtube for marioo, use the same tab", &[(0, "user:https://www.youtube.com/watch?v=suIHOhNhgao"),
+                (0, "https://www.youtube.com/results?search_query=marioo")], 1),
             ("open it in a new tab", &[(0, "https://en.wikipedia.org/wiki/Sun")], 1),
         ];
         let mut wrong = Vec::new();
@@ -4669,6 +4693,12 @@ mod tests {
             let mut snap = uia.snapshot_foreground(90).await.ok();
             for (plan, url) in *pages {
                 crate::opening::heard(said, *plan > 0);
+                if let Some(url) = url.strip_prefix("user:") {
+                    super::AppCatalog::open_url(url).unwrap();
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    snap = uia.snapshot_foreground(90).await.ok();
+                    continue;
+                }
                 let started = std::time::Instant::now();
                 let done = ex.execute_observed("open_url", &serde_json::json!({"url": url, "new_tab": true}), snap.as_ref(), &cfg,
                     super::Look::Arrived, None).await;

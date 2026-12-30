@@ -5,8 +5,8 @@ use buadive_uia::{UiNode, WindowInfo};
 use parking_lot::Mutex;
 use std::collections::HashSet;
 
-/// The tab the app opened last, which its next page may use. It is known by its address: titles change
-/// while a page loads.
+/// The tab the app opened or went to last, which its next page may use. It is known by its address: titles
+/// change while a page loads.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OwnTab {
     pub window: isize,
@@ -18,6 +18,8 @@ pub(crate) struct OwnTab {
     pub followed: bool,
     /// Opened for an earlier request.
     pub earlier: bool,
+    /// It was there already, so what it shows may be wanted.
+    pub theirs: bool,
 }
 
 impl OwnTab {
@@ -28,9 +30,16 @@ impl OwnTab {
             || self.followed && site(&self.url) == site(address)
     }
 
+    /// A tab that was there already.
+    pub fn found(window: isize, url: String) -> Self {
+        Self { window, url, seen: None, followed: false, earlier: false, theirs: true }
+    }
+
     /// Whether the next page may take its place.
     pub fn may_go_to(&self, next: &str, words: &str) -> bool {
-        if self.earlier {
+        if self.theirs {
+            passes(&self.url, next)
+        } else if self.earlier {
             site(&self.url) == site(next) || is_search_page(&self.url)
         } else {
             may_replace(&self.url, next, words)
@@ -45,6 +54,24 @@ fn same_address(asked: &str, now: &str) -> bool {
     let ((page, query), (page_now, query_now)) = (part(&asked), part(&now));
     let has: HashSet<&str> = query_now.split('&').collect();
     page == page_now && query.split('&').filter(|q| !q.is_empty()).all(|q| has.contains(q))
+}
+
+/// Whether the page `next` may replace `now` in any tab: both are on one site, and `now` is only its front
+/// page or a list of results. A video, a document or a mail is kept.
+pub(crate) fn passes(now: &str, next: &str) -> bool {
+    let page = decoded(&normal_url(now));
+    let (path, query) = page.split_once('?').unwrap_or((&page, ""));
+    let found = |of: &str| path.split('/').skip(1).any(|part| part == of);
+    site(now) == site(next) && !always_new(now)
+        && (page == site(now) || found("results") || found("search")
+            || query.split('&').any(|q| ["q=", "k=", "query=", "search_query=", "search="].iter().any(|key| q.starts_with(key))))
+}
+
+/// The user said to stay in the tab.
+pub(crate) fn asks_same_tab(words: &str) -> bool {
+    let low = words.to_lowercase();
+    ["same tab", "this tab", "current tab", "that tab", "without a new tab", "without opening a new tab", "not a new tab", "no new tab", "not open a new tab",
+        "don't open a new tab", "do not open another tab", "don't open another tab", "tab hiyo", "tab hii"].iter().any(|p| low.contains(p))
 }
 
 /// A list of web results.
@@ -215,9 +242,9 @@ fn another_of(words: &[String], things: &[&str]) -> bool {
 /// The user's own words ask for a further tab or window.
 pub(crate) fn asks_new_tab(words: &str) -> bool {
     let low = words.to_lowercase();
-    another_of(&tokens(words), &["tab", "tabs", "window", "windows"])
+    !asks_same_tab(words) && (another_of(&tokens(words), &["tab", "tabs", "window", "windows"])
         || ["tab baru", "jendela baru", "новой вкладк", "новую вкладк", "новая вкладк", "новом окне", "новое окно",
-            "تبويب جديد", "علامة تبويب جديدة", "نافذة جديدة"].iter().any(|p| low.contains(p))
+            "تبويب جديد", "علامة تبويب جديدة", "نافذة جديدة"].iter().any(|p| low.contains(p)))
 }
 
 /// The user's own words ask for one more window of an app, not only for the app.
@@ -475,7 +502,7 @@ mod tests {
 
     #[test]
     fn its_own_tab_is_known_by_the_address() {
-        let own = |url: &str| OwnTab { window: 1, url: url.into(), seen: None, followed: false, earlier: false };
+        let own = |url: &str| OwnTab { theirs: false, ..OwnTab::found(1, url.into()) };
         let results = own("https://www.youtube.com/results?search_query=Diamond+Platnumz");
         assert!(results.shows("https://www.youtube.com/results?search_query=diamond%20platnumz&themeRefresh=1"));
         assert!(results.may_go_to("https://www.youtube.com/results?search_query=Zuchu", "open youtube and search for zuchu"));
@@ -488,6 +515,18 @@ mod tests {
         assert!(later.may_go_to("https://www.youtube.com/", "youtube") && !later.may_go_to("https://bbc.com", "the news"));
         assert!(OwnTab { earlier: true, ..own("https://www.google.com/search?q=a") }.may_go_to("https://bbc.com", ""));
         assert!(is_search_page("https://duckduckgo.com/?q=a") && !is_search_page("https://github.com/search?q=a"));
+    }
+
+    #[test]
+    fn a_tab_that_was_there_is_used_again_only_if_nothing_is_lost() {
+        let zuchu = "https://www.youtube.com/results?search_query=Zuchu";
+        for (now, next, may) in [("youtube.com/results?search_query=Diamond+Platnumz", zuchu, true), ("https://www.youtube.com/", zuchu, true),
+            ("https://www.youtube.com/watch?v=Y3aZ", zuchu, false), ("https://www.amazon.com/s?k=lamp", "https://www.amazon.com/s?k=desk", true),
+            ("https://www.google.com/search?q=a", zuchu, false), ("https://docs.google.com/document/d/1/edit", "https://docs.google.com/document/u/0/", false)] {
+            assert_eq!(OwnTab::found(1, now.into()).may_go_to(next, ""), may, "{now} -> {next}");
+        }
+        assert!(asks_same_tab("Search for Zuchu, use the same tab.") && !asks_same_tab("search for zuchu in a new tab"));
+        assert!(!asks_new_tab("don't open a new tab") && !asks_new_tab("no new tab please") && asks_new_tab("open it in a new tab"));
     }
 
     #[test]

@@ -601,7 +601,8 @@ impl Shown {
         let size = (right.max(pen) + PAD.0 * 2., low + LINE + PAD.1 * 2.);
         let Some(mut pixmap) = draw_label(size.0, size.1, scale, self.black) else { return };
         let inner = (SHADOW + PAD.0, SHADOW + PAD.1);
-        self.ink.draw(&mut pixmap, inner.0 * scale, inner.1 * scale, pixmap.height() as f32, now);
+        let bottom = pixmap.height() as f32;
+        self.ink.draw(&mut pixmap, inner.0 * scale, inner.1 * scale, bottom, now);
         if !self.ink.busy() && self.end.is_none() {
             self.end = self.stay.map(|stay| Instant::now() + stay);
         }
