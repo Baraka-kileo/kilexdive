@@ -307,7 +307,9 @@ impl Telling {
                     return pieces;
                 }
             }
-            self.flow = Flow { patient: self.flow.patient, ..Flow::default() };
+            let patient = self.flow.patient;
+            self.flow = Flow::default();
+            self.flow.patient = patient;
             self.flow.more(text, whole).unwrap_or_default()
         });
         if pieces.is_empty() {
