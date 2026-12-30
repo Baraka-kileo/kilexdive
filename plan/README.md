@@ -84,7 +84,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 
 ## The new look
 - [ ] [59. Doable: the new look](tasks/59-doable-the-new-look.md)
-- [ ] [60. Shortcuts: do it once, say its name](tasks/60-shortcuts.md)
+- [x] [60. Shortcuts: do it once, say its name](tasks/60-shortcuts.md)
 
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
