@@ -728,7 +728,8 @@ async fn find_out(ask: &Ask, until: Instant) -> String {
     let chosen: Vec<Hit> = hits.iter()
         .filter(|h| Url::parse(&h.url).is_ok_and(|u| allowed(&u) && !unreadable(&u)) && hosts.insert(host(&h.url)))
         .take(sources).cloned().collect();
-    let room = budget / chosen.len().max(1) - 120;
+    // Room for the pages that are waited for. A short share cuts off the very line with the answer.
+    let room = budget / enough - 150;
     let mut tasks = JoinSet::new();
     for (place, hit) in chosen.into_iter().enumerate() {
         let words = words.clone();
