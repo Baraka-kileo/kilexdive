@@ -192,10 +192,51 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         return Ok(ph);
     }
 
+    // One slip in a long plan is mended here. Asking again would cost the whole plan.
+    if let Some(mended) = without_doubled_keys(trimmed) {
+        return extract_decision(&mended);
+    }
+
     Err(anyhow!(
         "could not parse JSON decision from model output: {}",
         &trimmed.chars().take(240).collect::<String>()
     ))
+}
+
+/// `"at":"px":[1,2]` was meant as `"px":[1,2]`: a name that is followed by another name has no value.
+fn without_doubled_keys(text: &str) -> Option<String> {
+    // Every string as its begin, its end and whether a colon follows.
+    let bytes = text.as_bytes();
+    let mut names: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let from = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += if bytes[i] == b'\\' { 2 } else { 1 };
+            }
+            let end = (i + 1).min(bytes.len());
+            let mut next = end;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() { next += 1; }
+            let colon = (bytes.get(next) == Some(&b':')).then(|| {
+                next += 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() { next += 1; }
+                next
+            });
+            names.push((from, end, colon));
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for pair in names.windows(2) {
+        if pair[0].2 == Some(pair[1].0) && pair[1].2.is_some() {
+            out.push_str(&text[at..pair[0].0]);
+            at = pair[1].0;
+        }
+    }
+    (at > 0).then(|| out + &text[at..])
 }
 
 fn is_placeholder_decision(dec: &AgentDecision) -> bool {
@@ -433,6 +474,16 @@ mod tests {
         let AgentDecision::Steps { steps, .. } = extract_decision(batch).unwrap() else { panic!() };
         assert_eq!(steps[1].args["quiet"], true);
         assert!(steps[0].args.get("quiet").is_none());
+    }
+
+    #[test]
+    fn one_slip_does_not_cost_the_whole_plan() {
+        let raw = r#"{"thought":"Marking","tool":"note","args":{"mode":"lesson","items":[{"at":"e38","say":"Say \"at\": \"px\": [1]"},{"at":"px":[220,165,380,250],"say":"Drag: here"},{"at" : "px" : [1,2,3,4]}]}}"#;
+        let AgentDecision::Steps { steps, .. } = extract_decision(raw).unwrap() else { panic!("expected steps") };
+        let items = steps[0].args["items"].as_array().unwrap();
+        assert_eq!((items.len(), &items[1]["px"][3], &items[2]["px"][0]), (3, &serde_json::json!(250), &serde_json::json!(1)));
+        assert_eq!(items[0]["say"], r#"Say "at": "px": [1]"#);
+        assert!(extract_decision(r#"{"tool":"note" oops"#).is_err() && without_doubled_keys(r#"{"a":"b","c":1}"#).is_none());
     }
 
     #[test]

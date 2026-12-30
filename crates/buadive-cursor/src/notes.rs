@@ -81,6 +81,10 @@ pub struct Guiding {
     pub numbers: bool,
     /// The thing changes its looks by itself, like a video, so that does not mean it is gone.
     pub lively: bool,
+    /// The place is only about right, so a click close to it counts.
+    pub loose: bool,
+    /// A click on it does not take it away, because there is more to click.
+    pub stays: bool,
 }
 
 /// Marks that somebody waits for.
@@ -278,11 +282,12 @@ fn run(rx: mpsc::Receiver<Command>) {
         if let Some(at) = click {
             let under = window_at(at.0, at.1).map(|w| w.1);
             let marks: Vec<Marked> = shown.iter().filter(|s| !s.layout.over).map(Shown::marked).collect();
-            match judge(at, under, &marks) {
+            let loose = guide.as_ref().is_some_and(|g| g.look.loose);
+            match judge(at, under, &if loose { widened(marks) } else { marks }) {
                 // A note has done its work once the user clicked what it points at.
                 Some(Touch::On(place)) => {
                     match &guide {
-                        Some(g) if g.look.dim => {}
+                        Some(g) if g.look.dim || g.look.stays => {}
                         Some(g) if g.look.numbers => leave(&mut leaving, shown.drain(..)),
                         // The user sees at once that it was right.
                         Some(_) => for mut done in shown.extract_if(.., |s| s.place == place && !s.layout.over) {
@@ -328,16 +333,8 @@ fn run(rx: mpsc::Receiver<Command>) {
             let words: usize = shown.iter().flat_map(|s| &s.layout.lines).map(|l| l.split_whitespace().count()).sum();
             let over = shown.iter().any(|s| s.layout.over);
             if words > 0 && is_read(since.elapsed(), spoke.map(|s| s.elapsed()), words, over) {
-                match &guide {
-                    None => leave(&mut leaving, shown.drain(..)),
-                    // The mark waits for the click. Its words have been read.
-                    Some(g) if !g.look.dim => {
-                        let marks: Vec<Shown> = shown.iter().filter_map(Shown::without_words).collect();
-                        if marks.len() == shown.len() { leave(&mut leaving, std::mem::replace(&mut shown, marks)); }
-                        changed = true;
-                    }
-                    _ => {}
-                }
+                // The marks of a lesson keep their words until the click. A box alone tells nobody what to do.
+                if guide.is_none() { leave(&mut leaving, shown.drain(..)); }
             }
         }
         if changed || shown.len() != before {
@@ -350,9 +347,17 @@ fn leave(leaving: &mut Vec<(Shown, Instant)>, gone: impl IntoIterator<Item = Sho
     leaving.extend(gone.into_iter().map(|s| (s, Instant::now())));
 }
 
+/// So far beside a place that is only about right a click still counts.
+const LOOSE: i32 = 14;
+
 /// A mark as a click sees it: its place in the list, its area, its window with the main window of that,
 /// and whether the window is still there.
 type Marked = (usize, Bounds, Option<isize>, bool);
+
+/// Marks whose place is only about right.
+fn widened(marks: Vec<Marked>) -> Vec<Marked> {
+    marks.into_iter().map(|(place, (l, t, r, b), own, there)| (place, (l - LOOSE, t - LOOSE, r + LOOSE, b + LOOSE), own, there)).collect()
+}
 
 /// What a click at `at` means. `under` is the main window there. Clicks in other windows mean nothing.
 fn judge(at: (i32, i32), under: Option<isize>, marks: &[Marked]) -> Option<Touch> {
@@ -820,18 +825,6 @@ impl Shown {
         Some(Self { place, window, frame, panel, layout, screen, shift: (0, 0), picture: None, since: Instant::now(), visible: false, written: false, look, doubt: false })
     }
 
-    /// Only its mark, at the same place, ready drawn.
-    fn without_words(&self) -> Option<Self> {
-        let point = middle(self.layout.target);
-        let layout = Layout { lines: Vec::new(), body: self.layout.target, target: self.layout.target, link: (point, point), close: true, ..self.layout };
-        let panel = Panel::new("BUADiveNoteClass", TITLE).ok()?;
-        let look = self.look.as_ref().map(|l| Look { grey: l.grey.clone() });
-        let picture = layout.draw(layout.length());
-        let mut mark = Self { panel, layout, look, picture, visible: false, written: true, ..*self };
-        mark.present();
-        Some(mark)
-    }
-
     fn tick(&mut self) {
         self.picture = self.layout.draw_tick();
         self.present();
@@ -1207,6 +1200,9 @@ mod tests {
         assert_eq!(judge((150, 110), Some(7), &marks), Some(Touch::On(0)));
         assert_eq!(judge((150, 210), Some(7), &marks), Some(Touch::On(1)));
         assert_eq!(judge((400, 400), Some(7), &marks), Some(Touch::Off));
+        let beside = (marks[0].1.0 - 9, marks[0].1.1 + 2);
+        assert_eq!(judge(beside, Some(7), &marks), Some(Touch::Off));
+        assert_eq!(judge(beside, Some(7), &widened(marks.to_vec())), Some(Touch::On(0)));
         assert_eq!(judge((400, 400), Some(8), &marks), None, "another window is not a mistake");
         assert_eq!(judge((150, 110), Some(8), &marks), None, "another window covers it");
         assert_eq!(judge((400, 400), None, &marks), None);

@@ -61,10 +61,6 @@ pub(super) fn low_priority(_on: bool) {}
 
 pub(super) fn high_priority() {}
 
-pub(super) fn memory_is_short() -> bool {
-    true
-}
-
 /// Esc during a job already arrives as a cancel.
 pub(super) fn escape_down() -> bool {
     false

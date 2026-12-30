@@ -33,6 +33,11 @@ pub fn typed_keys() -> usize {
     platform::keys_pressed()
 }
 
+/// The left mouse button is down now.
+pub fn button_down() -> bool {
+    crate::panel::left_down()
+}
+
 /// How long nobody touched the mouse or the keyboard.
 pub fn untouched_for() -> Duration {
     platform::idle()

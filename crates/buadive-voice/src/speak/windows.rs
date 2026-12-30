@@ -8,7 +8,6 @@ use windows::Media::Core::MediaSource;
 use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerAudioCategory};
 use windows::Media::SpeechSynthesis::{SpeechAppendedSilence, SpeechSynthesizer, VoiceInformation};
 use windows::Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
@@ -141,12 +140,6 @@ pub(super) fn low_priority(on: bool) {
 /// For the thread that hands the sound to the speakers. It does almost nothing, but must never be late.
 pub(super) fn high_priority() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-}
-
-/// Little memory is left, so the voice should not keep what it does not need.
-pub(super) fn memory_is_short() -> bool {
-    let mut now = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    unsafe { GlobalMemoryStatusEx(&mut now) }.is_ok() && (now.dwMemoryLoad >= 85 || now.ullAvailPhys < 1 << 30)
 }
 
 #[test]

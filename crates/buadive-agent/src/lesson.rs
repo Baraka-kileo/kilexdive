@@ -10,7 +10,6 @@ use buadive_providers::PlannedStep;
 use buadive_uia::{Rect, UiNode, UiSnapshot};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -304,6 +303,8 @@ struct Stop {
     place: Option<Edges>,
     /// Typing is part of this step.
     writes: bool,
+    /// How many keys or buttons this one step takes, such as 2 for "80" in a calculator. 0 for a click.
+    enters: usize,
 }
 
 fn edges(r: &Rect) -> Edges {
@@ -312,6 +313,18 @@ fn edges(r: &Rect) -> Edges {
 
 fn is_id(at: &str) -> bool {
     at.strip_prefix('e').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// How much one step wants entered with buttons or keys. The AI says so with "type". If it forgot, a longer
+/// number in its words tells, unless that is only the name of the thing.
+fn keys_to_enter(item: &Value, say: &str, name: &str) -> usize {
+    if let Some(text) = first_text(item, &["type"]) { return text.chars().filter(|c| !c.is_whitespace()).count(); }
+    if let Some(number) = item.get("type").filter(|v| v.is_number()) { return number.to_string().len(); }
+    let digits = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != '.')
+        .map(|w| w.trim_matches('.')).filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .map(str::len).sum::<usize>();
+    let count = digits(say);
+    if count > 1 && digits(name) != count { count } else { 0 }
 }
 
 /// Reads what the AI sent. `on_screen` turns a box in the last picture into one on the screen.
@@ -331,12 +344,13 @@ fn stops(args: &Value, way: Way, snap: Option<&UiSnapshot>, on_screen: impl Fn(&
         let at = first_text(item, &["at", "id", "name"]).unwrap_or_default();
         let node = note_target(item, snap);
         let px = item.get("px").filter(|v| v.is_array());
+        let enters = if way == Way::Lesson { keys_to_enter(item, &say, node.map_or(at, |n| n.name.as_str())) } else { 0 };
         let stop = match (node, px) {
-            (Some(node), _) => Stop { name: node.name.trim().into(), say, why, place: Some(edges(&node.rect)), writes: node.role == "edit" },
-            (None, Some(px)) => Stop { name: String::new(), say, why, place: Some(on_screen(px)?), writes: false },
+            (Some(node), _) => Stop { name: node.name.trim().into(), say, why, place: Some(edges(&node.rect)), writes: node.role == "edit", enters },
+            (None, Some(px)) => Stop { name: String::new(), say, why, place: Some(on_screen(px)?), writes: false, enters },
             // Only a lesson leads to things that are not there yet.
             (None, None) if way == Way::Lesson && !at.is_empty() && !is_id(at) =>
-                Stop { name: at.into(), say, why, place: None, writes: false },
+                Stop { name: at.into(), say, why, place: None, writes: false, enters },
             (None, None) if way == Way::Choose || way == Way::Best && !out.is_empty() => continue,
             _ => return Err(anyhow!("'{at}' is not on the screen. Use an id from the current list, an exact name, or px.")),
         };
@@ -344,52 +358,6 @@ fn stops(args: &Value, way: Way, snap: Option<&UiSnapshot>, on_screen: impl Fn(&
     }
     ensure!(!out.is_empty(), "Nothing to mark: use ids from the current list, or px.");
     Ok(out)
-}
-
-/// What the user did here before, so that the words can be left out the next time. Kept on this PC, as
-/// numbers that are mixed with a secret of this PC, never as words from the screen.
-struct Learned {
-    path: PathBuf,
-    secret: String,
-    known: Vec<u64>,
-}
-
-impl Learned {
-    const MOST: usize = 400;
-
-    fn default_path() -> PathBuf {
-        AppConfig::config_path().with_file_name("lessons.txt")
-    }
-
-    fn load(path: &Path) -> Self {
-        let raw = std::fs::read_to_string(path).unwrap_or_default();
-        let mut lines = raw.lines();
-        let secret = lines.next().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| buadive_core::Uuid::new_v4().to_string(), Into::into);
-        let known = lines.filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect();
-        Self { path: path.into(), secret, known }
-    }
-
-    fn mark(&self, app: &str, name: &str) -> u64 {
-        // FNV, because the hasher of the language may change with an update.
-        format!("{}\n{}\n{}", self.secret, app.to_lowercase(), name.trim().to_lowercase()).bytes()
-            .fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-    }
-
-    fn knows(&self, app: &str, name: &str) -> bool {
-        !name.is_empty() && self.known.contains(&self.mark(app, name))
-    }
-
-    fn add(&mut self, app: &str, name: &str) {
-        if name.is_empty() || self.knows(app, name) {
-            return;
-        }
-        self.known.push(self.mark(app, name));
-        let from = self.known.len().saturating_sub(Self::MOST);
-        self.known.drain(..from);
-        let lines: Vec<String> = self.known.iter().map(|m| format!("{m:016x}")).collect();
-        if let Some(dir) = self.path.parent() { let _ = std::fs::create_dir_all(dir); }
-        let _ = std::fs::write(&self.path, format!("{}\n{}\n", self.secret, lines.join("\n")));
-    }
 }
 
 /// Everything a lesson has on the screen. It goes with the lesson, however that ends.
@@ -595,13 +563,12 @@ impl ToolExecutor {
         cfg: &AppConfig, hub: &SteeringHub, live: &RwLock<LiveStatus>,
     ) -> Result<(&'static str, String)> {
         let aloud = cfg.voice.speak_answers;
-        let mut learned = (way == Way::Lesson).then(|| Learned::load(&Learned::default_path()));
         let mut course = Course::new(way, stops.len());
         let mut shown = snap.cloned();
         // Where the things of this screen are. It is read again after every click.
         let mut place = stops[0].place;
-        // Show the words again, also if they are known. Do not read them aloud a second time.
-        let (mut full, mut hush) = (false, false);
+        // Do not read the words aloud a second time.
+        let mut hush = false;
         // How often a thing was gone, and whether it only looks different now and then, like a video.
         let (mut lost, mut lively) = (0, false);
         let mut voice = Voice::default();
@@ -638,14 +605,13 @@ impl ToolExecutor {
                 },
             };
             // The same place twice: it was clicked in the step before, and now something is typed there.
-            let types = way == Way::Lesson && i > 0 && stop.name.is_empty() && stops[i - 1].place == stop.place;
+            let types = stop.enters == 0 && way == Way::Lesson && i > 0 && stop.name.is_empty() && stops[i - 1].place == stop.place;
             if way == Way::Lesson {
                 *DOING.lock() = format!("Teaching step by step in {}. The user is at step {} of {}: {}", app(&shown), i + 1, stops.len(), stop.say);
                 let left = stops[i..].iter().map(|s| (s.name.clone(), s.say.clone())).collect();
                 crate::about::shown(left, Some(i + 1), shown.as_ref());
             }
-            let known = learned.as_ref().is_some_and(|l| l.knows(&app(&shown), &stop.name)) && !std::mem::take(&mut full);
-            let text = if known || way == Way::Best { String::new() } else { stop.written(aloud) };
+            let text = if way == Way::Best { String::new() } else { stop.written(aloud) };
             // An explained part comes with its words, and the next one waits right behind it.
             let mut spoken = None;
             if way != Way::Lesson && aloud && !stop.say.is_empty() {
@@ -658,12 +624,11 @@ impl ToolExecutor {
             }
             stage.quiet();
             let writes = stop.writes || shown.as_ref().and_then(|s| named(s, &stop.name)).is_some_and(|n| n.role == "edit");
-            let look = Guiding { dim: way != Way::Lesson, numbers: false, lively };
+            let look = Guiding { dim: way != Way::Lesson, numbers: false, lively, loose: stop.name.is_empty(), stays: stop.enters > 0 };
             touches = show_guide(vec![Note { target, text, over: false }], look)?;
             let count = stop.say.split_whitespace().count();
             match way {
-                Way::Lesson if stops.len() == 1 => notch_line(live, "Your turn"),
-                Way::Lesson => notch_line(live, format!("Your turn, {} of {}", i + 1, stops.len())),
+                Way::Lesson => notch_line(live, turn_line(i, stops)),
                 Way::Parts if stops.len() > 1 => notch_line(live, format!("Part {} of {}", i + 1, stops.len())),
                 _ => notch_line(live, "Here it is"),
             }
@@ -674,7 +639,7 @@ impl ToolExecutor {
             }
             if way == Way::Lesson && aloud && !std::mem::take(&mut hush) {
                 voice.hush();
-                if !known && !stop.say.is_empty() {
+                if !stop.say.is_empty() {
                     stage.spoke = true;
                     spoken = Some((voice.add(i, &stop.aloud()), None));
                 }
@@ -692,7 +657,10 @@ impl ToolExecutor {
             let end = tokio::time::Instant::now() + LEFT_ALONE;
             // Listening is not being stuck, and neither is typing.
             let help = tokio::time::Instant::now() + STUCK + pace(if aloud { stop.aloud().split_whitespace().count() } else { 0 });
-            let mut may_be_stuck = way == Way::Lesson && !only_seen && !writes && !types;
+            let mut may_be_stuck = way == Way::Lesson && !only_seen && !writes && !types && stop.enters == 0;
+            // Clicks beside the mark, and what was entered so far.
+            let (mut beside, mut entered) = (0, 0);
+            if stop.enters > 0 { buadive_cursor::typed_keys(); }
             let typing = typed_and_rested(LEFT_ALONE);
             tokio::pin!(typing);
             // This step until something leads away from it.
@@ -705,17 +673,46 @@ impl ToolExecutor {
                         has_told = true;
                         if only_seen { Event::Said(Word::Next) } else { Event::Told }
                     }
+                    _ = tokio::time::sleep(Duration::from_millis(150)), if stop.enters > 0 => {
+                        entered += buadive_cursor::typed_keys();
+                        if !all_entered(entered, stop.enters, buadive_cursor::untouched_for()) { continue; }
+                        Event::Touched(Touch::On(0))
+                    }
                     _ = &mut typing, if types => Event::Touched(Touch::On(0)),
                     _ = tokio::time::sleep_until(help), if may_be_stuck => { may_be_stuck = false; Event::Stuck }
                     _ = tokio::time::sleep_until(end) => Event::Said(Word::Stop),
                 };
+                if let (true, Event::Touched(Touch::On(_) | Touch::Off)) = (stop.enters > 0 && !all_entered(entered, stop.enters, Duration::MAX), event) {
+                    // One button of several. The rest of them is on its way.
+                    entered += 1;
+                    continue;
+                }
                 let mut act = course.on(event);
+                if way == Way::Lesson && event == Event::Touched(Touch::Off) {
+                    beside += 1;
+                    // A place in a picture is only about right, and a line may be drawn from anywhere.
+                    if stop.name.is_empty() { act = Do::Nothing; }
+                    // They go another way. Only a fresh look can tell where they are now.
+                    if beside >= 4 {
+                        notch_line(live, "Let me see where you are");
+                        return Ok((MORE, format!(
+                            "The user is at step {} of {}, \"{}\", but clicked other things {beside} times. Look at the screen: they may have done it another way, or be lost. Send the lesson from where they are now, easier, only with things from the current list or px.",
+                            i + 1, stops.len(), stop.say)));
+                    }
+                }
+                // Something was done there: drawn, filled or moved. That is the step, however it was done.
+                if act == Do::Find && way == Way::Lesson && stop.name.is_empty() && (beside > 0 || buadive_cursor::button_down())
+                    && self.same_window(shown.as_ref()).await
+                {
+                    act = course.on(Event::Touched(Touch::On(0)));
+                }
+                // A line is drawn until the button is let go.
+                if way == Way::Lesson && matches!(event, Event::Touched(_)) { hand_is_off().await; }
                 if event == Event::Touched(Touch::On(0)) && way == Way::Lesson {
-                    if let Some(learned) = &mut learned { learned.add(&app(&shown), &stop.name); }
                     // Nobody knows what was clicked in a picture. If they type there, that is part of it.
                     if stop.name.is_empty() && !types && stops.get(i + 1).is_none_or(|n| n.place != stop.place) {
                         tokio::select! {
-                            _ = typed_and_rested(Duration::from_millis(2500)) => {}
+                            _ = typed_and_rested(Duration::from_millis(900)) => {}
                             Some(word) = words.recv() => if word == Word::Stop { act = Do::Stop; }
                         }
                     }
@@ -742,7 +739,7 @@ impl ToolExecutor {
                         voice.hush();
                         notch_line(live, "Holding. Click it to go on");
                     }
-                    Do::Repeat => { voice.hush(); full = true; lively = false; course.arrive(i); place = Some(target); break; }
+                    Do::Repeat => { voice.hush(); lively = false; course.arrive(i); place = Some(target); break; }
                     Do::Show(to) => {
                         course.arrive(to);
                         lively = false;
@@ -757,14 +754,20 @@ impl ToolExecutor {
                     },
                     Do::Find => {
                         if stop.name.is_empty() {
+                            // It only looks different now, like a picture that moves.
+                            if lost < 8 && self.same_window(shown.as_ref()).await {
+                                lost += 1;
+                                (lively, place, hush) = (true, Some(target), true);
+                                break;
+                            }
                             return Err(anyhow!("The picture changed or moved away. Look at the screen again and go on with part {} of {}.", i + 1, stops.len()));
                         }
-                        match self.find_again(stop, stops.get(i + 1), stage, words, &mut shown).await? {
+                        match self.find_again(stop, stops.get(i + 1), stage, words, &mut shown, live).await? {
                             Again::Here(found) => {
                                 lost += 1;
                                 ensure!(lost < 30, "\"{}\" cannot be marked here. Tell the user where it is instead.", stop.name);
                                 lively |= found == target;
-                                (place, full, hush) = (Some(found), !known, true);
+                                (place, hush) = (Some(found), true);
                             }
                             // The user did this step some other way, such as with a key.
                             Again::Past(found) => { course.arrive(i + 1); lively = false; place = Some(found); }
@@ -810,12 +813,19 @@ impl ToolExecutor {
         out_of_sight(found, &snap.window.rect).is_none().then_some(found)
     }
 
+    /// The window of this step is still in front, where it was.
+    async fn same_window(&self, then: Option<&UiSnapshot>) -> bool {
+        let Ok(now) = self.uia.snapshot_foreground(20).await else { return false };
+        then.is_none_or(|then| now.window.hwnd == then.window.hwnd && now.window.rect == then.window.rect)
+    }
+
     /// The marked thing went away: scrolled, covered, moved, or its page is gone.
     async fn find_again(
         &self, stop: &Stop, next: Option<&Stop>, stage: &mut Stage, words: &mut UnboundedReceiver<Word>, shown: &mut Option<UiSnapshot>,
+        live: &RwLock<LiveStatus>,
     ) -> Result<Again> {
         let started = Instant::now();
-        let mut told = false;
+        let (mut told, mut away) = (false, false);
         let mut missing: Option<Instant> = None;
         loop {
             tokio::select! {
@@ -826,6 +836,12 @@ impl ToolExecutor {
             let Ok(now) = self.uia.snapshot_foreground(90).await else { continue };
             // The user is somewhere else for a moment, or talks to us.
             if buadive_uia::is_self_window(&now.window) || shown.as_ref().is_some_and(|s| s.window.process_name != now.window.process_name) {
+                // Without a word it would look as if nothing goes on.
+                if let Some(s) = shown.as_ref().filter(|_| !away) {
+                    away = true;
+                    let title = s.window.title.rsplit(" - ").next().unwrap_or_default().trim();
+                    notch_line(live, if title.is_empty() { "Go back to the app to go on".to_string() } else { format!("Go back to {title} to go on") });
+                }
                 continue;
             }
             let here = named(&now, &stop.name).map(|n| edges(&n.rect));
@@ -899,6 +915,19 @@ impl ToolExecutor {
     }
 }
 
+/// Whether everything of a step was entered. Who rests for long has done it in a shorter way.
+fn all_entered(count: usize, wanted: usize, rests: Duration) -> bool {
+    count >= wanted && rests >= Duration::from_millis(450) || count > 0 && rests >= Duration::from_secs(6) && rests != Duration::MAX
+}
+
+/// Waits until the left button is let go.
+async fn hand_is_off() {
+    let since = Instant::now();
+    while buadive_cursor::button_down() && since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
 /// Ends when the user has typed something and rests, or did not begin for this long.
 async fn typed_and_rested(begins: Duration) {
     let since = Instant::now();
@@ -927,6 +956,17 @@ enum Again {
 fn named<'a>(snap: &'a UiSnapshot, name: &str) -> Option<&'a UiNode> {
     if name.is_empty() { return None; }
     snap.find_node(None, Some(name)).filter(|n| !n.rect.is_empty())
+}
+
+/// What to do now, in the notch too, so that nobody has to guess what is waited for.
+fn turn_line(i: usize, stops: &[Stop]) -> String {
+    let say = &stops[i].say;
+    match (say.is_empty(), stops.len()) {
+        (true, 1) => "Your turn".into(),
+        (true, all) => format!("Your turn, {} of {all}", i + 1),
+        (_, 1) => say.clone(),
+        (_, all) => format!("{} of {all}: {say}", i + 1),
+    }
 }
 
 fn notch_line(live: &RwLock<LiveStatus>, line: impl Into<String>) {
@@ -1144,16 +1184,28 @@ mod tests {
     }
 
     #[test]
-    fn a_known_step_is_remembered_without_its_words() {
-        let path = std::env::temp_dir().join(format!("buadive-lessons-{}.txt", buadive_core::Uuid::new_v4()));
-        let mut learned = Learned::load(&path);
-        assert!(!learned.knows("studio.exe", "Pictures"));
-        learned.add("studio.exe", "Pictures");
-        let again = Learned::load(&path);
-        assert!(again.knows("Studio.exe", " pictures ") && !again.knows("other.exe", "Pictures") && !again.knows("studio.exe", ""));
-        let raw = std::fs::read_to_string(&path).unwrap().to_lowercase();
-        assert!(!raw.contains("pictures") && !raw.contains("studio"));
-        let _ = std::fs::remove_file(&path);
+    fn a_number_is_entered_whole_before_the_lesson_goes_on() {
+        let keys = |item: Value, name: &str| keys_to_enter(&item, item["say"].as_str().unwrap(), name);
+        assert_eq!(keys(json!({"say": "Enter the amount", "type": "80"}), "Eight"), 2);
+        assert_eq!(keys(json!({"say": "Click 8, then 0"}), "Eight"), 2);
+        assert_eq!(keys(json!({"say": "Type 25"}), "Two"), 2);
+        assert_eq!(keys(json!({"say": "Bonyeza 1.5"}), "One"), 3);
+        for (say, name) in [("Click 8", "Eight"), ("Click 2026", "2026"), ("Click B12", "B12"), ("Click Insert", "Insert")] {
+            assert_eq!(keys(json!({"say": say}), name), 0, "{say}");
+        }
+        let ms = Duration::from_millis;
+        assert!(!all_entered(1, 2, ms(1000)) && !all_entered(2, 2, ms(100)) && all_entered(2, 2, ms(500)));
+        assert!(all_entered(1, 2, ms(6000)) && !all_entered(0, 2, ms(60_000)) && !all_entered(1, 2, Duration::MAX));
+    }
+
+    #[test]
+    fn the_notch_says_what_to_do_now() {
+        let snap = screen(&[("btn", "Pictures"), ("btn", "Insert")]);
+        let items = json!({"items": [{"at": "e1", "say": "Click Pictures"}, {"at": "e2", "say": ""}]});
+        let all = stops(&items, Way::Lesson, Some(&snap), |_| Err(anyhow!("no"))).unwrap();
+        assert_eq!(turn_line(0, &all), "1 of 2: Click Pictures");
+        assert_eq!(turn_line(1, &all), "Your turn, 2 of 2");
+        assert_eq!(turn_line(0, &all[..1]), "Click Pictures");
     }
 
     #[test]

@@ -2,7 +2,6 @@
 //! can be said without a gap.
 use super::speaking_rate;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Every piece costs as much as this many seconds of sound on top of its own. Measured on a laptop, idle
@@ -10,24 +9,20 @@ use std::time::{Duration, Instant};
 const EXTRA: f32 = 1.2;
 /// Work for a second of sound before anything was measured: a laptop with nothing else to do.
 const USUAL: f32 = 0.25;
-/// From here on even short sentences would stutter.
-const TOO_SLOW: f32 = 0.55;
+/// How often the sound is refined. Less on a busy computer: the same voice, only a little rougher.
+const STEPS: usize = 6;
 /// The computer may have more time again after this long.
 const FORGET: Duration = Duration::from_secs(60);
-/// A sentence that is ready waits at most this long for the rest of it.
-pub(super) const PATIENCE: f32 = 0.7;
 /// A comma may last this much longer without being noticed.
 pub(super) const UNHEARD: f32 = 0.1;
-/// So long may it be silent before the quicker voice takes over.
+/// A sentence that is ready waits at most this long for the rest of it.
 pub(super) const LATE: Duration = Duration::from_millis(1200);
 
 static WORK: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
-/// There is a quicker voice that can take over from the natural one.
-pub(super) static SPARE: AtomicBool = AtomicBool::new(false);
 
-/// The natural voice needed `took` seconds for `long` seconds of sound.
-pub(super) fn learn(took: f32, long: f32) {
-    let now = took / (long + EXTRA);
+/// The natural voice needed `took` seconds for `long` seconds of sound, refined `steps` times.
+pub(super) fn learn(took: f32, long: f32, steps: usize) {
+    let now = took / (long + EXTRA) / share(steps);
     let mut work = WORK.lock();
     let before = work.filter(|(_, at)| at.elapsed() < FORGET).map_or(now, |(before, _)| before);
     *work = Some(((before + now) / 2., Instant::now()));
@@ -42,9 +37,18 @@ pub(super) fn forget() {
     *WORK.lock() = None;
 }
 
-/// The quicker voice should say the whole answer.
-pub(super) fn too_slow() -> bool {
-    SPARE.load(Ordering::SeqCst) && work() >= TOO_SLOW
+/// How often to refine the next piece, so that it comes in time.
+pub(super) fn steps() -> usize {
+    match work() {
+        w if w < 0.35 => STEPS,
+        w if w < 0.5 => 4,
+        _ => 3,
+    }
+}
+
+/// The part of the usual work that is left with so many steps. The words cost the same every time.
+pub(super) fn share(steps: usize) -> f32 {
+    0.15 + 0.85 * steps as f32 / STEPS as f32
 }
 
 /// About how many seconds a text sounds.
@@ -54,7 +58,7 @@ pub(super) fn length(text: &str) -> f32 {
 
 /// Seconds to make that much sound, a little more than expected.
 pub(super) fn cost(long: f32) -> f32 {
-    work() * (long + EXTRA) * 1.15
+    work() * share(steps()) * (long + EXTRA) * 1.15
 }
 
 /// How many seconds a sentence would fall silent if it began now. `left` is what still plays before it. For

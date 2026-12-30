@@ -120,10 +120,11 @@ impl NaturalVoice {
 
     /// One piece as a WAV file. `rate` is the speed from Settings.
     pub fn say(&mut self, text: &str, rate: f32) -> Result<Vec<u8>> {
-        Ok(self.sound(text, rate)?.to_wav())
+        Ok(self.sound(text, rate, STEPS)?.to_wav())
     }
 
-    pub(super) fn sound(&mut self, text: &str, rate: f32) -> Result<Sound> {
+    /// `steps`: how often the sound is refined. Fewer are quicker and a little rougher.
+    pub(super) fn sound(&mut self, text: &str, rate: f32, steps: usize) -> Result<Sound> {
         let ids: Vec<i64> = prepared(text).chars()
             .map(|c| self.letters.get(c as usize).copied().unwrap_or(-1))
             .filter(|id| *id >= 0)
@@ -152,7 +153,7 @@ impl NaturalVoice {
             (shape.iter().map(|d| *d as usize).collect::<Vec<_>>(), meaning.to_vec())
         };
         let mut latent = noise(DEPTH * frames);
-        for step in 0..STEPS {
+        for step in 0..steps {
             let out = self.sound.run(ort::inputs![
                 "noisy_latent" => Tensor::from_array(([1usize, DEPTH, frames], latent.clone()))?,
                 "text_emb" => Tensor::from_array((shape.clone(), meaning.clone()))?,
@@ -160,7 +161,7 @@ impl NaturalVoice {
                 "latent_mask" => Tensor::from_array(([1usize, 1, frames], vec![1f32; frames]))?,
                 "text_mask" => mask()?,
                 "current_step" => Tensor::from_array(([1usize], vec![step as f32]))?,
-                "total_step" => Tensor::from_array(([1usize], vec![STEPS as f32]))?,
+                "total_step" => Tensor::from_array(([1usize], vec![steps as f32]))?,
             ])?;
             latent = out[0].try_extract_tensor::<f32>()?.1.to_vec();
         }
