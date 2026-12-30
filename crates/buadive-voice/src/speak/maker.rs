@@ -2,13 +2,13 @@
 //! ahead of time, and keeps short samples of every voice for Settings.
 use super::natural::NaturalVoice;
 use super::sound::Sound;
-use super::{Coming, NATURAL, NaturalSetup, Piece, TURN, platform, speaking_rate};
+use super::{Coming, NATURAL, NaturalSetup, Piece, TURN, pace, platform, speaking_rate};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const SAMPLE: &str = "Hey! This is how I sound now.";
 const VOICES: [&str; 10] = ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"];
@@ -24,6 +24,52 @@ pub(super) enum Ask {
     Ready(bool),
     Words(u64, String, mpsc::Sender<Sound>),
     Sample(u64, String, mpsc::Sender<Sound>),
+}
+
+/// The quicker voice says the rest of this turn, so the natural one leaves it out.
+static SPARED: AtomicU64 = AtomicU64::new(0);
+
+/// The voice that came with the computer, on a thread of its own because the natural one may be busy with a
+/// piece that nobody waits for any more.
+fn spare(text: &str, out: mpsc::Sender<Sound>) {
+    static SPARE: OnceLock<mpsc::Sender<(String, mpsc::Sender<Sound>)>> = OnceLock::new();
+    let spare = SPARE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, mpsc::Sender<Sound>)>();
+        let started = std::thread::Builder::new().name("buadive-quick-voice".into()).spawn(move || {
+            let mut basic = None;
+            for (text, out) in rx {
+                if let Some(sound) = basic_sound(&mut basic, &text) {
+                    let _ = out.send(sound);
+                }
+            }
+        });
+        if let Err(e) = started {
+            tracing::warn!("The quicker voice could not start: {e}");
+        }
+        tx
+    });
+    let _ = spare.send((text.to_owned(), out));
+}
+
+/// The quicker voice took over in this turn, so it stays.
+pub(super) fn is_spared(turn: u64) -> bool {
+    SPARED.load(Ordering::SeqCst) == turn
+}
+
+fn basic_sound(basic: &mut Option<platform::Basic>, text: &str) -> Option<Sound> {
+    if !platform::PLAYS_SOUND {
+        return None;
+    }
+    if basic.is_none() {
+        *basic = platform::Basic::new().map_err(|e| tracing::warn!("No voice for spoken answers: {e:#}")).ok();
+    }
+    match basic.as_mut()?.sound(text, speaking_rate()) {
+        Ok(sound) => Some(sound.trimmed(text, speaking_rate())),
+        Err(e) => {
+            tracing::warn!("Could not say an answer: {e:#}");
+            None
+        }
+    }
 }
 
 type Idle = Box<dyn Fn() -> bool + Send>;
@@ -53,6 +99,10 @@ pub(super) fn order(turn: u64, piece: &Piece) -> Coming {
     let (tx, rx) = mpsc::channel();
     match piece {
         Piece::Words(text) => ask(Ask::Words(turn, text.clone(), tx)),
+        Piece::Quick(text) => {
+            SPARED.store(turn, Ordering::SeqCst);
+            spare(text, tx);
+        }
         Piece::Sample(voice) => match kept_sample(voice) {
             Some(sound) => {
                 let _ = tx.send(sound);
@@ -96,7 +146,7 @@ impl Maker {
                     wait = SOON;
                 }
                 Ok(Ask::Words(turn, text, out)) => {
-                    if TURN.load(Ordering::SeqCst) == turn
+                    if TURN.load(Ordering::SeqCst) == turn && !is_spared(turn)
                         && let Some(sound) = self.words(&text)
                     {
                         let _ = out.send(sound);
@@ -142,6 +192,8 @@ impl Maker {
             if self.natural.is_none() {
                 // The first words of a new voice take longer, so nobody hears them.
                 let _ = self.natural(&setup, &setup.voice.clone()).map(|v| v.sound("I am ready now.", 1.));
+                // Its first words take long too, and it is needed when there is no time. It takes 10 MB.
+                spare("Ready.", mpsc::channel().0);
             }
             return;
         }
@@ -176,7 +228,13 @@ impl Maker {
     fn words(&mut self, text: &str) -> Option<Sound> {
         let setup = NATURAL.lock().clone().filter(|s| platform::PLAYS_SOUND && !s.voice.is_empty());
         if let Some(setup) = setup {
-            match self.natural(&setup, &setup.voice.clone()).and_then(|v| v.sound(text, speaking_rate())) {
+            let made = self.natural(&setup, &setup.voice.clone()).and_then(|v| {
+                let since = Instant::now();
+                let sound = v.sound(text, speaking_rate())?;
+                pace::learn(since.elapsed().as_secs_f32(), sound.seconds());
+                Ok(sound)
+            });
+            match made {
                 Ok(sound) => return Some(sound.trimmed(text, speaking_rate())),
                 Err(e) => tracing::debug!("The natural voice could not say an answer: {e:#}"),
             }
@@ -186,19 +244,7 @@ impl Maker {
     }
 
     fn basic(&mut self, text: &str) -> Option<Sound> {
-        if !platform::PLAYS_SOUND {
-            return None;
-        }
-        if self.basic.is_none() {
-            self.basic = platform::Basic::new().map_err(|e| tracing::warn!("No voice for spoken answers: {e:#}")).ok();
-        }
-        match self.basic.as_mut()?.sound(text, speaking_rate()) {
-            Ok(sound) => Some(sound.trimmed(text, speaking_rate())),
-            Err(e) => {
-                tracing::warn!("Could not say an answer: {e:#}");
-                None
-            }
-        }
+        basic_sound(&mut self.basic, text)
     }
 
     fn sample(&mut self, voice: &str) -> Option<Sound> {

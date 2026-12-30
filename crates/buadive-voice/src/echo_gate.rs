@@ -313,6 +313,7 @@ pub(crate) struct EchoGate {
     // The current utterance.
     user_frames: usize,
     unknown_frames: usize,
+    over_voice: usize,
 }
 
 impl EchoGate {
@@ -341,7 +342,15 @@ impl EchoGate {
             wide_open: 0,
             user_frames: 0,
             unknown_frames: 0,
+            over_voice: 0,
         }
+    }
+
+    /// Somebody talks while the app speaks, so it should wait. One loud echo is not enough, and until it is
+    /// known how the speakers sound in this room only words can tell.
+    pub fn talks_over(&mut self, heard: &Heard, voiced: bool) -> bool {
+        self.over_voice = if voiced && heard.who == Who::User { self.over_voice + 1 } else { 0 };
+        heard.surely && self.over_voice >= 3
     }
 
     /// Another microphone or other speakers have another echo.
@@ -428,7 +437,7 @@ impl EchoGate {
             self.waited += 1;
             let known = self.not_heard || self.waited > LONGEST_WAIT;
             let who = if known { Who::User } else { Who::Unknown };
-            return Heard { samples, who, playing: true, leave_out: false, shows_user: known, surely: false };
+            return Heard { samples, who, playing: true, leave_out: false, shows_user: known, surely: self.not_heard };
         };
 
         let played = self.played_with_echo(0);
@@ -760,6 +769,26 @@ mod tests {
             let kept = kept(mic, &film);
             assert_eq!(kept.len(), 1, "{seed}: {kept:?}");
             assert!((5.9..6.6).contains(&kept[0].0) && kept[0].1 > 8., "{seed}: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_user_makes_the_voice_wait() {
+        let first = |mic: Vec<f32>, speakers: &[f32]| {
+            let mut gate = EchoGate::new();
+            mic.chunks_exact(FRAME).zip(speakers.chunks_exact(FRAME)).position(|(m, s)| {
+                let heard = gate.hear(m.to_vec(), s);
+                let rms = (heard.samples.iter().map(|v| v * v).sum::<f32>() / FRAME as f32).sqrt();
+                gate.talks_over(&heard, rms > 0.0025)
+            }).map(|frame| frame as f32 * 0.032)
+        };
+        for seed in [13, 14] {
+            let own = voice(seed, SECONDS as f64, 110.);
+            let mut mic = in_the_room(&own, 700, 0.5, 5);
+            assert_eq!(first(mic.clone(), &own), None, "{seed}: it hears itself");
+            add(&mut mic, &voice(seed + 100, 2.5, 190.), 96_000, 0.6);
+            let at = first(mic, &own);
+            assert!(at.is_some_and(|at| (5.9..6.8).contains(&at)), "{seed}: {at:?}");
         }
     }
 

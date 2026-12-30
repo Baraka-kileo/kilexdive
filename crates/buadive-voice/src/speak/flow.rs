@@ -7,24 +7,31 @@ const MOST_CHARS: usize = 220;
 /// ones sound better.
 const FIRST: usize = 18;
 const NEXT: usize = 45;
+/// The second one has only the short first one to be made in.
+const SECOND: usize = 26;
 /// A sentence this long may be cut before a joining word too.
 const LONG: usize = 60;
+const LONG_SECOND: usize = 40;
 /// "Done." does not count as a sentence, and is said together with the next one.
 const SHORT: usize = 12;
 /// A sentence whose end is not known yet may only be started before this.
 const SAFE: usize = 120;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Flow {
     said: Vec<String>,
+    /// Words, letters and sentences up to the end of each piece.
+    cuts: Vec<(usize, usize, usize)>,
     chars: usize,
     sentences: usize,
     done: bool,
     /// Says all of it, however long.
     long: bool,
+    /// The text arrives slower than it is spoken, so a sentence is only given when all of it is there.
+    pub(super) patient: bool,
 }
 
-fn sentence_ends(word: &str) -> bool {
+pub(super) fn sentence_ends(word: &str) -> bool {
     let bare = word.trim_end_matches(['"', '\'', ')', '”', '’']);
     if bare.ends_with(['!', '?']) {
         return true;
@@ -76,21 +83,44 @@ impl Flow {
             self.chars += length(&rest[..take]);
             self.sentences += usize::from(ends && self.chars > SHORT);
             self.said.extend_from_slice(&rest[..take]);
+            self.cuts.push((self.said.len(), self.chars, self.sentences));
             self.done |= self.sentences >= MOST_SENTENCES && !self.long;
             out.push(piece);
         }
         // A question at the end of a long answer is what the user has to know.
         if whole && let Some(question) = last_question(&words[self.said.len()..]) {
             self.said = words;
+            self.cuts.push((self.said.len(), self.chars, self.sentences));
             out.push(question);
         }
         Some(out)
     }
 
+    /// Only the first `pieces` were really heard. The others can be given again.
+    pub(super) fn back_to(&mut self, pieces: usize) {
+        if pieces < self.cuts.len() {
+            self.cuts.truncate(pieces);
+            let (words, chars, sentences) = self.cuts.last().copied().unwrap_or_default();
+            self.said.truncate(words);
+            (self.chars, self.sentences, self.done) = (chars, sentences, false);
+        }
+    }
+
+    /// Whether this may become the text that was said so far, or goes on from it. `Some(false)`: it is not
+    /// that long yet.
+    pub(super) fn agrees(&self, text: &str, whole: bool) -> Option<bool> {
+        let words = words_of(text, whole);
+        self.said.iter().zip(&words).all(|(a, b)| same(a, b)).then_some(words.len() >= self.said.len())
+    }
+
     /// How many of these words make the next piece.
     fn next(&mut self, rest: &[String], whole: bool) -> Option<usize> {
         let first = self.said.is_empty();
-        let least = if first { FIRST } else { NEXT };
+        let (least, long) = match self.cuts.len() {
+            0 => (FIRST, LONG),
+            1 => (SECOND, LONG_SECOND),
+            _ => (NEXT, LONG),
+        };
         // Where the sentence ends, counting very short ones to the next.
         let mut len = 0;
         let mut end = None;
@@ -124,8 +154,8 @@ impl Flow {
             len += rest[i].chars().count() + 1;
             let left = reach - i - 1;
             let cut = pauses(&rest[i]) && len > least
-                || len > LONG && left > 3 && joins(&rest[i + 1]) && !joins(&rest[i]);
-            if cut && (sure || self.chars + len <= SAFE) {
+                || len > long && left > 3 && joins(&rest[i + 1]) && !joins(&rest[i]);
+            if cut && (sure || !self.patient && self.chars + len <= SAFE) {
                 return Some(i + 1);
             }
         }
@@ -293,6 +323,29 @@ mod tests {
             assert_eq!(plain(&typed.join(" ")), plain(&whole(text)), "{typed:?}");
         }
         assert!(typed("- Milk\n- Eggs\n12. Flour").is_empty());
+    }
+
+    #[test]
+    fn a_slow_writer_is_not_spoken_ahead_of() {
+        let mut flow = Flow { patient: true, ..Flow::default() };
+        assert!(flow.more("The museum is open today, and the last ", false).unwrap().is_empty());
+        let pieces = flow.more("The museum is open today, and the last visitors go in at five. It ", false).unwrap();
+        assert_eq!(pieces.concat(), "The museum is open today,and the last visitors go in at five.");
+    }
+
+    #[test]
+    fn what_was_not_heard_is_given_again() {
+        let text = "The museum is open today, and the last visitors go in at five. Tickets cost twelve euros.";
+        let mut flow = Flow::default();
+        let all = flow.more(text, true).unwrap();
+        assert!(all.len() > 2);
+        flow.back_to(1);
+        assert_eq!(flow.agrees("The museum ", false), Some(false));
+        assert_eq!(flow.agrees("The museum is open today, and ", false), Some(true));
+        assert_eq!(flow.agrees("The shop ", false), None);
+        assert_eq!(flow.more(text, true).unwrap(), all[1..]);
+        flow.back_to(0);
+        assert_eq!(flow.more(text, true).unwrap(), all);
     }
 
     #[test]

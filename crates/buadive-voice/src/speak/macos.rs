@@ -59,6 +59,8 @@ impl Voice {
 
 pub(super) fn low_priority(_on: bool) {}
 
+pub(super) fn high_priority() {}
+
 pub(super) fn memory_is_short() -> bool {
     true
 }
