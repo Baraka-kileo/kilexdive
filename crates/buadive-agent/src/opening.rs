@@ -50,9 +50,10 @@ fn same_address(asked: &str, now: &str) -> bool {
 /// A list of web results.
 pub(crate) fn is_search_page(url: &str) -> bool {
     let page = normal_url(url);
-    let (site, rest) = page.split_once('/').unwrap_or((&page, ""));
+    let site = site(url);
     let name = site.split('.').next().unwrap_or("");
-    rest.starts_with("search") && matches!(name, "google" | "bing") || site.ends_with("duckduckgo.com") && page.contains("q=")
+    page[site.len()..].starts_with("/search") && matches!(name, "google" | "bing")
+        || site.ends_with("duckduckgo.com") && page.contains("q=")
 }
 
 /// A page or file the app opened, and the window it was in then.

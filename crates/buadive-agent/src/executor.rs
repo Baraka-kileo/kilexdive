@@ -4659,6 +4659,7 @@ mod tests {
                 (1, "https://en.wikipedia.org/wiki/Jaguar")], 2),
             ("open youtube and wikipedia", &[(0, "https://www.youtube.com/@NASA/videos"), (1, "https://en.wikipedia.org/wiki/Moon")], 2),
             ("show me the moon page again", &[(0, "https://en.wikipedia.org/wiki/Moon")], 0),
+            ("go back to the nasa videos", &[(0, "https://www.youtube.com/@NASA/videos")], 0),
             ("open it in a new tab", &[(0, "https://en.wikipedia.org/wiki/Sun")], 1),
         ];
         let mut wrong = Vec::new();
@@ -4677,7 +4678,9 @@ mod tests {
                 snap = uia.snapshot_foreground(90).await.ok();
             }
             let front = uia.foreground_window_info().await.unwrap();
+            let asked = std::time::Instant::now();
             let tabs = uia.list_browser_tabs(front.hwnd).await.unwrap();
+            println!("  tabs listed in {} ms, front: {}", asked.elapsed().as_millis(), front.title);
             let titles: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
             println!("\"{said}\": {} tabs {titles:?}", tabs.len());
             // The first job may start the browser with a tab of its own.

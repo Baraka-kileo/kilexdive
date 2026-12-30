@@ -1113,7 +1113,7 @@ fn collect_browser_tab_elements(
     )
 }
 
-/// Fast shallow child walk (max depth 6, skipping web `Document` / `ArcWebContents` subtrees)
+/// Fast child walk of the browser's own frame (max depth 14: newer Edge and Chrome keep their tabs deeper, skipping web `Document` / `ArcWebContents` subtrees)
 /// that reads open browser tabs from Dia/Arc (`TabListScrollViewer` -> `ListItem`) and
 /// Chrome/Edge/Brave/Firefox (`TabItem`) even while the browser window is minimized or in the background.
 fn collect_browser_tab_elements_from_root(
@@ -1137,7 +1137,7 @@ fn collect_browser_tab_elements_from_root(
         visited: &mut usize,
         out: &mut Vec<(BrowserTab, bool, IUIAutomationElement)>,
     ) {
-        if depth > 6 || *visited > 96 || out.len() >= 48 {
+        if depth > 14 || *visited > 240 || out.len() >= 48 {
             return;
         }
         *visited += 1;
