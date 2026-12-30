@@ -242,6 +242,9 @@ pub struct AgentHarness {
     pub verifier: VerificationTracker,
     pub lens: DiveLensStore,
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
+    /// Which of the words that were heard are meant for the app.
+    ear: Arc<parking_lot::Mutex<Vec<Judged>>>,
+    settings: Arc<parking_lot::Mutex<Option<AppConfig>>>,
     /// What the last answer was about.
     named: Arc<parking_lot::Mutex<Vec<String>>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
@@ -266,6 +269,8 @@ impl AgentHarness {
             verifier: VerificationTracker::new(),
             lens: DiveLensStore::new(),
             context_sync: None,
+            ear: Default::default(),
+            settings: Default::default(),
             named: Default::default(),
             confirm_handler: None,
         }
@@ -449,6 +454,7 @@ impl AgentHarness {
                 }
             }
         }
+        *self.settings.lock() = Some(cfg.clone());
         let _marks = crate::pointing::NoMarksLeft;
         let _run_guard = RunActiveGuard {
             live_status: Arc::clone(&self.live_status),
@@ -869,6 +875,8 @@ impl AgentHarness {
                 };
                 match turn {
                     UsersTurn::Said(ev) => {
+                        // They were asked something, so this is the answer.
+                        self.is_ours(&ev);
                         if self.set_aside(&input, &task_record, &ev) {
                             waits -= 1;
                             waiting = Some(ask);
@@ -1327,6 +1335,10 @@ impl AgentHarness {
                                 {
                                     Ok(exec) => {
                                         exec_total_ms += exec.duration_ms;
+                                        // "It" is something newer now.
+                                        if is_mutating_desktop_tool(&exec.tool) && !matches!(exec.tool.as_str(), "note" | "annotate_screen" | "highlight") {
+                                            crate::about::forget_shown();
+                                        }
                                         if let Some(s) = exec.new_snapshot {
                                             self.record_snapshot_visit(&s);
                                         }
@@ -1482,6 +1494,7 @@ impl AgentHarness {
                     // "Mute" and "full screen" mean the video when one is in front.
                     .or_else(playback)
                     .or_else(|| crate::ideas::local(&input).filter(|_| pinned_hwnd.is_none()))
+                    .or_else(|| crate::about::press_shown(&input.text, last_snap.as_ref()).filter(|_| input.is_final))
                     .or_else(|| {
                         if !cfg.controller_observation_mode {
                             match &ctrl_decision {
@@ -2292,6 +2305,9 @@ impl AgentHarness {
                     turn_prompt.push_str(&session_mem);
                 }
                 turn_prompt.push_str(&newest_thing(&prior_history));
+                if recovery_note.is_empty() || recovery_note.starts_with("[MOUSE]") {
+                    turn_prompt.push_str(&crate::about::facts());
+                }
             }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
                 turn_prompt.push_str(&format!(
@@ -2688,6 +2704,10 @@ impl AgentHarness {
                             }
                             if let Ok(exec) = ran {
                                 exec_total_ms += exec.duration_ms;
+                                // "It" is something newer now.
+                                if is_mutating_desktop_tool(&exec.tool) && !matches!(exec.tool.as_str(), "note" | "annotate_screen" | "highlight") {
+                                    crate::about::forget_shown();
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;
                                 }
@@ -4071,6 +4091,10 @@ impl AgentHarness {
                         };
                         let is_watch_tool = matches!(planned.tool.as_str(), "wait" | "watch_dom")
                             || crate::lesson::way(&planned.tool, &planned.args).is_some();
+                        if crate::lesson::way(&planned.tool, &planned.args) == Some(crate::lesson::Way::Lesson) {
+                            let (providers, cfg) = (providers.clone(), cfg.clone());
+                            tokio::spawn(async move { providers.quick.warm_ear(&cfg).await });
+                        }
                         let awaited = if idx > 0 {
                             crate::ahead::waits_for(&planned, plan_snap.as_ref(), last_snap.as_ref())
                         } else {
@@ -4132,6 +4156,13 @@ impl AgentHarness {
                                                 if let Some(ref flag) = self.dom_watch_flag {
                                                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                                                 }
+                                                let left = crate::about::facts();
+                                                if crate::lesson::listens() && !left.is_empty() {
+                                                    recovery_note = format!(
+                                                        "{left}They just said: \"{}\". If it is a question, answer it in one short sentence as the \"why\" of the first step, and send the steps that are left again as a lesson. If they want something else, do that.",
+                                                        ev.text
+                                                    );
+                                                }
                                             }
                                             continue 'planning;
                                         }
@@ -4171,6 +4202,10 @@ impl AgentHarness {
                         match exec_res {
                             Ok(exec) => {
                                 exec_total_ms += exec.duration_ms;
+                                // "It" is something newer now.
+                                if is_mutating_desktop_tool(&exec.tool) && !matches!(exec.tool.as_str(), "note" | "annotate_screen" | "highlight") {
+                                    crate::about::forget_shown();
+                                }
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;
                                 }
@@ -4692,11 +4727,72 @@ impl AgentHarness {
         if ev.source == SteerSource::VoicePartial && ev.is_final && task.heard_ending(ev) {
             return true;
         }
+        let lesson = crate::lesson::doing();
+        if agenda::may_be_overheard(input, ev, lesson.is_some()) {
+            let doing = lesson.unwrap_or_else(|| tail(&input.text, 300));
+            if !self.is_for_us(ev, doing, String::new()) {
+                return true;
+            }
+        }
         if !agenda::waits_for_ending(input, ev) {
             return false;
         }
         self.send_when_over(ev, SENTENCE_END);
         true
+    }
+
+    /// While nothing runs, whether these words wait until it is known that they are meant for the app. They
+    /// come again by themselves then. Words that ask for something are never held up.
+    pub fn holds(&self, ev: &SteerEvent, cfg: &AppConfig, last: Option<&AgentRunOutcome>) -> bool {
+        let spoken = matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal);
+        // After a question of ours the next words are the answer.
+        if !spoken || last.is_some_and(|l| !l.success && !l.stopped) || !agenda::asks_nothing(&ev.text) {
+            return false;
+        }
+        *self.settings.lock() = Some(cfg.clone());
+        let doing = last.map_or("Nothing yet.".into(), |l| format!("Nothing now. The last job was: {}", tail(&l.latest_input.text, 200)));
+        !self.is_for_us(ev, doing, last.map_or(String::new(), |l| tail(&l.summary, 200)))
+    }
+
+    /// These words count as meant for the app, whatever they are.
+    fn is_ours(&self, ev: &SteerEvent) {
+        let mut judged = self.ear.lock();
+        judged.push(Judged { session: ev.session, utterance: ev.utterance, words: None, ours: Some(true) });
+        let old = judged.len().saturating_sub(40);
+        judged.drain(..old);
+    }
+
+    /// What is known about these words. If nothing is, the small AI is asked beside the work, and words that
+    /// are meant for the app are sent again.
+    fn is_for_us(&self, ev: &SteerEvent, doing: String, said_last: String) -> bool {
+        let words = agenda::spoken_words(&ev.text).join(" ");
+        let known = self.ear.lock().iter().rev().find(|j| j.is_about(ev, &words)).map(|j| j.ours);
+        if let Some(ours) = known {
+            return ours == Some(true);
+        }
+        if !ev.is_final {
+            self.send_when_over(ev, SENTENCE_END);
+            return false;
+        }
+        let Some(cfg) = self.settings.lock().clone() else { return true };
+        self.is_ours(ev);
+        if let Some(new) = self.ear.lock().last_mut() {
+            (new.words, new.ours) = (Some(words.clone()), None);
+        }
+        let (ear, hub, providers, ev) = (Arc::clone(&self.ear), self.hub.clone(), self.providers.for_account(cfg.account_id(&cfg.provider)), ev.clone());
+        let (epoch, lesson) = (hub.cancel_epoch(), crate::lesson::listens());
+        tokio::spawn(async move {
+            let heard = buadive_providers::Heard { doing, said_last, words: ev.text.clone() };
+            // Without an answer a job takes the words in, as they may be needed. A lesson goes on, unless they ask something.
+            let ours = providers.meant_for_us(&cfg, &heard).await.unwrap_or_else(|| !lesson || !agenda::asks_nothing(&ev.text));
+            if let Some(it) = ear.lock().iter_mut().rev().find(|j| j.is_about(&ev, &words)) {
+                it.ours = Some(ours);
+            }
+            if ours && hub.cancel_epoch() == epoch {
+                hub.send(ev);
+            }
+        });
+        false
     }
 
     /// Sends these words again as a whole sentence, if no others come.
@@ -4868,6 +4964,27 @@ impl AgentHarness {
             }
         }
     }
+}
+
+/// What was decided about one sentence.
+struct Judged {
+    session: Option<u64>,
+    utterance: Option<u64>,
+    /// Without words it counts for the whole sentence, however it goes on.
+    words: Option<String>,
+    /// `None` while the small AI is being asked.
+    ours: Option<bool>,
+}
+
+impl Judged {
+    fn is_about(&self, ev: &SteerEvent, words: &str) -> bool {
+        self.session == ev.session && self.utterance == ev.utterance && self.words.as_ref().is_none_or(|w| w == words)
+    }
+}
+
+/// The last `most` letters.
+fn tail(text: &str, most: usize) -> String {
+    text.chars().skip(text.chars().count().saturating_sub(most)).collect()
 }
 
 async fn next_user_intent(rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>) -> Option<SteerEvent> {

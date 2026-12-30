@@ -382,6 +382,42 @@ pub(crate) fn ends_in_action(s: &str) -> bool {
 }
 
 #[test]
+fn talk_with_others_is_checked_and_what_steers_the_job_is_not() {
+    let job = SteerEvent::voice_final("Find a cheap hotel in Mwanza", 6).in_session(1).in_utterance(1);
+    let later = |text: &str, seconds: i64| {
+        let mut ev = SteerEvent::voice_final(text, 3).in_session(1).in_utterance(2);
+        ev.timestamp = job.timestamp + chrono::Duration::seconds(seconds);
+        ev
+    };
+    for talk in ["My brother came back yesterday", "Ooh, movies", "for two people", "nitakupigia baadaye", "give me my charger"] {
+        assert!(may_be_overheard(&job, &later(talk, 20), false), "{talk}");
+    }
+    for ours in ["stop", "no, in Arusha", "continue", "wait", "yes", "never mind", "mm-hmm"] {
+        assert!(!may_be_overheard(&job, &later(ours, 20), false), "{ours}");
+    }
+    for same_breath in ["and send it to Asha", "compare three of them"] {
+        assert!(!may_be_overheard(&job, &later(same_breath, 2), false), "{same_breath}");
+        assert!(may_be_overheard(&job, &later(same_breath, 2), true), "in a lesson: {same_breath}");
+    }
+    assert!(!may_be_overheard(&job, &later("stop", 2), true));
+    let typed = SteerEvent::text_final("My brother came back", 4);
+    assert!(!may_be_overheard(&job, &typed, true), "typed words are always meant");
+    let mut goes_on = later("in Mwanza near the lake", 1);
+    goes_on.utterance = Some(1);
+    assert!(!may_be_overheard(&job, &goes_on, false), "still the same sentence");
+}
+
+#[test]
+fn a_sentence_without_a_request_is_known() {
+    for talk in ["There is a man outside", "One day I will go to Zanzibar", "Someone told me", "Ooh, movies"] {
+        assert!(asks_nothing(talk), "{talk}");
+    }
+    for ours in ["open YouTube", "what is this", "can you help", "so I want a graph", "click it for me", "nionyeshe bei", "no, the other one", "continue"] {
+        assert!(!asks_nothing(ours), "{ours}");
+    }
+}
+
+#[test]
 fn talk_that_asks_for_nothing_yet_is_heard() {
     assert_eq!(actions_named("You see, I have this bottle"), Some(0));
     assert_eq!(actions_named("Okay, my name is"), Some(0));
@@ -499,6 +535,51 @@ fn same_sentence(a: &SteerEvent, b: &SteerEvent) -> bool {
 /// By now it is clear what the sentence is about, so the work on it starts while the user speaks on.
 fn is_long_enough(ev: &SteerEvent) -> bool {
     ev.text.split_whitespace().count() >= 8
+}
+
+/// Pauses inside one request are shorter than this.
+const ONE_BREATH_MS: i64 = 6000;
+
+/// Speech during a job that may be talk with someone else. It is checked while the work goes on. What stops,
+/// corrects or answers is never held up, and neither is the next instruction in one breath. In a lesson the
+/// user does the clicking and nothing is lost by a second of care, so there everything else is checked.
+pub(crate) fn may_be_overheard(active: &SteerEvent, ev: &SteerEvent, lesson: bool) -> bool {
+    if !matches!(ev.source, SteerSource::VoicePartial | SteerSource::VoiceFinal)
+        || !ev.is_user_intent() || same_sentence(active, ev) || is_noise(&active.text, ev)
+        || is_bare_hold(&ev.text) || is_continue(&ev.text) || is_discard(&ev.text)
+        || matches!(clean(&ev.text).as_str(), "yes" | "yeah" | "yep" | "no" | "okay" | "ok" | "ndiyo" | "hapana" | "sawa")
+    {
+        return false;
+    }
+    let mut whole = ev.clone();
+    whole.is_final = true;
+    match route(active, &whole) {
+        Some(Change::Interrupt(_)) => return lesson,
+        Some(_) => return false,
+        None => {}
+    }
+    if lesson {
+        return true;
+    }
+    if is_correction(&ev.text) || unfinished_request(&active.text) {
+        return false;
+    }
+    let text = to_matchable(&ev.text);
+    let first = spoken_words(&text).into_iter().next().unwrap_or_default();
+    let goes_on = matches!(first.as_str(), "and" | "also" | "then" | "na" | "halafu" | "kisha" | "pia" | "dan" | "lalu");
+    let one_breath = (ev.timestamp - active.timestamp).num_milliseconds() < ONE_BREATH_MS;
+    !(one_breath && (goes_on || spoken_words(from_its_verb(&text)).first().is_some_and(|w| is_action(w))))
+}
+
+/// Nothing in these words asks for something, as far as the app can tell: "someone told me". A language it
+/// does not know may still ask, so this alone never throws anything away.
+pub(crate) fn asks_nothing(s: &str) -> bool {
+    let text = to_matchable(s).replace(['?', '!'], ".");
+    let padded = format!(" {text} ");
+    !s.contains('?') && !is_correction(s) && !is_continue(s) && crate::lesson::word(s).is_none()
+        && ![" can you ", " could you ", " please ", " i want ", " i need ", " help "].iter().any(|w| padded.contains(w))
+        && !crate::commands::clauses(&format!("{text} ")).into_iter().map(from_its_verb)
+            .any(|part| wants_an_answer(part) || spoken_words(part).first().is_some_and(|w| is_action(w)))
 }
 
 /// The start of a spoken sentence that may turn into another job. Nothing is done with it until the

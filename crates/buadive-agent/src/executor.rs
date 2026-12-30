@@ -1773,6 +1773,9 @@ impl ToolExecutor {
             {
                 let (notes, missing) = parse_notes(args, last_snap, &self.numbers)?;
                 crate::about::mark(notes.iter().map(|n| n.target));
+                let named = |n: &Note| last_snap.and_then(|s| s.nodes.iter().find(|node| edges(&node.rect) == n.target && !node.name.is_empty()))
+                    .map_or(String::new(), |node| node.name.trim().chars().take(60).collect::<String>());
+                crate::about::shown(notes.iter().filter(|n| !n.over).map(|n| (named(n), n.text.clone())).collect(), None, last_snap);
                 // New marks take the place of the old ones. Only a long translation may come in parts.
                 let append = args.get("append").and_then(|v| v.as_bool()) == Some(true) && notes.iter().all(|n| n.over);
                 let count = show_notes(notes, append)?;

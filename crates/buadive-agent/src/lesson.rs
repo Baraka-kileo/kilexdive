@@ -120,8 +120,8 @@ const WORDS: &[(Word, &[&str])] = &[
     (Word::Again, &["again", "say it again", "say that again", "repeat", "repeat that", "repeat it", "once more", "one more time",
         "show me again", "tena", "rudia", "sema tena", "mara nyingine", "lagi", "ulangi", "sekali lagi", "ulang"]),
     (Word::ClickIt, &["click it for me", "click it", "click that for me", "click for me", "do it for me", "do that for me", "you do it",
-        "you click it", "press it", "press it for me", "can you click it", "can you click it for me", "can you do it for me", "do it",
-        "bonyeza", "nibonyezee", "bonyeza wewe", "nifanyie", "fanya wewe",
+        "you click it", "click that", "click this", "click on it", "do this for me", "do that", "press that", "press it", "press it for me", "can you click it", "can you click it for me", "can you do it for me", "do it",
+        "bonyeza", "nibonyezee", "ibonyeze", "nifanyie hiyo", "nifanyie hilo", "bonyeza wewe", "nifanyie", "fanya wewe",
         "klik", "klikkan", "klik untuk saya", "tolong klikkan", "klikkan untuk saya", "kamu saja"]),
     (Word::Wait, &["wait", "wait a moment", "wait a minute", "wait a second", "hold on", "hold it", "pause", "one moment",
         "subiri", "subiri kidogo", "ngoja", "tunggu", "tunggu sebentar", "sebentar"]),
@@ -137,7 +137,7 @@ const NUMBERS: [&[&str]; MOST_MARKS] = [
     &["5", "five", "fifth", "tano", "lima", "kelima"],
 ];
 /// Words around a command that change nothing.
-const AROUND: &[&str] = &["okay", "ok", "please", "now", "so", "um", "uh", "tafadhali", "sasa", "tolong", "dong", "oke", "dulu"];
+const AROUND: &[&str] = &["okay", "ok", "please", "now", "so", "um", "uh", "yeah", "tafadhali", "sasa", "tolong", "dong", "oke", "dulu"];
 
 pub(crate) fn word(said: &str) -> Option<Word> {
     let text = said.to_lowercase().replace('’', "'");
@@ -145,6 +145,8 @@ pub(crate) fn word(said: &str) -> Option<Word> {
     words.dedup();
     while words.len() > 1 && AROUND.contains(&words[0]) { words.remove(0); }
     while words.len() > 1 && AROUND.contains(&words[words.len() - 1]) { words.pop(); }
+    // "Can you do that for me".
+    if words.len() > 3 && matches!(words.as_slice(), ["can" | "could" | "will", "you", ..]) { words.drain(..2); }
     let text = words.join(" ");
     if let Some((word, _)) = WORDS.iter().find(|(_, forms)| forms.contains(&text.as_str())) {
         return Some(*word);
@@ -181,6 +183,13 @@ pub(crate) fn heard(ev: &SteerEvent) -> bool {
         Some(word) => lesson.send(word).is_ok(),
         None => crate::agenda::is_only_noise(ev) || matches!(ev.text.trim().trim_end_matches(['.', '!']).to_lowercase().as_str(), "okay" | "ok"),
     }
+}
+
+/// The step the user is at, for whoever has to tell talk with others from a word about the lesson.
+static DOING: Mutex<String> = Mutex::new(String::new());
+
+pub(crate) fn doing() -> Option<String> {
+    listens().then(|| DOING.lock().clone())
 }
 
 /// Everything that can happen during a lesson.
@@ -599,12 +608,21 @@ impl ToolExecutor {
             let target = match place.take() {
                 Some(target) => target,
                 None => tokio::select! {
-                    found = self.look_for(stop, &mut shown) => found.map_err(|e| anyhow!(
+                    found = self.look_for(stop, &mut shown) => found.inspect_err(|_| {
+                        // The AI needs a few seconds now, and the user should not stand there alone.
+                        show_bubble(Bubble { text: "It looks different here. One moment, I'm finding it.".into(), near: Near::Mouse,
+                            buttons: Vec::new(), stay: Some(Duration::from_secs(4)) });
+                    }).map_err(|e| anyhow!(
                         "Step {} of {} is not there: {e:#}. The user has done the steps before it. If the lesson is not finished, send the rest of it for the current screen.",
                         i + 1, stops.len()))?,
                     Some(Word::Stop) = words.recv() => return give_up(hub).await,
                 },
             };
+            if way == Way::Lesson {
+                *DOING.lock() = format!("Teaching step by step in {}. The user is at step {} of {}: {}", app(&shown), i + 1, stops.len(), stop.say);
+                let left = stops[i..].iter().map(|s| (s.name.clone(), s.say.clone())).collect();
+                crate::about::shown(left, Some(i + 1), shown.as_ref());
+            }
             let known = learned.as_ref().is_some_and(|l| l.knows(&app(&shown), &stop.name)) && !std::mem::take(&mut full);
             let text = if known || way == Way::Best { String::new() } else { stop.written(aloud) };
             // An explained part comes with its words, and the next one waits right behind it.
@@ -723,8 +741,16 @@ impl ToolExecutor {
                         }
                         break;
                     }
+                    Do::End if way == Way::Lesson => {
+                        if !only_seen {
+                            crate::about::forget_shown();
+                            // What the last click opened. Without it the AI would have to look first.
+                            shown = None;
+                            self.settle_page(&mut shown).await;
+                        }
+                        return Ok(("The lesson is finished", format!("The user has done all {} steps. What is on the screen now has finished opening.", stops.len())));
+                    }
                     Do::End => return Ok(match way {
-                        Way::Lesson => ("The lesson is finished", format!("The user has done all {} steps.", stops.len())),
                         Way::Parts => ("Explained it", format!("All {} parts were shown and explained.", stops.len())),
                         _ => ("Showed the best one", "The user saw it with your reason. Do not say it again.".into()),
                     }),
@@ -1104,6 +1130,16 @@ mod tests {
         assert_eq!(draft("- Quieter [\"fares sta"), "- Quieter");
         assert_eq!(draft("- Quieter [e1]\n- Tick"), "- Quieter\n- Tick");
         assert_eq!(draft("a [note] b"), "a [note] b");
+    }
+
+    #[test]
+    fn do_it_for_me_is_understood_in_many_ways() {
+        for said in ["okay, do that for me", "Can you do this for me?", "yeah click it for me please", "could you click that for me", "click on it", "nifanyie hiyo tafadhali"] {
+            assert_eq!(word(said), Some(Word::ClickIt), "{said}");
+        }
+        for said in ["do that for me in Excel", "can you", "my brother can do that for me", "just now"] {
+            assert_ne!(word(said), Some(Word::ClickIt), "{said}");
+        }
     }
 
     #[test]

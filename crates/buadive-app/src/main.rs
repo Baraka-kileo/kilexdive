@@ -524,8 +524,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }
-            notch::wake();
             let config = settings.read().clone();
+            // Talk in the room is no request either. If it was one after all, it comes again.
+            if runner.holds(&ev, &config, active_session.as_ref()) { continue; }
+            notch::wake();
             match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
                     let done = outcome.success;

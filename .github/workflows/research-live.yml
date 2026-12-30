@@ -51,3 +51,28 @@ jobs:
           }
       - name: Seven different jobs
         run: cargo test --locked -p buadive-agent --lib live_tabs -- --ignored --nocapture
+
+  lesson:
+    name: A lesson with real clicks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: test-agent-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-lesson-${{ github.run_id }}
+          restore-keys: test-agent-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+      - name: No welcome pages
+        run: |
+          foreach ($k in 'Microsoft\Edge','Google\Chrome') {
+            New-Item -Path "HKLM:\SOFTWARE\Policies\$k" -Force | Out-Null
+            Set-ItemProperty "HKLM:\SOFTWARE\Policies\$k" HideFirstRunExperience 1 -Type DWord
+            Set-ItemProperty "HKLM:\SOFTWARE\Policies\$k" DefaultBrowserSettingEnabled 0 -Type DWord
+          }
+      - name: Lesson, talk in the room, and "do that for me"
+        run: cargo test --locked -p buadive-agent --test live_lesson -- --ignored --nocapture
