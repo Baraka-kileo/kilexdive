@@ -210,6 +210,11 @@ impl ToolExecutor {
         if crate::ideas::is_one(tool) {
             return self.run_idea(tool, args, cfg, cancel_hub).await;
         }
+        // The job goes on somewhere else, so what was pointed out before is over. A lesson looks after its own.
+        if matches!(tool, "click" | "type_text" | "toggle" | "select" | "expand" | "hotkey" | "drag" | "open_url" | "open_app"
+            | "open_path" | "switch_tab" | "window_control" | "focus_window") && !crate::lesson::listens() {
+            buadive_cursor::clear_marks();
+        }
         let mut attached_image: Option<ChatImage> = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
@@ -1734,7 +1739,7 @@ impl ToolExecutor {
                 // Nothing stays for good: a highlight cannot follow its item.
                 let stay = args.get("stay").and_then(|v| v.as_bool()) == Some(true);
                 let duration_ms = args.get("duration_ms").and_then(|v| v.as_u64()).filter(|ms| *ms > 0)
-                    .unwrap_or(if stay { 20_000 } else { 9000 }).min(20_000);
+                    .unwrap_or(if stay { 20_000 } else { 6000 }).min(20_000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let items = parse_annotation_args(args, last_snap)?;
                 let anchor = items.first().and_then(|item| match item {
@@ -3781,7 +3786,9 @@ pub(crate) fn note_target<'a>(item: &Value, snap: Option<&'a UiSnapshot>) -> Opt
             snap.find_node(id, name)
         }
     };
-    node.filter(|n| !n.rect.is_empty())
+    // "Settings" is also the name of the whole window. A box around that points at nothing.
+    let whole = |n: &UiNode| !n.is_interactive() && n.rect.area() * 2 > snap.window.rect.area().max(1);
+    node.filter(|n| !n.rect.is_empty() && (is_over(item) || !whole(n)))
 }
 
 /// True if an older style highlight only puts words beside known items, which notes do better.

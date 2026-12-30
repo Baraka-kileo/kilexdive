@@ -29,7 +29,7 @@ pub use natural::{Engine, NaturalVoice};
 pub use parts::{part_ended, say_part, spoken_part};
 
 /// Speakers and rooms are a little late.
-const TAIL: Duration = Duration::from_millis(400);
+const TAIL: Duration = Duration::from_millis(1000);
 /// Nothing takes this long. Ends a voice that got stuck.
 const LONGEST: Duration = Duration::from_secs(30);
 /// The voice waits this long for the words of somebody who seems to talk.
@@ -464,8 +464,33 @@ fn alike(a: &str, b: &str) -> bool {
     a == b || {
         let shared = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
         let longest = a.chars().count().max(b.chars().count());
-        shared >= 3 && shared * 3 >= longest * 2
+        shared >= 3 && shared * 3 >= longest * 2 || longest >= 5 && letters_apart(a, b) * 3 <= longest
     }
+}
+
+/// How many letters have to change to make one word of the other.
+fn letters_apart(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut corner = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let changed = corner + usize::from(x != *y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// The most words of `heard` in one stretch of `said`. An echo is one stretch, while small words of the user
+/// are found all over a long answer.
+fn together(said: &[String], heard: &[String]) -> usize {
+    let span = (heard.len() + heard.len() / 2 + 1).min(said.len());
+    if span == 0 {
+        return 0;
+    }
+    said.windows(span).map(|part| in_order(part, heard)).max().unwrap_or(0)
 }
 
 /// How many words of `heard` appear in `said` in the same order.
@@ -495,12 +520,31 @@ pub(crate) fn whose(said: &str, heard: &str) -> Heard {
     }
     let same = in_order(&said, &heard);
     let other = heard.len() - same;
-    if same * 10 >= heard.len() * 7 {
+    if same * 10 >= heard.len() * 7 || heard.len() >= 4 && together(&said, &heard) * 2 >= heard.len() {
         Heard::Itself
     } else if other >= 2 {
         Heard::User
     } else {
         Heard::Unclear
+    }
+}
+
+/// Whether a finished sentence is only the app hearing itself. Taken for a request it would be answered aloud,
+/// and that answer would be heard again. `rest` is `heard` without the beginning that the app said.
+pub(crate) fn is_own_voice(said: &str, heard: &str, rest: &str) -> bool {
+    match whose(said, rest) {
+        Heard::Itself => true,
+        Heard::User => false,
+        Heard::Unclear => {
+            let (words, spoken) = (plain_words(rest), plain_words(said));
+            // "Yes, send it" uses the words of the question.
+            let answers = words.first().is_some_and(|w| {
+                matches!(w.as_str(), "yes" | "yeah" | "yep" | "no" | "nope" | "ok" | "okay" | "sure" | "ndiyo" | "ndio" | "hapana" | "sawa")
+                    && !spoken.contains(w)
+            });
+            // One wrong word at the end or in the middle of its own sentence.
+            !answers && (whose(said, heard) == Heard::Itself || in_order(&spoken, &words) > 0)
+        }
     }
 }
 
@@ -538,6 +582,23 @@ pub(crate) fn without_own_voice<'a>(said: &str, heard: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn its_own_voice_is_known_even_when_it_was_misheard() {
+        let said = "I opened the settings window and turned on the night light for you.";
+        let own = |heard: &str| is_own_voice(said, heard, without_own_voice(said, heard));
+        for heard in ["I opened the settings winter and turned on", "opened a sitting window and turn on the nine light",
+            "the night light for blue", "settings window", "and turned on the nightlight for you"]
+        {
+            assert!(own(heard), "{heard}");
+        }
+        for heard in ["yes", "yes turned on", "open the calculator please", "now find the cheapest bus to Dodoma",
+            "for you to know the file is on my desk", "chrome"]
+        {
+            assert!(!own(heard), "{heard}");
+        }
+        assert_eq!((letters_apart("sitting", "settings"), letters_apart("", "ab")), (2, 2));
+    }
 
     /// The statics belong to one test at a time.
     static ALONE: Mutex<()> = Mutex::new(());

@@ -559,7 +559,8 @@ impl CompanionState {
             self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
             if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_partial(full, delta, word_count).in_session(self.text_session));
+                deps.hub.send(SteerEvent::text_partial(full, delta, word_count)
+                    .in_session(self.text_session).in_utterance(self.text_session));
             }
         }
     }
@@ -581,9 +582,14 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
-        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
+        let decision = self.text_steerer.on_final(raw);
+        if let Some(deps) = &self.deps {
+            if let SteerDecision::Finalize { full, word_count, .. } = decision {
+                deps.hub.send(SteerEvent::text_final(full, word_count)
+                    .in_session(self.text_session).in_utterance(self.text_session));
+            } else {
+                // The job has these words already, as after pasting. Only their end is news.
+                deps.hub.mark_ended(self.text_session);
             }
         }
         self.tab = ActiveTab::Timeline;

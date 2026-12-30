@@ -9,6 +9,8 @@ type Area = (f32, f32, f32, f32);
 pub(super) const MAX_W: f32 = 400.;
 /// Width and height while nothing happens.
 pub(super) const REST: [f32; 2] = [66., 28.];
+/// Air between the notch and the edge of the screen, so that it floats. A Mac has a real notch there.
+pub(super) const AIR: f32 = if cfg!(target_os = "macos") { 0. } else { 7. };
 /// Height of the first row, with the face, the text and the buttons at the right.
 const ROW: f32 = 42.;
 const TEXT_X: f32 = 51.;
@@ -296,7 +298,12 @@ pub(super) fn paint(
     let open = open.clamp(0., 1.);
     let mut ink = Paint { anti_alias: true, ..Paint::default() };
     ink.set_color(Color::from_rgba8(16, 24, 26, 255));
-    let body = notch_path(pw, ph, (13. + open * 6.) * scale)?;
+    // A pill at rest and with one line. A list below keeps the same corners.
+    let body = if AIR > 0. {
+        pill(pw, ph, (REST[1] + (ROW - REST[1]) * open) * 0.5 * scale)?
+    } else {
+        notch_path(pw, ph, (13. + open * 6.) * scale)?
+    };
     frame.fill_path(&body, &ink, FillRule::Winding, Transform::identity(), None);
 
     let mix = |a: f32, b: f32| a + (b - a) * open;
@@ -492,6 +499,19 @@ mod tests {
             if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
                 pixmap.save_png(std::path::Path::new(&dir).join(format!("notch-{name}.png"))).unwrap();
             }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn it_floats_with_round_corners_all_around() {
+        for (name, open, rows) in samples() {
+            let picture = picture(open, &rows, 2.).unwrap();
+            let (w, h) = (picture.width(), picture.height());
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(picture.pixel(x, y).unwrap().alpha(), 0, "{name}: corner {x},{y}");
+            }
+            assert_eq!(picture.pixel(w / 2, 0).unwrap().alpha(), 255, "{name}");
         }
     }
 

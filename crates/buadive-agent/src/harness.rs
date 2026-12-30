@@ -495,6 +495,10 @@ impl AgentHarness {
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
+        let pc = crate::pc::read();
+        let mut app_told = false;
+        let mut entered = crate::pc::Entered::default();
+        let mut learned: Vec<String> = Vec::new();
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
             None if crate::local::early_launch(&input, Some(&self.executor.apps)).is_some() => {
                 self.preparer.fresh_snapshot(Duration::from_millis(350))
@@ -2215,11 +2219,20 @@ impl AgentHarness {
             }
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
+                turn_prompt.push_str(&pc.card(&crate::pc::now()));
             } else {
                 turn_prompt.push_str(&format!("GOAL: {}\n", input.text));
                 if !last_action_report.is_empty() {
                     turn_prompt.push_str(&format!("LAST RESULT:\n{}\n", last_action_report));
                 }
+            }
+            if !app_told && let Some(fact) = last_snap.as_ref().and_then(|s| pc.about_app(&s.window.process_name)) {
+                turn_prompt.push_str(&fact);
+                app_told = true;
+            }
+            // Said again each time: in a long job it was forgotten although it was in the conversation.
+            if !learned.is_empty() {
+                turn_prompt.push_str(&format!("[LEARNED IN THIS JOB] {}\n", learned.join(" | ")));
             }
             // These conversations survive an interruption, so they already hold the notes and the earlier answers.
             let already_told = !needs_session
@@ -2979,6 +2992,14 @@ impl AgentHarness {
             };
 
             let checklist = extract_checklist(&resp.raw_text);
+            for fact in &checklist.learned {
+                if !learned.contains(fact) {
+                    learned.push(fact.clone());
+                }
+            }
+            if learned.len() > 6 {
+                learned.drain(..learned.len() - 6);
+            }
             let ticked = task_record.apply_checklist(checklist.todo, &checklist.finished);
             // Judged by what was there before the steps of this answer.
             let ticked = proof.claim(&mut task_record, &checklist.facts, ticked, plan_snap.as_ref());
@@ -4156,6 +4177,9 @@ impl AgentHarness {
                         };
                         match exec_res {
                             Ok(exec) => {
+                                if let Some(note) = entered.again(&planned.tool, &planned.args).filter(|_| recovery_note.is_empty()) {
+                                    recovery_note = note;
+                                }
                                 exec_total_ms += exec.duration_ms;
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     model_executed_actions += 1;

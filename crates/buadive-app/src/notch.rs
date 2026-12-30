@@ -755,6 +755,24 @@ fn notch_path(w: f32, h: f32, bottom_r: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
+/// Truly round ends. The corners of `rounded_rect` are too pointed for a pill.
+fn pill(w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let k = r * 0.4477;
+    let mut pb = PathBuilder::new();
+    pb.move_to(r, 0.);
+    pb.line_to(w - r, 0.);
+    pb.cubic_to(w - k, 0., w, k, w, r);
+    pb.line_to(w, h - r);
+    pb.cubic_to(w, h - k, w - k, h, w - r, h);
+    pb.line_to(r, h);
+    pb.cubic_to(k, h, 0., h - k, 0., h - r);
+    pb.line_to(0., r);
+    pb.cubic_to(0., k, k, 0., r, 0.);
+    pb.close();
+    pb.finish()
+}
+
 fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5);
     let mut pb = PathBuilder::new();

@@ -342,14 +342,14 @@ impl SteeringHub {
         }
     }
 
-    /// The user stopped speaking and the words stayed as they were sent. This is no event, because
+    /// The user stopped speaking, or pressed Enter, and the words stayed as they were sent. This is no event, because
     /// a repeated sentence could run a finished command again.
     pub fn mark_ended(&self, utterance: u64) {
         self.ended.store(utterance, Ordering::SeqCst);
     }
 
     pub fn has_ended(&self, input: &SteerEvent) -> bool {
-        input.source == SteerSource::VoicePartial
+        matches!(input.source, SteerSource::VoicePartial | SteerSource::TextPartial)
             && input.utterance.is_some_and(|u| u != 0 && u == self.ended.load(Ordering::SeqCst))
     }
 
@@ -499,4 +499,9 @@ fn the_end_of_speech_is_known_without_repeating_the_command() {
     hub.mark_ended(7);
     assert!(hub.has_ended(&said) && events.try_recv().is_err());
     assert!(!hub.has_ended(&said.clone().in_utterance(8)), "the next sentence is still open");
+    // Pasted text is sent whole before Enter, so Enter brings no new words.
+    let pasted = SteerEvent::text_partial("Tidy my files", "Tidy my files", 3).in_session(9).in_utterance(9);
+    assert!(!hub.has_ended(&pasted));
+    hub.mark_ended(9);
+    assert!(hub.has_ended(&pasted) && events.try_recv().is_err());
 }

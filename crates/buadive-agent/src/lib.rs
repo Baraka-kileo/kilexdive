@@ -35,6 +35,7 @@ pub mod numbers;
 pub mod plan_guard;
 pub mod prepare;
 pub mod prompt;
+mod pc;
 pub mod sandbox;
 pub mod settle;
 pub mod task_record;

@@ -330,6 +330,13 @@ fn area_or_near(s: &SeenAt, (x, y): Point) -> Rect {
     own
 }
 
+/// Whether a box around it shows anything. "Go to the settings and do this" is said with the mouse anywhere,
+/// and a box around empty space or half a window looks like a mistake.
+fn is_a_thing(s: &SeenAt) -> bool {
+    let own = area(s);
+    !own.is_empty() && own.area() * 5 <= s.window.rect.area().max(1) && is_told(s)
+}
+
 fn is_told(s: &SeenAt) -> bool {
     s.is_protected || [&s.name, &s.value, &s.word, &s.selected].iter().any(|t| t.chars().any(char::is_alphanumeric))
         || !s.around.is_empty()
@@ -411,8 +418,8 @@ impl Drop for NoMarksLeft {
 fn mark(seen: &[(Point, SeenAt)]) {
     unmark();
     let several = seen.len() > 1;
-    let items: Vec<AnnotationItem> = seen.iter().enumerate().map(|(i, (at, s))| {
-        let r = area_or_near(s, *at);
+    let items: Vec<AnnotationItem> = seen.iter().enumerate().filter(|(_, (_, s))| is_a_thing(s)).map(|(i, (_, s))| {
+        let r = area(s);
         let air = if several { 0 } else { 4 };
         AnnotationItem::Box {
             x: r.left - air,
@@ -424,6 +431,9 @@ fn mark(seen: &[(Point, SeenAt)]) {
             fill_alpha: Some(0),
         }
     }).collect();
+    if items.is_empty() {
+        return;
+    }
     MARKS.lock().clone_from(&items);
     // They go with the answer. The time is only for an answer that never comes.
     let _ = buadive_cursor::show_screen_annotations(items, if several { 15_000 } else { 2_600 }, false);

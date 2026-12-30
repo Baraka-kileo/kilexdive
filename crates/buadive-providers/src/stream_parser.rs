@@ -463,6 +463,14 @@ impl StreamingActionParser {
     }
 }
 
+#[test]
+fn what_was_learned_is_read_once_and_kept_short() {
+    let raw = r#"{"thought":"x","learned":"Excel needs ;","steps":[{"tool":"click","args":{"learned":["Excel needs ;"," "]}}]}"#;
+    assert_eq!(extract_checklist(raw).learned, ["Excel needs ;"]);
+    let long = format!(r#"{{"learned":"{}"}}"#, "a".repeat(400));
+    assert_eq!(extract_checklist(&long).learned[0].len(), 160);
+}
+
 /// The checklist part of an answer: `"todo":["..."]` and `"finished":[1,2]` (counted from 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChecklistUpdate {
@@ -470,12 +478,14 @@ pub struct ChecklistUpdate {
     pub finished: Vec<usize>,
     /// What was found for a finished part, as in `"finished":["1: 07:00, $35"]`.
     pub facts: Vec<(usize, String)>,
+    /// How an app works on this PC, as in `"learned":"Excel needs ;"`.
+    pub learned: Vec<String>,
 }
 
 /// Reads the checklist from a complete answer. Anything missing or malformed is ignored.
 pub fn extract_checklist(raw: &str) -> ChecklistUpdate {
     let mut update = ChecklistUpdate::default();
-    if !raw.contains("\"todo\"") && !raw.contains("\"finished\"") {
+    if ["\"todo\"", "\"finished\"", "\"learned\""].iter().all(|key| !raw.contains(key)) {
         return update;
     }
     let mut rest = raw;
@@ -514,6 +524,17 @@ fn read_checklist(value: &Value, update: &mut ChecklistUpdate) {
             .collect();
         if !items.is_empty() {
             update.todo = Some(items);
+        }
+    }
+    let learned = match value.get("learned") {
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(one)) => vec![one.as_str()],
+        _ => vec![],
+    };
+    for text in learned.into_iter().map(str::trim).filter(|t| !t.is_empty()) {
+        let text: String = text.chars().filter(|c| !c.is_control()).take(160).collect();
+        if !update.learned.contains(&text) {
+            update.learned.push(text);
         }
     }
     match value.get("finished") {

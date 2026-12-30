@@ -428,7 +428,7 @@ impl EchoGate {
             self.waited += 1;
             let known = self.not_heard || self.waited > LONGEST_WAIT;
             let who = if known { Who::User } else { Who::Unknown };
-            return Heard { samples, who, playing: true, leave_out: false, shows_user: known, surely: false };
+            return Heard { samples, who, playing: true, leave_out: false, shows_user: known, surely: self.not_heard };
         };
 
         let played = self.played_with_echo(0);

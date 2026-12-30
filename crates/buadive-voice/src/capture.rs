@@ -799,7 +799,8 @@ fn run_continuous_listening(
             #[cfg(windows)]
             {
                 over_voice = if voiced && heard_now.who == Who::User { over_voice + 1 } else { 0 };
-                if over_voice >= if heard_now.surely { 1 } else { 3 } {
+                // Until it is known how the speakers sound in this room, only words can tell.
+                if heard_now.surely && over_voice >= 3 {
                     crate::speak::hold();
                 }
             }
@@ -1017,9 +1018,7 @@ fn run_continuous_listening(
                 let chosen_raw = match &own_voice {
                     Some(said) => {
                         let rest = crate::speak::without_own_voice(said, &chosen_raw);
-                        if !is_cancel_command(rest)
-                            && crate::speak::whose(said, rest) == crate::speak::Heard::Itself
-                        {
+                        if !is_cancel_command(rest) && crate::speak::is_own_voice(said, &chosen_raw, rest) {
                             tracing::debug!("Ignored the app's own voice");
                             String::new()
                         } else {

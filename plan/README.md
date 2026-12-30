@@ -71,6 +71,8 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 ## Faster
 - [ ] [47. A quick brain for simple presses](tasks/47-quick-brain.md) (M)
 
+- [ ] [49. Version 30](tasks/49-version-30.md) (M)
+
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
 - [ ] [44. The whole experience in one go](tasks/44-the-whole-experience-in-one-go.md) (M, after 11, 15, 21, 25, 28, 32, 33)
