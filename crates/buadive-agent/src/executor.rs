@@ -2669,14 +2669,9 @@ impl ToolExecutor {
             return Ok(false);
         }
         send_hotkey("enter")?;
-        let entered = Instant::now();
-        while entered.elapsed() < Duration::from_millis(1200) {
-            if self.uia.foreground_window_info().await.is_ok_and(|w| w.title != own.title) {
-                return Ok(true);
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        Ok(false)
+        // The address was checked, so the page is on its way. A slow connection must not lead to a second
+        // tab: the caller waits for the page as after any other opening.
+        Ok(true)
     }
 
     /// Goes to the window that already shows this folder or file. Only when it is certain.
