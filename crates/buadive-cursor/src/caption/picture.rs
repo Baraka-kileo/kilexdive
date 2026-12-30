@@ -346,7 +346,11 @@ fn line(rows: &[&str]) -> Option<Picture> {
     for part in [0., 0.5, 1.] {
         pen.behind(vec![(0., top + tall * part), (width, top + tall * part)]);
     }
-    let at = |i: usize, v: f32| (4. + (width - 8.) * i as f32 / (all.len() - 1) as f32, top + tall * (1. - (v - low) / span));
+    // Years or days that are not equally far apart are not drawn as if they were.
+    let when: Option<Vec<f32>> = all.iter().map(|a| number(&a.0)).collect();
+    let when = when.filter(|w| w.windows(2).all(|p| p[1] > p[0]));
+    let along = |i: usize| when.as_ref().map_or(i as f32 / (all.len() - 1) as f32, |w| (w[i] - w[0]) / (w[w.len() - 1] - w[0]));
+    let at = |i: usize, v: f32| (4. + (width - 8.) * along(i), top + tall * (1. - (v - low) / span));
     let first = |i: usize| all[0].1[i].as_str();
     let last = |i: usize| all[all.len() - 1].1[i].as_str();
     let ends: Vec<(f32, f32)> = (0..series).map(|s| (at(0, values[0][s]).1, at(all.len() - 1, values[all.len() - 1][s]).1)).collect();
@@ -376,6 +380,20 @@ fn line(rows: &[&str]) -> Option<Picture> {
 
 fn circle((x, y): (f32, f32), r: f32) -> Vec<(f32, f32)> {
     (0..=36).map(|i| (i as f32 / 36. * std::f32::consts::TAU).sin_cos()).map(|(s, c)| (x + r * c, y + r * s)).collect()
+}
+
+/// Four bows on a flat ground, `r` to each side of the middle.
+fn cloud((x, y): (f32, f32), r: f32) -> Vec<(f32, f32)> {
+    let ground = y + r * 0.42;
+    let mut out = vec![(x - r * 0.62, ground)];
+    for (cx, cy, radius, from, to) in [(-0.62, 0.08, 0.34, 90., 262.), (-0.2, -0.16, 0.42, 200., 318.), (0.3, -0.08, 0.36, 238., 350.), (0.66, 0.14, 0.28, 272., 450.)] {
+        out.extend((0..=14).map(|i| {
+            let turn = (from + (to - from) * i as f32 / 14f32).to_radians();
+            (x + (cx + radius * turn.cos()) * r, y + (cy + radius * turn.sin()) * r)
+        }));
+    }
+    out.push((x - r * 0.62, ground));
+    out
 }
 
 /// Names with one value each, none below zero.
@@ -588,6 +606,15 @@ fn sketch(rows: &[&str]) -> Option<Picture> {
                     pen.path(circle(first, r), 2.4, color);
                 }
             }
+            "cloud" => {
+                let r = rest.iter().find_map(|w| w.parse::<f32>().ok()).unwrap_or(12.).clamp(4., 40.) * scale;
+                reach += r * 0.5;
+                pen.path(cloud(first, r), 2.4, color);
+            }
+            "box" if points.len() == 2 => {
+                let to = points[1];
+                pen.path(vec![first, (to.0, first.1), to, (first.0, to.1), first], 2.4, color);
+            }
             "line" | "curve" | "arrow" if points.len() >= 2 => {
                 let points = if what == "line" || points.len() == 2 { points } else {
                     let fine: Vec<_> = points.iter().map(|p| ((p.0 * 8.) as i32, (p.1 * 8.) as i32)).collect();
@@ -774,7 +801,7 @@ pub(super) mod tests {
         ("long-flow", "~~~flow\nYou write a message and press send\nYour phone locks it so that nobody else can read it\nTheir phone opens it\n~~~"),
         ("map", "**Birthday party**\n~~~map\nBirthday party\nGuests\nFood and drinks\nPlace\nMusic\nPhotos\n~~~"),
         ("tree", "~~~map\nStarting a small shop\nFind a place where many people pass by every single day\nRegister the business with the local office before you open\nBuy the first goods\n~~~"),
-        ("sketch", "**How rain is formed**\n~~~sketch\ncircle 12,12 6 yellow fill\ntext 22,14 1 Sun heats\ncurve 0,56 12,53 25,56 38,53 50,56 blue\narrow 22,48 27,34 38,26 grey\ntext 2,40 2 Rises\ncurve 56,24 50,18 56,12 64,8 74,8 80,14 84,20 80,24 56,24\nline 58,30 56,37 blue\nline 66,30 64,37 blue\nline 74,30 72,37 blue\ntext 54,46 3 Rain falls\n~~~"),
+        ("sketch", "**How rain is formed**\n~~~sketch\ncircle 12,12 6 yellow fill\ntext 22,14 1 Sun heats\ncurve 0,56 12,53 25,56 38,53 50,56 blue\narrow 22,48 27,34 38,26 grey\ntext 2,40 2 Rises\ncloud 67,17 17\nline 58,30 56,37 blue\nline 66,30 64,37 blue\nline 74,30 72,37 blue\ntext 54,46 3 Rain falls\n~~~"),
         ("sum", "**15% of 80,000**\n~~~sum\n10% is 8,000\n5% is half of that, 4,000\n8,000 + 4,000 = 12,000\n~~~"),
         ("fallback", "Prices\n~~~bars\nRent: not known\nFood: a lot\n~~~"),
     ];
@@ -832,6 +859,13 @@ pub(super) mod tests {
         let both = art("~~~sketch\nline 0,10 90,10\ntext 20,30 Water rises\ntext 24,31 It cools down\n~~~").unwrap();
         let words = texts(&both);
         assert!(words[0].4 <= words[1].2, "{words:?}");
+    }
+
+    #[test]
+    fn years_stand_as_far_apart_as_they_are() {
+        let art = art("~~~line\n2000: 1\n2005: 2\n2020: 3\n~~~").unwrap();
+        let line = art.ops.iter().find_map(|o| match &o.shape { Shape::Path { points, .. } if points.len() == 3 => Some(points.clone()), _ => None }).unwrap();
+        assert!((line[1].0 - line[0].0) * 2.5 < line[2].0 - line[1].0, "{line:?}");
     }
 
     #[test]

@@ -125,7 +125,7 @@ An answer may hold one picture, if it shows more than words do. Write it inside 
 Rent: 300k
 Food: 210k
 ~~~
-Kinds: line (change over time; two lines: "Jan: 12 | 9", with "Month: This year | Last year" first), bars (sizes), share (parts of a whole), flow (steps of a process), map (an idea, then its parts), sum (maths, the result last), sketch (how a thing looks or works: "circle 20,15 8 yellow fill", "line|curve|arrow 10,50 40,30 70,50 blue", "text 30,20 It cools"; x 0-100, y 0-60). To compare things: a table "| | A | B |". Only true figures. The conclusion in bold comes first. Open no app or site for it unless they named one. To draw on something that is on the screen use draw.
+Kinds: line (change over time; two lines: "Jan: 12 | 9", with "Month: This year | Last year" first), bars (sizes), share (parts of a whole), flow (steps of a process), map (an idea, then its parts), sum (maths, the result last), sketch (how a thing looks or works: "circle 20,15 8 yellow fill", "cloud 65,15 14", "box 10,30 40,50", "line|curve|arrow 10,50 40,30 70,50 blue", "text 30,20 It cools"; x 0-100, y 0-60). To compare things: a table "| | A | B |". Only true figures. The conclusion in bold comes first. Open no app or site for it unless they named one. To draw on something that is on the screen use draw.
 "#);
 /// In these the user wants the drawing itself.
 const CANVASES: &[&str] = &["excalidraw", "figma", "paint", "blender", "canvas", "miro", "whiteboard", "canva", "excel", "in word", "microsoft word", "powerpoint", "sheets"];

@@ -141,11 +141,14 @@ pub(super) fn compose(text: &str, width: f32, limit: usize, whole: bool) -> Vec<
     }
     let mut lines: Vec<Line> = Vec::new();
     let (mut below, mut used) = (0., 0);
-    for (i, piece) in picture::pieces(text, limit).into_iter().enumerate() {
+    let pieces = picture::pieces(text, limit);
+    // With a picture, that is the main thing and not a number in its title.
+    let only_words = !pieces.iter().any(|p| matches!(p, picture::Piece::Art(_)));
+    for piece in pieces {
         if used >= limit { break }
         let top = below + if lines.is_empty() { 0. } else { GAPS.0 + 3. };
         let new = match piece {
-            picture::Piece::Text(text) => compose_words(&text, width, limit - used, whole, i == 0),
+            picture::Piece::Text(text) => compose_words(&text, width, limit - used, whole, only_words),
             picture::Piece::Art(art) => {
                 let edge = Word { text: String::new(), bold: false, x: art.width, size: SIZE, soft: false };
                 vec![Line { words: vec![edge], mark: None, top: 0., tall: art.tall, row: false, art: Some(std::sync::Arc::new(art)) }]
@@ -310,6 +313,8 @@ mod tests {
         }
         assert!(compose("a\nb\nc\nd\ne\nf\ng\nh", WIDTH, 6, true).len() <= 6);
         let art = compose("**Sales grew**\n~~~line\nJan: 1\nFeb: 2\n~~~\nMore than last year.", WIDTH, MAX_LINES, true);
+        let maths = compose("**15% of 80,000**\n~~~sum\n10% is 8,000\n5% is 4,000\n= 12,000\n~~~", WIDTH, MAX_LINES, true);
+        assert!(maths[0].tall == LINE && maths[1].art.is_some(), "the answer is the largest");
         assert!(art.len() == 3 && art[1].art.is_some() && art[2].top > art[1].top + art[1].tall && widest(&art) <= WIDTH + 0.5);
         assert!(!form_is_known("Petrol: TZS 3,608\nDies") && form_is_known("Petrol: 1\nDiesel: 2\n"));
     }
