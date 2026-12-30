@@ -991,6 +991,7 @@ mod tests {
         let answer: Vec<&str> = answer.iter().map(String::as_str).collect();
         let mut make = |turn, piece: &Piece| maker::order(turn, piece);
         assert!(make(new_turn(), &words("I am ready now.")).recv_timeout(Duration::from_secs(60)).is_ok());
+        assert!(make(new_turn(), &Piece::Quick("Ready.".into())).recv_timeout(Duration::from_secs(10)).is_ok());
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         for busy in [0, cores, 3 * cores] {
             let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -1006,7 +1007,7 @@ mod tests {
                     std::fs::write(std::path::Path::new(&out).join(format!("answer-{busy}-busy-{time}.wav")), sound.to_wav()).unwrap();
                 }
                 assert!(speakers.gaps.iter().all(|gap| *gap < 0.25), "{busy}: {:?}", speakers.gaps);
-                assert!(first < 1.8, "{busy}: {first}");
+                assert!(first < 1.6, "{busy}: {first}");
             }
             stop.store(true, Ordering::Relaxed);
         }

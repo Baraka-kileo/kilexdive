@@ -31,9 +31,8 @@ static SPARED: AtomicU64 = AtomicU64::new(0);
 
 /// The voice that came with the computer, on a thread of its own because the natural one may be busy with a
 /// piece that nobody waits for any more.
-fn spare(turn: u64, text: &str, out: mpsc::Sender<Sound>) {
+fn spare(text: &str, out: mpsc::Sender<Sound>) {
     static SPARE: OnceLock<mpsc::Sender<(String, mpsc::Sender<Sound>)>> = OnceLock::new();
-    SPARED.store(turn, Ordering::SeqCst);
     let spare = SPARE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<(String, mpsc::Sender<Sound>)>();
         let started = std::thread::Builder::new().name("buadive-quick-voice".into()).spawn(move || {
@@ -100,7 +99,10 @@ pub(super) fn order(turn: u64, piece: &Piece) -> Coming {
     let (tx, rx) = mpsc::channel();
     match piece {
         Piece::Words(text) => ask(Ask::Words(turn, text.clone(), tx)),
-        Piece::Quick(text) => spare(turn, text, tx),
+        Piece::Quick(text) => {
+            SPARED.store(turn, Ordering::SeqCst);
+            spare(text, tx);
+        }
         Piece::Sample(voice) => match kept_sample(voice) {
             Some(sound) => {
                 let _ = tx.send(sound);
@@ -190,6 +192,8 @@ impl Maker {
             if self.natural.is_none() {
                 // The first words of a new voice take longer, so nobody hears them.
                 let _ = self.natural(&setup, &setup.voice.clone()).map(|v| v.sound("I am ready now.", 1.));
+                // Its first words take long too, and it is needed when there is no time. It takes 10 MB.
+                spare("Ready.", mpsc::channel().0);
             }
             return;
         }
