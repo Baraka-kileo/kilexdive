@@ -186,7 +186,7 @@ pub const FULL_CONTROL: &str = "\n- FULL CONTROL: the user does not want to be a
 
 pub const ON_SCREEN_ANSWERS: &str = r#"
 - QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"GitHub is open."}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"..."}}. The notch says it, the screen stays free. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
-- LENGTH: any other `done` text is written over the user's screen, so use few words. A plain question: just the answer, usually under 20 words. A how-to, comparison or research question: the answer in one sentence, then a `# ` title and every step or finding as `- ` or `1. ` lines (up to 8, a few words each), **bold** key words. Do not repeat the question, describe your steps, add background or offer more help. Say so if something failed or is unfinished."#;
+- LENGTH: any other `done` text is written on the user's screen as notes: 1 to 3 short lines, one fact each, under 9 words a line, the answer itself first. Only a how-to, comparison or research question gets more: up to 6 such lines as `- ` or `1. `. No title, no introduction, no repeating the question, no describing your steps, no offer of more help. Say so if something failed or is unfinished."#;
 
 pub fn system_prompt() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });

@@ -71,6 +71,13 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 ## Faster
 - [ ] [47. A quick brain for simple presses](tasks/47-quick-brain.md) (M)
 
+## From testing version 28
+- [x] [50. Look facts up without a browser](tasks/50-research-tool.md) (M)
+- [x] [51. Answers stay and make room](tasks/51-answers-stay-and-make-room.md) (M)
+- [x] [52. Use what is already open](tasks/52-one-window-one-tab-and-large-windows.md) (M)
+- [ ] [53. The voice never stutters](tasks/53-the-voice-never-stutters.md) (M)
+- [ ] [54. Answers look and sit like Skydive's](tasks/54-answers-like-skydive.md) (M)
+
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
 - [ ] [44. The whole experience in one go](tasks/44-the-whole-experience-in-one-go.md) (M, after 11, 15, 21, 25, 28, 32, 33)

@@ -1,5 +1,5 @@
-//! Puts every reply in one place: a question, a short answer or a result with "Undo" in a bubble, a long
-//! answer on the card at the side, and "Opened YouTube" only in the notch. An answer stays until it was
+//! Puts every reply in one place: a question or a result with "Undo" in a bubble, an answer as plain words
+//! on an empty part of the screen, and "Opened YouTube" only in the notch. An answer stays until it was
 //! read or the next one is there; a new request alone does not take it away.
 use super::*;
 use buadive_cursor::{bubble_answer, bubble_open, fits_bubble, hide_bubble, show_bubble, Bubble, Near};
@@ -81,6 +81,11 @@ pub(super) fn belongs_on_screen(live: &LiveStatus) -> bool {
 pub(super) fn update(st: &mut NotchWindowState) {
     let live = st.shared.harness.status();
     take_answer(st);
+    if buadive_cursor::answer_closed() {
+        // Whoever closes an answer does not want to hear the rest of it either.
+        buadive_voice::stop_speaking();
+        st.dismissed_output_at = live.output_updated_at;
+    }
     let epoch = st.shared.hub.cancel_epoch();
     if epoch != st.answers.epoch {
         st.answers.epoch = epoch;
@@ -145,7 +150,8 @@ pub(super) fn update(st: &mut NotchWindowState) {
         }
         with_buttons(if short { text } else { "Done." }.to_owned(), near, vec!["Undo".into()], Some(UNDO_TIME))
     } else if on && belongs_on_screen(&live) {
-        buadive_cursor::show_answer(text, near).map(|id| (id, false))
+        buadive_cursor::show_answer(text, near);
+        None
     } else {
         if had_card { buadive_cursor::clear_caption(); }
         now.leave_old(Next::Receipt);

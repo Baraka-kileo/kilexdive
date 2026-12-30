@@ -1,5 +1,8 @@
-//! Answers on the screen: one card at the side of the display the user is working on.
-use crate::panel::{active_monitor, animations_on, density_at, escape_down, left_down, pump_messages, unit_at, Panel};
+//! Answers on the screen: a few plain words on an empty part of it, beside what they are about. Where
+//! something is behind them they get a small black label. Clicks go through to the app below. Pointing at
+//! them shows an X that takes them away.
+use crate::bubble::Near;
+use crate::panel::{active_monitor, animations_on, density_at, escape_down, left_down, pump_messages, take_click, unit_at, Panel};
 use crate::placement::{block, Bounds, CELL, ScreenMap};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_text_at, inter, measure_text};
@@ -7,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
 const TITLE: &str = "BUA Dive Answer";
 const SIZE: f32 = 16.;
@@ -19,9 +22,17 @@ const MAX_LINES: usize = 18;
 const GAPS: (f32, f32) = (9., 5.);
 /// How far the words of a list are moved in.
 const INDENT: f32 = 20.;
-/// Space between the words and the edge of the card.
-const PAD: (f32, f32) = (20., 15.);
-/// Room for the shadow around the card.
+/// Space between the words and the edge of their label.
+const PAD: (f32, f32) = (13., 8.);
+const ROUND: f32 = 11.;
+/// The white dot that writes, and how far it is from the last word.
+const PEN: (f32, f32) = (5., 9.);
+/// The X in the corner: its size, and how close the pointer must be to see it.
+const CROSS: f32 = 10.;
+const CLOSE_BY: f32 = 16.;
+/// How often it looks at what is behind the words.
+const LOOK: Duration = Duration::from_millis(350);
+/// Room for the shadow around a bubble, and for the pen around a label.
 pub(crate) const SHADOW: f32 = 18.;
 /// Distance from the edge of the screen.
 const MARGIN: f32 = 28.;
@@ -35,7 +46,7 @@ const LEAVE: f32 = 0.14;
 /// How far the card rises while it appears.
 const RISE: f32 = 6.;
 /// Time between words that are still arriving, and for one word to appear.
-const PACE: f32 = 0.008;
+const PACE: f32 = 0.022;
 const WORD: f32 = 0.12;
 
 /// Where the answer is now, so that notes keep clear of it.
@@ -49,7 +60,7 @@ enum Message {
     /// An answer so far. More may follow.
     Part(String),
     /// A whole answer, and how long it stays once written out.
-    Whole(String, Duration),
+    Whole(String, Duration, Near),
     Clear,
 }
 
@@ -113,7 +124,19 @@ impl Aside {
 /// Shows an answer in a card that nothing can click by accident. Finishes an answer started with
 /// `stream_caption`. The card stays where it appeared. Esc hides it.
 pub fn show_caption(text: &str, duration: Duration) {
-    send(Message::Whole(text.to_owned(), duration));
+    send(Message::Whole(text.to_owned(), duration, Near::Mouse));
+}
+
+/// The same for an answer that may be about a thing on the screen.
+pub(crate) fn show_beside(text: &str, near: Near) {
+    send(Message::Whole(text.to_owned(), reading_time(text), near));
+}
+
+static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user took an answer away with the X since the last call.
+pub fn answer_closed() -> bool {
+    CLOSED.swap(false, Ordering::Relaxed)
 }
 
 /// Shows an answer that is still arriving. Pass all of the text so far each time.
@@ -186,12 +209,14 @@ pub(crate) struct Ink {
     starts: Vec<f32>,
     /// Pixels per unit of size.
     scale: f32,
+    /// More words may come, so the pen waits at the last one.
+    writing: bool,
 }
 
 impl Ink {
     pub(crate) fn new(scale: f32) -> Option<Self> {
         let page = Pixmap::new((WIDTH * scale).ceil() as u32 + 2, (MAX_LINES as f32 * (LINE + GAPS.0) * scale).ceil() as u32)?;
-        Some(Self { lines: Vec::new(), page, settled: 0, starts: Vec::new(), scale })
+        Some(Self { lines: Vec::new(), page, settled: 0, starts: Vec::new(), scale, writing: false })
     }
 
     fn total(&self) -> usize {
@@ -232,6 +257,20 @@ impl Ink {
 
     fn busy(&self) -> bool {
         self.settled < self.total()
+    }
+
+    /// How far the words that can be seen reach: to the right, the top of the last line, and the end of
+    /// that line.
+    fn reach(&self) -> (f32, f32, f32) {
+        let mut left = self.starts.len();
+        let (mut right, mut last) = (0f32, (0., 0.));
+        for line in &self.lines {
+            let Some(word) = line.words[..left.min(line.words.len())].last() else { break };
+            let end = word.x + word.width();
+            (right, last) = (right.max(end), (line.top, end));
+            left -= left.min(line.words.len());
+        }
+        (right, last.0, last.1)
     }
 
     /// Draws what is visible at `now` onto `to`, with the first line at `x`, `y`, down to `bottom`.
@@ -276,16 +315,16 @@ impl Ink {
             match mark {
                 Mark::Dot => {
                     let mut paint = Paint { anti_alias: true, ..Paint::default() };
-                    paint.set_color(crate::style::color(255));
+                    paint.set_color(Color::from_rgba8(WHITE.0, WHITE.1, WHITE.2, 255));
                     let at = (x + 5. * self.scale, y + (top + 11.5) * self.scale);
-                    if let Some(dot) = tiny_skia::PathBuilder::from_circle(at.0, at.1, 3.2 * self.scale * part) {
+                    if let Some(dot) = tiny_skia::PathBuilder::from_circle(at.0, at.1, 2.6 * self.scale * part) {
                         to.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
                     }
                 }
                 Mark::Number(number) => {
                     if let Some(font) = inter(true) {
                         let base = (y + (top + 17.) * self.scale) as i32;
-                        draw_text_at(to, font, number, SIZE * self.scale, x, base, crate::style::accent().light, part);
+                        draw_text_at(to, font, number, SIZE * self.scale, x, base, WHITE, part);
                     }
                 }
             }
@@ -303,21 +342,71 @@ impl Ink {
             let paint = PixmapPaint { opacity: part, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
             to.draw_pixmap(x as i32 + wx - 2, y as i32 + wy - base, one.as_ref(), &paint, Transform::from_translate(0., lift), None);
         }
+        if self.busy() || self.writing {
+            let (_, top, end) = self.reach();
+            let at = (x + (end + PEN.1) * self.scale, y + (top + LINE * 0.5) * self.scale);
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
+            paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+            if let Some(dot) = PathBuilder::from_circle(at.0, at.1, PEN.0 * self.scale) {
+                to.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
     }
 }
 
-/// The card itself, with a pink line at its side. Sizes are in units.
-fn draw_card(width: f32, height: f32, scale: f32) -> Option<Pixmap> {
-    let mut pixmap = draw_body(width, height, 16., scale)?;
-    let (x, y) = ((SHADOW + 8.) * scale, (SHADOW + 15.) * scale);
-    let line = crate::annotate::rounded_rect(x, y, 3. * scale, ((height - 30.) * scale).max(6.), 1.5 * scale)?;
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
-    paint.set_color(crate::style::color(255));
-    pixmap.fill_path(&line, &paint, FillRule::Winding, Transform::identity(), None);
+/// Room for the words, black if something is behind them and clear if not. Sizes are in units.
+fn draw_label(width: f32, height: f32, scale: f32, black: bool) -> Option<Pixmap> {
+    let full = ((width + SHADOW * 2.) * scale, (height + SHADOW * 2.) * scale);
+    let mut pixmap = Pixmap::new(full.0.ceil() as u32, full.1.ceil() as u32)?;
+    if black {
+        // One line is round at its ends.
+        let round = if height < LINE * 2. { height * 0.5 } else { ROUND };
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
+        paint.set_color(Color::from_rgba8(0, 0, 0, 255));
+        let path = crate::annotate::rounded_rect(SHADOW * scale, SHADOW * scale, width * scale, height * scale, round * scale)?;
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
     Some(pixmap)
 }
 
-/// Shadow, dark body and thin edge, for the card and for the bubble.
+/// The X that takes an answer away.
+fn draw_cross(scale: f32) -> Option<Pixmap> {
+    let (middle, far) = ((CROSS + 1.) * scale, 3.4 * scale);
+    let mut pixmap = Pixmap::new((middle * 2.).ceil() as u32, (middle * 2.).ceil() as u32)?;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    let round = PathBuilder::from_circle(middle, middle, CROSS * scale)?;
+    paint.set_color(Color::from_rgba8(38, 38, 40, 255));
+    pixmap.fill_path(&round, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color(Color::from_rgba8(255, 255, 255, 70));
+    pixmap.stroke_path(&round, &paint, &Stroke { width: scale, ..Stroke::default() }, Transform::identity(), None);
+    let mut lines = PathBuilder::new();
+    for side in [-1., 1.] {
+        lines.move_to(middle - far * side, middle - far);
+        lines.line_to(middle + far * side, middle + far);
+    }
+    paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+    let stroke = Stroke { width: 1.7 * scale, line_cap: LineCap::Round, ..Stroke::default() };
+    pixmap.stroke_path(&lines.finish()?, &paint, &stroke, Transform::identity(), None);
+    Some(pixmap)
+}
+
+/// Whether plain white words can be read there: nothing is there and it is dark.
+fn dark_and_blank(bgra: &[u8], cols: usize, rows: usize) -> bool {
+    let bright = |p: &[u8]| (u32::from(p[0]) + 6 * u32::from(p[1]) + 3 * u32::from(p[2])) / 10;
+    bgra.chunks_exact(4).all(|p| bright(p) < 120)
+        && ScreenMap::new(bgra, cols, rows).and_then(|m| m.at(0, 0, cols, rows)).is_some_and(|a| a.is_blank())
+}
+
+fn needs_label((l, t, r, b): Bounds) -> bool {
+    let (cols, rows) = ((r - l) / CELL, (b - t) / CELL);
+    if cols <= 0 || rows <= 0 {
+        return true;
+    }
+    capture_without(Some(TITLE), (l, t, r - l, b - t), cols, rows)
+        .map_or(true, |seen| !dark_and_blank(&seen, cols as usize, rows as usize))
+}
+
+/// Shadow, dark body and thin edge of a bubble with buttons.
 pub(crate) fn draw_body(width: f32, height: f32, round: f32, scale: f32) -> Option<Pixmap> {
     let full = ((width + SHADOW * 2.) * scale, (height + SHADOW * 2.) * scale);
     let mut pixmap = Pixmap::new(full.0.ceil() as u32, full.1.ceil() as u32)?;
@@ -368,7 +457,6 @@ struct Shown {
     width: f32,
     height: f32,
     since: Instant,
-    frame: Instant,
     end: Option<Instant>,
     /// When its time was last counted, and when it last came to its place.
     ticked: Instant,
@@ -378,10 +466,20 @@ struct Shown {
     /// No blank place was left for it.
     covering: bool,
     aside: Aside,
+    /// Something is behind the words, or was when it was looked at last.
+    black: bool,
+    looked: Instant,
+    /// The label changed and has to be drawn again.
+    changed: bool,
+    /// How long it could be read, and how long the pointer rested on it.
+    read: Duration,
+    rested: Duration,
 }
 
 impl Shown {
-    fn new(text: &str, stay: Option<Duration>) -> Option<Self> {
+    fn new(text: &str, stay: Option<Duration>, near: Near) -> Option<Self> {
+        // The answer before this one makes room for it.
+        *AREA.lock() = None;
         let ((left, top, right, bottom), unit, limit) = room();
         let grow = crate::style::text_scale();
         let lines = layout(text, WIDTH, limit);
@@ -389,21 +487,23 @@ impl Shown {
             return None;
         }
         // A card that is still filling up keeps its full width, so that it does not jump.
-        let width = if stay.is_some() { widest(&lines).max(90.) } else { WIDTH } + PAD.0 * 2.;
+        let width = if stay.is_some() { widest(&lines) } else { WIDTH } + PAD.0 * 2.;
         let height = height_for(&lines);
         let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2.) };
         let size = ((width * unit) as i32, (expected * unit) as i32);
-        let ((x, y), covering) = place((left, top, right, bottom), size, unit, None);
+        let ((x, y), covering) = match near {
+            Near::Thing(..) => crate::bubble::place_near(near, size),
+            Near::Mouse => place((left, top, right, bottom), size, unit, None),
+        };
         let now = Instant::now();
         let mut ink = Ink::new(density_at(x, y) * grow)?;
         ink.set(lines);
-        if stay.is_some() {
-            // A whole answer is there at once.
-            ink.start_all(-9.);
-        }
+        ink.writing = stay.is_none();
         Some(Self {
-            ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, frame: now, end: None,
+            ink, grow, stay, x, y, lowest: bottom - (MARGIN * unit) as i32, limit, unit, width, height, since: now, end: None,
             ticked: now, came: now, going: false, covering, aside: Aside::default(),
+            black: covering || needs_label((x, y, x + size.0, y + size.1)), looked: now, changed: false,
+            read: Duration::ZERO, rested: Duration::ZERO,
         })
     }
 
@@ -426,23 +526,46 @@ impl Shown {
         let (l, t, r, b) = self.rect();
         let inside = crate::input::cursor_pos().is_some_and(|(x, y)| x >= l && x < r && y >= t && y < b);
         if let Some(end) = self.end {
+            let stay = self.stay.unwrap_or_default();
+            let aloud = last && is_read_aloud();
+            self.read += passed;
+            // A pointer that was only left there does not keep it for ever.
+            let resting = inside && self.rested < stay;
+            if resting { self.rested += passed; }
+            // Whoever works on after having had time to read it is done with it.
+            if last && down && !aloud && self.read * 2 >= stay && !crate::input::is_synthetic_pointer_active() {
+                self.go();
+                return;
+            }
             let left = end.saturating_duration_since(before);
             // Once it has begun to fade, it goes.
             if left.as_secs_f32() > LEAVE {
-                self.end = Some(now + time_left(left, passed, inside, last && is_read_aloud()));
+                self.end = Some(now + time_left(left, passed, resting, aloud));
             }
         }
         if self.since.elapsed().as_secs_f32() > ENTER && self.aside.wants(inside, down, self.covering, now) {
             let ((x, y), covering) = place(active_monitor(), (r - l, b - t), self.unit, Some((l, t, r, b)));
             (self.x, self.y, self.covering, self.came) = (x, y, covering, now);
+            self.looked = now - LOOK;
         }
+        if self.looked.elapsed() >= LOOK {
+            self.looked = now;
+            let black = needs_label(self.rect());
+            self.changed |= black != self.black;
+            self.black = black;
+        }
+    }
+
+    /// It fades instead of vanishing.
+    fn go(&mut self) {
+        self.going = true;
+        let soon = Instant::now() + Duration::from_secs_f32(LEAVE);
+        self.end = Some(self.end.map_or(soon, |end| end.min(soon)));
     }
 
     fn update(&mut self, text: &str, stay: Option<Duration>) {
         self.ink.set(layout(text, self.width - PAD.0 * 2., self.limit));
-        if stay.is_some() {
-            self.ink.start_all(self.since.elapsed().as_secs_f32());
-        }
+        self.ink.writing = stay.is_none();
         (self.stay, self.end) = (stay, None);
     }
 
@@ -458,28 +581,27 @@ impl Shown {
     /// Whether another frame would look different.
     fn moving(&self) -> bool {
         self.came.elapsed().as_secs_f32() < ENTER || self.ink.busy()
-            || (self.height - height_for(&self.ink.lines)).abs() > 0.5
+            || self.changed
             || self.end.is_some_and(|end| Instant::now() + Duration::from_secs_f32(LEAVE) > end)
     }
 
     fn show(&mut self, panel: &Panel) {
         let still = !animations_on();
         let now = if still { 1e6 } else { self.since.elapsed().as_secs_f32() };
-        let passed = self.frame.elapsed().as_secs_f32().min(0.1);
-        self.frame = Instant::now();
-        let target = height_for(&self.ink.lines);
-        self.height += (target - self.height) * if still { 1. } else { 1. - (-32. * passed).exp() };
-        if (target - self.height).abs() <= 0.5 {
-            self.height = target;
-        }
         self.ink.advance(now);
         if still {
             self.ink.starts = vec![0.; self.ink.total()];
         }
         let scale = self.ink.scale;
-        let Some(mut pixmap) = draw_card(self.width, self.height, scale) else { return };
+        self.changed = false;
+        self.height = height_for(&self.ink.lines);
+        // The label is only as big as the words that are written so far.
+        let (right, low, end) = self.ink.reach();
+        let pen = if self.ink.busy() || self.ink.writing { end + PEN.1 + PEN.0 - PAD.0 * 0.4 } else { 0. };
+        let size = (right.max(pen) + PAD.0 * 2., low + LINE + PAD.1 * 2.);
+        let Some(mut pixmap) = draw_label(size.0, size.1, scale, self.black) else { return };
         let inner = (SHADOW + PAD.0, SHADOW + PAD.1);
-        self.ink.draw(&mut pixmap, inner.0 * scale, inner.1 * scale, (SHADOW + self.height - PAD.1 * 0.6) * scale, now);
+        self.ink.draw(&mut pixmap, inner.0 * scale, inner.1 * scale, pixmap.height() as f32, now);
         if !self.ink.busy() && self.end.is_none() {
             self.end = self.stay.map(|stay| Instant::now() + stay);
         }
@@ -568,25 +690,36 @@ fn place(screen: Bounds, (w, h): (i32, i32), unit: f32, not: Option<Bounds>) -> 
         return fallback;
     };
     let mut busy = crate::notes::areas();
+    // The notch is left out of the picture, so its place looks empty.
+    let (centre, half) = ((left + right) / 2, (208. * unit) as i32);
+    busy.push((centre - half, top, centre + half, top + (crate::placement::NOTCH as f32 * unit) as i32));
     busy.extend(crate::bubble::bubble_area());
     busy.extend(not);
     if let Some((x, y)) = crate::input::cursor_pos() {
         busy.push((x - 16, y - 16, x + 40, y + 40));
     }
-    let busy: Vec<Bounds> = busy.into_iter()
-        .map(|(l, t, r, b)| ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL)).collect();
+    let cells = |(l, t, r, b): Bounds| ((l - left) / CELL, (t - top) / CELL, (r - left) / CELL, (b - top) / CELL);
+    let busy: Vec<Bounds> = busy.into_iter().map(cells).collect();
+    // The right half of the window in use, at the height of its middle. Pages are read from the left.
+    let home = crate::input::foreground_window_rect().map(|(_, l, t, r, b)| cells((((l + r) / 2 + w).min(r - 1), t, r, b)));
     for area in &busy {
         block(&mut bgra, cols as usize, rows as usize, *area);
     }
     let size = ((w / CELL) as usize, (h / CELL) as usize);
     let edges = ((margin / CELL) as usize, (head / CELL) as usize);
     ScreenMap::new(&bgra, cols as usize, rows as usize)
-        .and_then(|map| spot(&map, size, edges, cols, &busy))
+        .and_then(|map| spot(&map, size, edges, cols, &busy, home))
         .map_or(fallback, |area| ((left + area.x as i32 * CELL, top + area.y as i32 * CELL), !area.is_blank()))
 }
 
-/// The place for a card on a picture of the screen. All sizes are in samples.
-fn spot(map: &ScreenMap, (w, h): (usize, usize), (margin, head): (usize, usize), cols: i32, busy: &[Bounds]) -> Option<crate::placement::Area> {
+/// The place for an answer on a picture of the screen: an empty part of the window in use or close to it,
+/// else a side of the screen. All sizes are in samples.
+fn spot(
+    map: &ScreenMap, (w, h): (usize, usize), (margin, head): (usize, usize), cols: i32, busy: &[Bounds], home: Option<Bounds>,
+) -> Option<crate::placement::Area> {
+    if let Some(area) = home.and_then(|home| map.clear(home, w, h, busy)).filter(|a| a.is_blank()) {
+        return Some(area);
+    }
     let side = map.side(w, h, margin, head);
     if side.is_some_and(|a| a.is_blank()) {
         return side;
@@ -606,6 +739,7 @@ fn continues(old: &[Line], new: &[Line]) -> bool {
 
 fn run(rx: mpsc::Receiver<Message>) {
     let Ok(panel) = Panel::new("BUADiveAnswerClass", TITLE) else { return };
+    let mut cross = Cross::default();
     let mut shown: Option<Shown> = None;
     let mut visible = false;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
@@ -619,6 +753,7 @@ fn run(rx: mpsc::Receiver<Message>) {
             Some(_) => 50,
             None => 150,
         };
+        let mut beside = Near::Mouse;
         let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => {
@@ -626,7 +761,8 @@ fn run(rx: mpsc::Receiver<Message>) {
                 let whole_words = text.rfind(char::is_whitespace).map(|end| layout_start(&text[..end]));
                 (whole_words, None)
             }
-            Ok(Message::Whole(text, stay)) => {
+            Ok(Message::Whole(text, stay, near)) => {
+                beside = near;
                 rest = pages(&text, room().2).into();
                 let first = rest.pop_front().unwrap_or_default();
                 let stay = if rest.is_empty() { stay } else { reading_time(&first) };
@@ -635,11 +771,8 @@ fn run(rx: mpsc::Receiver<Message>) {
             Ok(Message::Clear) => {
                 rest.clear();
                 dismissed = false;
-                // It fades instead of vanishing.
                 if let Some(s) = &mut shown {
-                    s.going = true;
-                    let soon = Instant::now() + Duration::from_secs_f32(LEAVE);
-                    s.end = Some(s.end.map_or(soon, |end| end.min(soon)));
+                    s.go();
                 }
                 (None, None)
             }
@@ -652,21 +785,26 @@ fn run(rx: mpsc::Receiver<Message>) {
             } else {
                 match &mut shown {
                     Some(s) if s.stay.is_none() && s.end.is_none() => s.update(&text, stay),
-                    _ => shown = Shown::new(&text, stay),
+                    _ => shown = Shown::new(&text, stay, beside),
                 }
             }
         }
         if let Some(s) = &mut shown {
             s.tick(rest.is_empty());
         }
-        let escaped = shown.is_some() && !crate::input::is_synthetic_escape_active() && escape_down();
+        let closed = cross.tick(shown.as_ref().filter(|s| !s.going));
+        if closed {
+            CLOSED.store(true, Ordering::Relaxed);
+            crate::bubble::changed();
+        }
+        let escaped = closed || shown.is_some() && !crate::input::is_synthetic_escape_active() && escape_down();
         if escaped {
             dismissed = shown.as_ref().is_some_and(|s| s.stay.is_none());
             rest.clear();
         }
         if escaped || shown.as_ref().is_some_and(|s| s.end.is_some_and(|end| Instant::now() >= end)) {
             let moved = shown.as_ref().filter(|s| s.aside.done).map(|s| (s.x, s.y, s.covering, s.aside));
-            shown = rest.pop_front().and_then(|next| Shown::new(&next, Some(reading_time(&next))));
+            shown = rest.pop_front().and_then(|next| Shown::new(&next, Some(reading_time(&next)), Near::Mouse));
             // The next part stays where the user let this one go.
             if let (Some(s), Some((x, y, covering, aside))) = (&mut shown, moved) {
                 (s.x, s.y, s.covering, s.aside) = (x, y, covering, aside);
@@ -692,6 +830,49 @@ fn run(rx: mpsc::Receiver<Message>) {
         if s.stay.is_some() && crate::sources::any() {
             crate::sources::hover(&s.items());
         }
+    }
+}
+
+/// The X at the corner of an answer. There is no window for it until the user points at one.
+#[derive(Default)]
+struct Cross {
+    panel: Option<Panel>,
+    /// Where it is on the screen.
+    at: Option<Bounds>,
+}
+
+impl Cross {
+    /// Shows it while the pointer is close to the words. True once it was pressed.
+    fn tick(&mut self, answer: Option<&Shown>) -> bool {
+        let place = answer.and_then(|s| {
+            let (l, t, r, b) = s.rect();
+            let (x, y) = crate::input::cursor_pos()?;
+            let far = (CLOSE_BY * s.unit) as i32;
+            if x < l - far || x >= r + far || y < t - far || y >= b + far {
+                return None;
+            }
+            let half = ((CROSS + 1.) * s.unit) as i32;
+            Some(((l - half, t - half, l + half, t + half), s))
+        });
+        let pressed = take_click().is_some_and(|(down, up)| self.at.is_some_and(|(l, t, r, b)| {
+            [down, up].iter().all(|(x, y)| *x >= l && *x < r && *y >= t && *y < b)
+        }));
+        let Some((at, s)) = place.filter(|_| !pressed) else {
+            if self.at.take().is_some() && let Some(panel) = &self.panel {
+                panel.set_visible(false);
+            }
+            return pressed;
+        };
+        if self.panel.is_none() {
+            self.panel = Panel::clickable("BUADiveAnswerCloseClass", "BUA Dive Close").ok();
+        }
+        if self.at != Some(at) && let Some(panel) = &self.panel && let Some(picture) = draw_cross(s.ink.scale) {
+            panel.present_scaled(at.0, at.1, &picture, s.ink.scale / s.grow, 1.);
+            panel.raise();
+            panel.set_visible(true);
+            self.at = Some(at);
+        }
+        false
     }
 }
 
@@ -838,7 +1019,7 @@ mod tests {
     const ANSWER: &str = "This page is a music channel with 19 videos.\nThe newest one is a live recording, and most of the comments thank the singers.";
 
     fn card(ink: &mut Ink, now: f32) -> Pixmap {
-        let mut pixmap = draw_card(WIDTH + PAD.0 * 2., height_for(&ink.lines), ink.scale).unwrap();
+        let mut pixmap = draw_label(WIDTH + PAD.0 * 2., height_for(&ink.lines), ink.scale, true).unwrap();
         let (x, y, bottom) = ((SHADOW + PAD.0) * ink.scale, (SHADOW + PAD.1) * ink.scale, pixmap.height() as f32);
         ink.draw(&mut pixmap, x, y, bottom, now);
         pixmap
@@ -849,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn words_appear_one_after_another_on_a_solid_card() {
+    fn words_appear_one_after_another_on_a_solid_label() {
         let mut ink = Ink::new(1.5).unwrap();
         ink.set(wrap(ANSWER, WIDTH));
         let mut last = 0;
@@ -867,8 +1048,7 @@ mod tests {
         assert!(!ink.busy());
         let pixmap = card(&mut ink, 4.);
         let middle = pixmap.pixel(pixmap.width() - (SHADOW * 1.5) as u32 - 12, pixmap.height() / 2).unwrap();
-        assert!(middle.alpha() > 240, "text sits on a solid card");
-        assert!(pixmap.pixels().iter().any(|p| p.red() > 220 && p.green() < 70), "pink line");
+        assert!(middle.alpha() > 240, "text sits on a solid label");
     }
 
     #[test]
@@ -994,7 +1174,85 @@ mod tests {
             }
         }
         let map = ScreenMap::new(&bgra, cols, rows).unwrap();
-        let area = spot(&map, (180, 200), (14, 59), cols as i32, &[]).unwrap();
+        let area = spot(&map, (180, 200), (14, 59), cols as i32, &[], None).unwrap();
         assert!(area.is_blank() && area.x >= 300 && area.x + 180 <= 560 && area.y >= 150 && area.y + 200 <= 420, "{area:?}");
+    }
+
+    #[test]
+    fn an_answer_sits_in_an_empty_part_of_the_window_in_use() {
+        let (cols, rows) = (960usize, 540usize);
+        let map = ScreenMap::new(&vec![40u8; cols * rows * 4], cols, rows).unwrap();
+        // A window at the left. An empty right half is taken, at the height of its middle.
+        let area = spot(&map, (160, 40), (14, 59), cols as i32, &[], Some((300, 0, 600, 540))).unwrap();
+        assert!((140..=600).contains(&area.x) && (area.y as i32 + 20 - 270).abs() <= 8, "{area:?}");
+        // The user's pointer is there, so it goes beside it.
+        let mouse = (140, 240, 620, 300);
+        let area = spot(&map, (160, 40), (14, 59), cols as i32, &[mouse], Some((300, 0, 600, 540))).unwrap();
+        assert!(!crate::placement::touches((area.x as i32, area.y as i32, area.x as i32 + 160, area.y as i32 + 40), mouse, 0));
+    }
+
+    #[test]
+    fn only_an_empty_dark_place_needs_no_label() {
+        let page = |shade: u8| vec![shade; 100 * 40 * 4];
+        assert!(dark_and_blank(&page(30), 100, 40) && !dark_and_blank(&page(250), 100, 40));
+        let mut text = page(30);
+        for (i, pixel) in text.chunks_exact_mut(4).enumerate() {
+            if i % 4 == 0 { pixel[..3].fill(100); }
+        }
+        assert!(!dark_and_blank(&text, 100, 40));
+    }
+
+    #[test]
+    fn the_label_fits_the_words_written_so_far() {
+        let mut ink = Ink::new(1.).unwrap();
+        ink.set(wrap("8/10, a charming place\nThe steering holds it back", WIDTH));
+        assert_eq!(ink.reach(), (0., 0., 0.));
+        ink.starts = vec![0.; 2];
+        let (right, top, end) = ink.reach();
+        assert!(right > 0. && right == end && top == 0.);
+        ink.start_all(0.);
+        let all = ink.reach();
+        assert!(all.0 == widest(&ink.lines) && all.1 >= LINE && all.2 <= all.0);
+    }
+
+    /// Pictures to look at: on a page, on an empty dark place, while it is written, and with the X.
+    #[test]
+    fn pictures_of_answers() {
+        let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") else { return };
+        let texts = [("one", "Petrol is TZS 3,608 a litre today"), ("three", "Petrol: TZS 3,608 a litre\nDiesel: TZS 3,420 a litre\nPrices since 2 December"),
+            ("steps", "Rain in four steps\n1. The sun warms water\n2. It rises as vapour\n3. It cools into clouds\n4. Heavy drops fall")];
+        for (name, text) in texts {
+            for (place, dark) in [("page", false), ("page-dark", true), ("writing", false), ("empty", true)] {
+                let scale = 2.;
+                let mut ink = Ink::new(scale).unwrap();
+                ink.set(wrap(text, WIDTH));
+                if place == "writing" { ink.starts = vec![-9.; ink.total() * 2 / 3]; } else { ink.start_all(-9.); }
+                let mut page = Pixmap::new(900, 420).unwrap();
+                page.fill(if dark { Color::from_rgba8(45, 45, 48, 255) } else { Color::from_rgba8(250, 250, 252, 255) });
+                if place != "empty" {
+                    let grey = if dark { (170, 170, 176) } else { (70, 74, 82) };
+                    for row in 0..10 {
+                        draw_text_at(&mut page, inter(false).unwrap(), "Text of the page that is behind the answer and goes on", 28., 8., 34 + row * 42, grey, 1.);
+                    }
+                }
+                let draw = |ink: &mut Ink| {
+                    let (right, low, end) = ink.reach();
+                    let pen = if ink.busy() { end + PEN.1 + PEN.0 - PAD.0 * 0.4 } else { 0. };
+                    let mut label = draw_label(right.max(pen) + PAD.0 * 2., low + LINE + PAD.1 * 2., scale, place != "empty").unwrap();
+                    let bottom = label.height() as f32;
+                    ink.draw(&mut label, (SHADOW + PAD.0) * scale, (SHADOW + PAD.1) * scale, bottom, 0.);
+                    label
+                };
+                // The first drawing settles the words, so that the pen is only there while more come.
+                let _ = draw(&mut ink);
+                let label = draw(&mut ink);
+                page.draw_pixmap(60, 40, label.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                if place == "page" {
+                    let at = 60 + ((SHADOW - CROSS - 1.) * scale) as i32;
+                    page.draw_pixmap(at, at - 20, draw_cross(scale).unwrap().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                }
+                page.save_png(std::path::Path::new(&dir).join(format!("note-{name}-{place}.png"))).unwrap();
+            }
+        }
     }
 }

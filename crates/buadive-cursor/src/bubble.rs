@@ -1,7 +1,7 @@
-//! One solid bubble with an answer or a question, beside the user's mouse or beside the thing it is about.
+//! One solid bubble with a question or an offer such as "Undo", beside the user's mouse or beside the thing it is about.
 //! It is shown whole at once, stays where it appeared and never takes the keys. Only its buttons can be
 //! clicked. While it is hidden there is no window and nothing runs. It steps aside once if it is in the way.
-use crate::caption::{draw_body, is_read_aloud, layout, time_left, widest, words, Aside, Ink, Line, LINE, SHADOW, WHITE};
+use crate::caption::{draw_body, is_read_aloud, layout, time_left, widest, Aside, Ink, Line, LINE, SHADOW, WHITE};
 use crate::panel::{animations_on, density_at, escape_down, left_down, monitor_at, pump_messages, take_click, unit_at, Panel};
 use crate::placement::{touches, Bounds, ScreenMap, CELL};
 use crate::typography::{draw_text_at, fit, inter, measure_text};
@@ -134,20 +134,22 @@ pub fn fits_bubble(text: &str) -> bool {
     !titled && layout(text, WIDTH, usize::MAX).len() <= SHORT
 }
 
-/// Long enough to read a bubble, including the time to notice it.
-pub fn bubble_time(text: &str) -> Duration {
-    Duration::from_millis((3000 + 400 * words(text)).clamp(5000, 90_000))
+/// Shows an answer beside the thing it is about, or in an empty part of the window in use.
+pub fn show_answer(text: &str, near: Near) {
+    clear_bubbles();
+    crate::caption::show_beside(text, near);
 }
 
-/// Shows an answer in a bubble if it is short, else on the card at the side. Never both.
-pub fn show_answer(text: &str, near: Near) -> Option<u64> {
-    if !fits_bubble(text) {
-        clear_bubbles();
-        crate::show_caption(text, crate::reading_time(text));
-        return None;
+/// The best place for words of this size about a thing, and whether they cover something there.
+pub(crate) fn place_near(near: Near, size: (i32, i32)) -> ((i32, i32), bool) {
+    Scene::now(near).place(size)
+}
+
+/// Tells the app that something on the screen was answered or closed.
+pub(crate) fn changed() {
+    if let Some(call) = CHANGED.get() {
+        call();
     }
-    crate::clear_caption();
-    Some(show_bubble(Bubble { text: text.to_owned(), near, buttons: Vec::new(), stay: Some(bubble_time(text)) }))
 }
 
 fn send(message: Message) -> bool {
@@ -625,9 +627,7 @@ fn closed(id: u64, answer: Option<String>) {
             state.answer = Some((id, label));
         }
     }
-    if let Some(call) = CHANGED.get() {
-        call();
-    }
+    changed();
 }
 
 fn run(rx: mpsc::Receiver<Message>) {
@@ -805,7 +805,6 @@ mod tests {
         assert!(!fits_bubble("# Today\nTwo things") && !fits_bubble("**Today**\nTwo things"));
         assert!(fits_bubble("**Yes.**") && fits_bubble("**Ana** or **Sam**"));
         assert!(!fits_bubble(&"some more words that go on ".repeat(12)));
-        assert!(bubble_time("42") >= Duration::from_secs(5) && bubble_time(&"word ".repeat(30)) > bubble_time("42"));
     }
 
     const SIZE: (i32, i32) = (300, 120);
