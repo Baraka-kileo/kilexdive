@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use buadive_core::{AppCommand, AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
@@ -11,9 +11,9 @@ use buadive_cursor::{
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_notes, show_screen_annotations,
     type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
     Note, Shape, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER, AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
-    EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
+    EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction, shell_covering,
 };
-use buadive_cursor::input::{mouse_drag_drop_tracked, draw_paced};
+use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
@@ -21,12 +21,47 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+pub(crate) use crate::games::repeat_game::{
+    game_window as cookie_window, repeat_game_requested, repeat_game_target,
+};
+
+#[derive(Debug, Clone)]
+pub struct ExecutedImageMeta {
+    #[cfg(target_os = "linux")]
+    pub(crate) progress_frame: Option<buadive_cursor::LumaFrame>,
+    pub width: u32,
+    pub height: u32,
+    pub encode_ms: u64,
+    pub encoded_bytes: u64,
+    pub is_snippet: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutedAction {
+    /// None for ordinary actions. A missed condition must invalidate the batch suffix.
+    pub watch_matched: Option<bool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) opened_fallback: bool,
     pub tool: String,
     pub summary: String,
     pub output: String,
     pub duration_ms: u64,
+    /// Offset from `execute_observed` start right before native OS dispatch began (D4.0).
+    pub dispatched_at_offset_ms: u64,
+    /// Time spent observing post-action visual/DOM settle (`cv_watch` + UIA refresh).
+    pub observation_ms: u64,
+    /// True only when real evidence confirmed an effect (DOM diff, CV change, watch hit, or direct read-only output).
+    pub observed_effect: bool,
+    pub cv_checked: bool,
+    /// Multi-frame visual transition on one window, distinct from a moving animation.
+    #[cfg(target_os = "linux")]
+    pub(crate) settled_visual_change: bool,
+    pub uia_full_snapshots: usize,
+    pub image_meta: Option<ExecutedImageMeta>,
+    /// Resolved panel bounds and target point when `tool == "scroll"` (used by D4.3 panel verification).
+    pub scroll_panel_rect: Option<buadive_uia::Rect>,
+    pub scroll_point: Option<(i32, i32)>,
     pub new_snapshot: Option<UiSnapshot>,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
@@ -36,9 +71,39 @@ pub struct ExecutedAction {
     pub still_opening: bool,
 }
 
+impl ExecutedAction {
+    /// A step that needed no look at the screen.
+    pub(crate) fn plain(tool: &str, summary: impl Into<String>, output: String, duration_ms: u64) -> Self {
+        Self {
+            watch_matched: None,
+            #[cfg(target_os = "linux")]
+            opened_fallback: false,
+            tool: tool.to_owned(),
+            summary: summary.into(),
+            output,
+            duration_ms,
+            dispatched_at_offset_ms: 0,
+            observation_ms: 0,
+            observed_effect: true,
+            cv_checked: false,
+            #[cfg(target_os = "linux")]
+            settled_visual_change: false,
+            uia_full_snapshots: 0,
+            image_meta: None,
+            scroll_panel_rect: None,
+            scroll_point: None,
+            new_snapshot: None,
+            attached_image: None,
+            aborted_by_user: false,
+            proven: false,
+            still_opening: false,
+        }
+    }
+}
+
 /// How to look at the screen after a step.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum Look {
+pub enum Look {
     No,
     /// The next step waits for its own control, so a new page only has to be in front.
     Arrived,
@@ -51,6 +116,35 @@ impl From<bool> for Look {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShotTransform {
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: i32,
+    pub orig_height: i32,
+    pub img_width: i32,
+    pub img_height: i32,
+}
+
+impl ShotTransform {
+    pub fn to_screen_point(self, ix: f64, iy: f64) -> (i32, i32) {
+        let iw = self.img_width.max(1) as f64;
+        let ih = self.img_height.max(1) as f64;
+        let x = self.orig_left + ((ix * self.orig_width as f64) / iw).round() as i32;
+        let y = self.orig_top + ((iy * self.orig_height as f64) / ih).round() as i32;
+        (x, y)
+    }
+
+    pub fn to_screen_rect(self, ix1: f64, iy1: f64, ix2: f64, iy2: f64) -> (i32, i32, i32, i32) {
+        let (x1, y1) = self.to_screen_point(ix1.min(ix2), iy1.min(iy2));
+        let (x2, y2) = self.to_screen_point(ix1.max(ix2), iy1.max(iy2));
+        (x1, y1, (x2 - x1).abs().max(16), (y2 - y1).abs().max(16))
+    }
+}
+
+#[cfg(target_os = "macos")]
+type ActionSpeech = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ToolExecutor {
     pub uia: UiaEngine,
@@ -59,6 +153,51 @@ pub struct ToolExecutor {
     pub memory: MemoryStore,
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
+    pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
+    #[cfg(target_os = "macos")]
+    action_speech: Option<ActionSpeech>,
+}
+
+/// Linux only moves the overlay for an action with an actual screen target.
+/// A tool that hasn't specified a location can update the notch instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolCue {
+    Passive,
+    Keyboard,
+    Status,
+    Spatial,
+}
+
+pub(crate) fn tool_cue(tool: &str) -> ToolCue {
+    match tool {
+        "hotkey" | "hold_key" | "escape" | "press" | "press_key" | "keypress" | "key"
+        | "type_text" => ToolCue::Keyboard,
+        "click" | "click_number" | "toggle" | "select" | "expand" | "scroll"
+        | "drag" | "drag_drop" | "draw_strokes" | "highlight" | "annotate_screen" => ToolCue::Spatial,
+        "inspect" | "read_page" | "screenshot" | "snippet" | "wait" | "watch_dom" | "list_windows"
+        | "list_apps" | "list_files" | "read_file" | "memory_search" | "memory_read"
+        | "clipboard_read" => ToolCue::Passive,
+        _ => ToolCue::Status,
+    }
+}
+
+#[test]
+fn cursor_only_tracks_spatial_actions() {
+    for tool in [
+        "screenshot", "snippet", "inspect", "read_page", "watch_dom", "wait", "read_file", "list_apps",
+        "list_windows", "memory_search", "clipboard_read",
+    ] {
+        assert_eq!(tool_cue(tool), ToolCue::Passive, "{tool}");
+    }
+    for tool in ["hotkey", "press", "hold_key", "key", "type_text", "press_key", "keypress", "escape"] {
+        assert_eq!(tool_cue(tool), ToolCue::Keyboard, "{tool}");
+    }
+    for tool in ["open_app", "open_url", "window_control", "clipboard_write", "unknown"] {
+        assert_eq!(tool_cue(tool), ToolCue::Status, "{tool}");
+    }
+    for tool in ["click", "click_number", "drag_drop", "annotate_screen", "toggle", "scroll", "highlight", "drag", "draw_strokes"] {
+        assert_eq!(tool_cue(tool), ToolCue::Spatial, "{tool}");
+    }
 }
 
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
@@ -108,6 +247,7 @@ pub(crate) fn action_label(tool: &str) -> &'static str {
         "click_number" => "Clicking number",
         "app_control" => "Changing itself",
         "inspect" => "Reading controls",
+        "read_page" => "Reading page",
         "wait" | "watch_dom" => "Watching for changes",
         "memory_save" => "Saving memory",
         "memory_search" => "Searching memory",
@@ -133,6 +273,16 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
                 .unwrap_or("")
                 .trim(),
         ),
+        "annotate_screen" | "highlight" => {
+            let item = args["items"].get(0).unwrap_or(args);
+            let label = item["label"].as_str().unwrap_or("").trim();
+            match item["type"].as_str().unwrap_or("") {
+                "line" | "polyline" | "stroke" | "freehand" => return "Drawing on screen".into(),
+                "arrow" if label.is_empty() => return "Drawing an arrow".into(),
+                "circle" | "oval" | "ellipse" if !label.is_empty() => ("Circling", label),
+                _ => ("Highlighting", label),
+            }
+        }
         "scroll" => ("Scrolling", arg("direction")),
         "hotkey" | "press" | "press_key" | "keypress" | "key" => ("Pressing", arg("keys")),
         "click" | "select" | "toggle" => (action_label(tool), arg("name")),
@@ -162,6 +312,8 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
     Ok(match command {
         AppCommand::StopListening => "Listening stops when the user finishes this sentence.",
         AppCommand::HideNotch => "Hid the notch.",
+        AppCommand::HideOutput => "Dismissed the current reply.",
+        AppCommand::StopSpeaking => "Stopped reading aloud.",
         AppCommand::ShowNotch => "The notch is visible.",
         AppCommand::OpenWindow => "Opened the Doable window.",
     })
@@ -177,12 +329,36 @@ impl ToolExecutor {
             memory: MemoryStore::new_default(),
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
+            last_shot: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            action_speech: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_action_speech(mut self, speak: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.action_speech = Some(Arc::new(speak));
+        self
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
         self.uia_signal = Some(signal);
         self
+    }
+
+    /// What the user must approve before `execute` runs this action: the label of a control that
+    /// sends, publishes, buys or deletes, or a note that the control has none.
+    pub fn approval_label(&self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>) -> Option<String> {
+        // A place in the last picture counts as the control that is there.
+        let placed = self.numbers.with_screen_position(args).ok().flatten();
+        let args = placed.as_ref().unwrap_or(args);
+        let number = args.get("number").and_then(|v| v.as_u64()).and_then(|n| self.numbers.resolve(n as usize));
+        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge)).or_else(|| {
+            // The fuzzy app search also finds a shell for "comman" or "windows term".
+            let app = args["app"].as_str().filter(|_| tool == "open_app")?;
+            let target = self.apps.launch_targets(app).into_iter().find(|t| crate::consent::is_shell_or_script_app(t))?;
+            Some(format!("launch '{target}'"))
+        })
     }
 
     pub async fn execute(
@@ -195,10 +371,36 @@ impl ToolExecutor {
         self.execute_observed(tool, args, last_snap, cfg, true, None).await
     }
 
-    pub(crate) async fn execute_observed(
+    /// `execute`, ended early when `cancel_hub` is cancelled.
+    pub async fn execute_observed(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         look: impl Into<Look>, cancel_hub: Option<SteeringHub>,
     ) -> Result<ExecutedAction> {
+        self.execute_batch_step(
+            tool, args, last_snap, cfg, look, cancel_hub,
+            false,
+            true,
+        ).await
+    }
+
+    /// `snapshot_is_current` is false when an earlier step in the same batch
+    /// acted without taking a new snapshot.
+    pub(crate) async fn execute_batch_step(
+        &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
+        look: impl Into<Look>, cancel_hub: Option<SteeringHub>,
+        frame_follows_keys: bool,
+        snapshot_is_current: bool,
+    ) -> Result<ExecutedAction> {
+        let independent = cfg.pointer_independent_mode;
+        let check_cancel = || -> Result<()> {
+            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
+            Ok(())
+        };
+        let check_pointer_fallback = || -> Result<()> {
+            ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
+            check_cancel()
+        };
+        check_cancel()?;
         let started = Instant::now();
         let look = look.into();
         let observe_after = look != Look::No;
@@ -221,13 +423,31 @@ impl ToolExecutor {
         if crate::ideas::is_one(tool) {
             return self.run_idea(tool, args, cfg, cancel_hub).await;
         }
+        let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
+        // Ends the animation before, also when it has just been switched off.
+        if cursor.is_none() && let Some(c) = &self.cursor { c.hide(); }
         let mut attached_image: Option<ChatImage> = None;
+        let mut image_meta: Option<ExecutedImageMeta> = None;
+        #[cfg(target_os = "linux")]
+        let mut opened_fallback = false;
+        #[cfg(target_os = "macos")]
+        let mut launched_app_q = None;
+        let mut confirmed_site = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
         let mut wait_until_change = false;
+        let mut change_watch = false;
         let mut dom_watch_spec: Option<DomWatchSpec> = None;
         let mut aborted_by_user = false;
+        let mut cv_checked = false;
+        let mut cv_saw_change = false;
+        #[cfg(target_os = "linux")]
+        let mut settled_visual_change = false;
+        let mut uia_full_snapshots = 0usize;
+        let mut dom_watch_hit = false;
+        let mut scroll_panel_rect: Option<buadive_uia::Rect> = None;
+        let mut scroll_point: Option<(i32, i32)> = None;
         let summary: String;
         let mut output: String;
         // Subscribe BEFORE dispatch so event-driven DOM waits wake immediately on real WinEvents!
@@ -251,7 +471,15 @@ impl ToolExecutor {
             if let Some(delay) = args.get("delay_ms").and_then(|v| v.as_u64()) {
                 let clamped = delay.min(1500);
                 if clamped > 0 {
-                    tokio::time::sleep(Duration::from_millis(clamped)).await;
+                    let pause = tokio::time::sleep(Duration::from_millis(clamped));
+                    match &cancel_hub {
+                        Some(hub) => tokio::select! {
+                            _ = hub.cancelled() => {}
+                            _ = pause => {}
+                        },
+                        None => pause.await,
+                    }
+                    check_cancel()?;
                 }
             }
         }
@@ -268,7 +496,11 @@ impl ToolExecutor {
         // temporal CV watcher can detect exact transition onset & settle immediately after.
         // Skip CV baseline when watching a semantic parsed-DOM predicate (zero false pixel wakeups!)
         // or if GPU readback is slow (>85ms, e.g. 4K OpenGL Blender).
-        let cv_baseline = if observe_after
+        let native_workspace_check = cfg!(target_os = "linux") && tool == "window_control"
+            && args.get("action").and_then(Value::as_str) == Some("workspace")
+            && (std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|s| !s.is_empty())
+                || std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()));
+        let cv_baseline = if observe_after && !native_workspace_check && !frame_follows_keys
             && !has_dom_watch_args
             && matches!(
                 tool,
@@ -287,7 +519,13 @@ impl ToolExecutor {
                     | "wait"
             ) {
             let t0 = Instant::now();
-            let frame = capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let capture = move || capture_cv_region((window != 0).then_some(window), cv_region).ok();
+            let frame = if tool == "wait" {
+                // Let the harness receive a redirect while native capture is still running.
+                tokio::task::spawn_blocking(capture).await.ok().flatten()
+            } else {
+                capture()
+            };
             if t0.elapsed() > Duration::from_millis(85) && tool != "wait" {
                 None
             } else {
@@ -296,7 +534,6 @@ impl ToolExecutor {
         } else {
             None
         };
-        let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
             let go_on = match (cursor, target) {
                 (Some(c), Some((x, y))) => c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple),
@@ -336,6 +573,16 @@ impl ToolExecutor {
                 _ => {}
             }
         }
+        // Record exact monotonic offset right before the native tool operation runs (D4.0).
+        #[cfg(target_os = "linux")]
+        check_cancel()?;
+        let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
+        #[cfg(target_os = "macos")]
+        if let Some(speak) = &self.action_speech
+            && matches!(tool, "open_app" | "open_url" | "open_path" | "switch_tab" | "focus_window" | "window_control")
+        {
+            speak(&action_caption(tool, args));
+        }
         let place = place_of(tool, args);
         let windows_before = match tool {
             "open_url" | "open_app" => self.uia.list_windows().await.unwrap_or_default(),
@@ -373,7 +620,7 @@ impl ToolExecutor {
                         fields.remove("new_tab");
                     }
                     match reusable_tab_query_for_url(url, &args) {
-                        Some(site_key) => self.try_activate_existing_tab(&site_key, Some(url)).await,
+                        Some(site_key) => self.try_activate_existing_tab(&site_key, Some(url), cancel_hub.as_ref()).await,
                         None => None,
                     }
                 } else {
@@ -383,6 +630,7 @@ impl ToolExecutor {
                     && self.open_in_own_tab(url, &words, last_snap).await?;
                 opened_new_page = reusable && same_page.is_none() && reused_tab.is_none();
 
+                check_cancel()?;
                 if let Some(title) = same_page {
                     summary = format!("Switched to {}", short_label(&title, 22));
                     output = format!("Already open: \"{}\" is in front", short_label(&title, 40));
@@ -461,11 +709,10 @@ impl ToolExecutor {
                     return Err(anyhow!("switch_tab requires 'target' (or 'query')"));
                 }
                 let target_low = raw_target.to_ascii_lowercase();
-                if is_self_target_query(&target_low) {
-                    return Err(anyhow!(
-                        "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
-                    ));
-                }
+                let is_generic_browser = matches!(
+                    target_low.as_str(),
+                    "browser" | "my browser" | "the browser" | "web browser"
+                );
                 let fallback_url = args
                     .get("fallback_url")
                     .or_else(|| args.get("url"))
@@ -479,10 +726,33 @@ impl ToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                // 1. First check ALL open browser windows for an already-open matching tab!
-                if let Some((win, tab)) = self
-                    .try_activate_existing_tab(raw_target, fallback_url)
-                    .await
+                // OPEN labels can identify a window without enumerating browser tabs.
+                let labeled = if target_low.ends_with(')') && target_low.contains(" (") {
+                    let wins = self.uia.list_windows().await.unwrap_or_default();
+                    unique_open_label(&wins, &target_low)
+                } else {
+                    None
+                };
+                // Profile pages often omit the site name from the tab title. Confirm the
+                // document again before preserving a deep page instead of opening the root.
+                if let (Some(prev), Some(root)) = (last_snap, fallback_url)
+                    && matches_active_site(prev, &target_low, root)
+                    && foreground_window_rect().is_some_and(|w| w.0 == prev.window.hwnd)
+                {
+                    uia_full_snapshots += 1;
+                    confirmed_site = self.uia.snapshot_foreground(VIEW_NODES).await.ok().filter(|s| {
+                        s.window.hwnd == prev.window.hwnd && matches_active_site(s, &target_low, root)
+                            && foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd)
+                    });
+                }
+                if let Some(site) = &confirmed_site {
+                    summary = format!("Already on {}", short_label(raw_target, 22));
+                    output = format!("Already on requested site in {}. Use the current page.", site.window.title);
+                    need_dom_refresh = true;
+                } else if labeled.is_none() && !is_generic_browser
+                    && let Some((win, tab)) = self
+                        .try_activate_existing_tab(raw_target, fallback_url, cancel_hub.as_ref())
+                        .await
                 {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
@@ -492,13 +762,20 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                     settle_ms = 65;
                 } else {
-                    // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
-                    let wins = self.uia.list_windows().await.unwrap_or_default();
-                    let matched_win = wins.iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&target_low)
-                                || w.process_name.to_ascii_lowercase().contains(&target_low))
-                    });
+                    // 2. Check open non-self desktop windows (e.g. Dia/Chrome for "browser",
+                    //    Paint, Blender, File Explorer, T3 Code — including projects named BUADive!).
+                    let wins = match labeled {
+                        Some(win) => vec![win],
+                        None => self.uia.list_windows().await.unwrap_or_default(),
+                    };
+                    let matched_win = if is_generic_browser {
+                        best_browser_window(wins.clone())
+                    } else {
+                        wins.iter()
+                            .find(|w| !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low))
+                            .cloned()
+                    };
+                    check_cancel()?;
                     if let Some(win) = matched_win {
                         manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
                         self.memory
@@ -507,8 +784,14 @@ impl ToolExecutor {
                         output = format!("Focused already-open window \"{}\"", win.title);
                         need_dom_refresh = true;
                         settle_ms = 45;
+                    } else if is_self_target_query(&target_low) {
+                        return Err(anyhow!(
+                            "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
+                        ));
                     } else if let Some(url) = fallback_url {
                         let link = crate::links::check(url)?;
+                        #[cfg(target_os = "linux")]
+                        { opened_fallback = true; }
                         // 3. No open tab/window found -> open fallback URL cleanly and wait for
                         // the browser to take foreground so subsequent Ctrl+V/hotkeys never hit the old app!
                         let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
@@ -581,7 +864,8 @@ impl ToolExecutor {
             }
 
             "open_app" => {
-                let app = args.get("app").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let raw_app = args.get("app").and_then(|v| v.as_str()).unwrap_or("");
+                let app = raw_app.trim();
                 let extra_args = args.get("args").and_then(|v| v.as_str());
                 if app.is_empty() {
                     return Err(anyhow!("open_app requires 'app'"));
@@ -594,13 +878,39 @@ impl ToolExecutor {
                 }
                 let (key, names) = self.app_key(app);
                 let words = crate::opening::words();
+                #[cfg(target_os = "macos")]
+                let request = self.apps.macos_open_app(raw_app)?;
+                #[cfg(target_os = "macos")]
+                let running = |wins: &[WindowInfo]| {
+                    let _ = &key;
+                    request.reuse_names().as_ref()
+                        .and_then(|q| wins.iter().filter(|w| mac_app_matches(w, q)).next_back().cloned())
+                };
+                #[cfg(target_os = "linux")]
+                let window_keys = app_window_keys(app, &self.apps);
+                #[cfg(not(target_os = "macos"))]
+                let running = |wins: &[WindowInfo]| {
+                    let found = running_window(wins, &key);
+                    #[cfg(target_os = "linux")]
+                    let found = found.or_else(|| {
+                        wins.iter()
+                            .filter(|w| is_reuse_window_app(&window_keys) && !buadive_uia::is_self_window(w) && window_matches_app(w, &window_keys))
+                            .next_back()
+                            .cloned()
+                    });
+                    found
+                };
                 let mut existing = match extra_args {
-                    None if !crate::opening::asks_new_window(&words, &names) => running_window(&windows_before, &key),
+                    None if !crate::opening::asks_new_window(&words, &names) => running(&windows_before),
                     _ => None,
                 };
                 // Side by side with itself takes a second window.
                 if place.is_some() && existing.as_ref().is_some_and(|w| crate::opening::is_placed(w.hwnd)) {
                     existing = None;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    launched_app_q = if existing.is_some() { request.reuse_names() } else { request.names() };
                 }
                 if let Some(existing) = existing && self.bring_forward(existing.hwnd).await {
                     app_window = Some(existing.hwnd);
@@ -611,7 +921,19 @@ impl ToolExecutor {
                     }
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
-                    output = self.apps.launch_app(app, extra_args)?;
+                    #[cfg(target_os = "macos")]
+                    let launch = request.launch(extra_args);
+                    #[cfg(not(target_os = "macos"))]
+                    let launch = self.apps.launch_app(app, extra_args);
+                    #[cfg(windows)]
+                    let launch = if extra_args.is_none() && !app.contains([':', '/', '\\']) {
+                        launch.context("If the requested app is not already open, press hotkey(win), verify Start is focused, type only the app name, inspect results and click the matching installed app. Never run a command or select an uncertain match.")
+                    } else {
+                        launch
+                    };
+                    output = launch?;
+                    #[cfg(target_os = "macos")]
+                    let observe_after = observe_after && launched_app_q.is_some();
                     if observe_after {
                         // A window that gets a place is waited for below.
                         let wait_budget_ms = if place.is_some() { 0 } else if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
@@ -626,7 +948,7 @@ impl ToolExecutor {
                             if let Ok(wins) = self.uia.list_windows().await {
                                 // "File Explorer" calls its window "Home", so a new window counts as well.
                                 if let Some(launched) = new_window(&windows_before, &wins).cloned()
-                                    .or_else(|| running_window(&wins, &key)) {
+                                    .or_else(|| running(&wins)) {
                                     app_window = Some(launched.hwnd);
                                     let _ = manage_window_hwnd(launched.hwnd, WindowAction::Focus);
                                     tokio::time::sleep(Duration::from_millis(settle_after_ms)).await;
@@ -642,17 +964,10 @@ impl ToolExecutor {
 
             "list_apps" => {
                 let query = args.get("query").and_then(|v| v.as_str());
-                let list = self.apps.search(query, 24);
-                summary = format!("Listed {} installed apps", list.len());
-                if list.is_empty() {
-                    output = "No matching installed apps found.".into();
-                } else {
-                    output = list
-                        .into_iter()
-                        .map(|a| format!("- {} ({})", a.name, a.source))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                }
+                let (list, total) = self.apps.search_with_total(query, 24);
+                let (list_summary, list_output) = format_list_apps_result(&list, total);
+                summary = list_summary;
+                output = list_output;
             }
 
             "open_path" => {
@@ -736,6 +1051,40 @@ impl ToolExecutor {
                     .join("\n");
             }
 
+            #[cfg(target_os = "linux")]
+            "window_control"
+                if !matches!(
+                    args.get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("focus")
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "focus" | "minimize" | "maximize" | "restore" | "close"
+                ) =>
+            {
+                anyhow::ensure!(
+                    buadive_cursor::confirm_dialog_hwnd() == 0,
+                    "Confirmation pending"
+                );
+                if let Some(keys) = buadive_uia::desktop_action(args)? {
+                    send_hotkey(&keys)?;
+                }
+                summary = format!("Desktop {}", args["action"].as_str().unwrap_or_default());
+                need_dom_refresh = true;
+                if native_workspace_check {
+                    let compositor = if std::env::var_os("NIRI_SOCKET").is_some_and(|s| !s.is_empty()) {
+                        "Niri"
+                    } else {
+                        "Hyprland"
+                    };
+                    output = format!("{compositor} confirmed workspace {} is active.", args["workspace"]);
+                    settle_ms = 0;
+                } else {
+                    output = format!("{summary} requested. Verify the new desktop state.");
+                    settle_ms = 180;
+                }
+            }
+
             "window_control" | "focus_window" => {
                 let action_str = args
                     .get("action")
@@ -751,11 +1100,6 @@ impl ToolExecutor {
                     action_str.to_ascii_lowercase().as_str(),
                     "minimize" | "close"
                 );
-                if is_self_target_query(&title_q) && !is_minimize_or_close {
-                    return Err(anyhow!(
-                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
-                    ));
-                }
                 let is_generic_browser = matches!(
                     title_q.as_str(),
                     "browser" | "my browser" | "the browser" | "web browser"
@@ -771,14 +1115,20 @@ impl ToolExecutor {
                             .filter(|w| w.hwnd != 0)
                     })
                 } else if is_generic_browser {
-                    wins.into_iter().find(|w| is_web_browser_process(&w.process_name))
+                    best_browser_window(wins)
                 } else {
+                    // Always search real non-self windows first (e.g. T3 Code / VS Code / GitHub
+                    // tabs whose title contains "BUADive-Computer") before rejecting self queries!
                     wins.into_iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&title_q)
-                                || w.process_name.to_ascii_lowercase().contains(&title_q))
+                        !buadive_uia::is_self_window(w) && window_matches_query(w, &title_q)
                     })
                 };
+
+                if target_opt.is_none() && is_self_target_query(&title_q) && !is_minimize_or_close {
+                    return Err(anyhow!(
+                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
+                    ));
+                }
 
                 if target_opt.is_none() && is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
                     summary = "Opening default browser".into();
@@ -797,11 +1147,53 @@ impl ToolExecutor {
                         "right" => WindowAction::Right,
                         _ => WindowAction::Focus,
                     };
-                    cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
-                        action_label(tool), false)?;
+                    // Guard against accidentally closing an entire multi-tab browser window on an
+                    // ambiguous ASR typo (e.g. "close main" misheard from "close paint" matching
+                    // Dia's "Main: ..." title!). Require an explicit browser name when >1 tab is open.
+                    if matches!(action, WindowAction::Close)
+                        && buadive_uia::is_browser_process(&target.process_name)
+                        && !title_q.is_empty()
+                    {
+                        let proc_stem = target
+                            .process_name
+                            .trim_end_matches(".exe")
+                            .to_ascii_lowercase();
+                        let explicit_browser = is_generic_browser
+                            || [
+                                "dia", "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
+                                "arc", "browser", "window",
+                            ]
+                            .iter()
+                            .any(|b| title_q.contains(b))
+                            || (!proc_stem.is_empty() && title_q.contains(&proc_stem));
+                        if !explicit_browser {
+                            let tab_count = self
+                                .uia
+                                .list_browser_tabs(target.hwnd)
+                                .await
+                                .map(|t| t.len())
+                                .unwrap_or(0);
+                            if tab_count > 1 {
+                                return Err(anyhow!(
+                                    "Blocked closing multi-tab browser '{}' ({tab_count} open tabs) on ambiguous query '{}'. Name the browser explicitly or close a specific tab/app instead.",
+                                    target.title,
+                                    title_q
+                                ));
+                            }
+                        }
+                    }
                     manage_window_hwnd(target.hwnd, action)?;
                     if matches!(action, WindowAction::Left | WindowAction::Right | WindowAction::Restore) {
                         crate::opening::placed(target.hwnd);
+                    }
+                    if is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while foreground_window_rect().map(|w| w.0) != Some(target.hwnd) {
+                            if Instant::now() >= deadline || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                return Err(anyhow!("Browser focus was not confirmed"));
+                            }
+                            tokio::time::sleep(Duration::from_millis(12)).await;
+                        }
                     }
                     summary = format!("{} \"{}\"", action_str, short_label(&target.title, 20));
                     output = format!("Window action '{}' applied to \"{}\"", action_str, target.title);
@@ -813,14 +1205,28 @@ impl ToolExecutor {
             "click" => {
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
+                let visual = args
+                    .get("visual")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
                 let right = args.get("right").and_then(|v| v.as_bool()).unwrap_or(false);
-                let explicit_xy = match (
+                let mut explicit_xy = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
                 ) {
                     (Some(x), Some(y)) => Some((x.try_into()?, y.try_into()?)),
-                    _ => None,
+                    _ => match (
+                        args.get("ix").and_then(|v| v.as_f64()),
+                        args.get("iy").and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(ix), Some(iy)) => {
+                            let shot = *self.last_shot.lock();
+                            shot.map(|tr| tr.to_screen_point(ix, iy))
+                        }
+                        _ => None,
+                    },
                 };
 
                 // A position read from a small picture is often a few pixels off and hits the button beside
@@ -846,6 +1252,7 @@ impl ToolExecutor {
                         }
                     }
                 }
+                let looked_up: Option<UiNode>;
                 let mut matched_node: Option<&UiNode> = seen_near
                     .as_ref()
                     .or_else(|| last_snap.and_then(|s| s.find_node(id, name)));
@@ -861,10 +1268,80 @@ impl ToolExecutor {
                         matched_node = last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
                     }
                 }
-                let explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
+                // A named control past the snapshot's node cap is still in the live tree:
+                // asking UIA takes milliseconds, visual grounding takes seconds.
+                looked_up = match name.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(label) if matched_node.is_none() && explicit_xy.is_none() && window != 0 => {
+                        let roles = ["btn", "link", "tab", "menu", "item", "chk", "rad", "combo"];
+                        self.uia
+                            .query_controls(window, roles.map(String::from).to_vec(), Some(label.into()), 24)
+                            .await
+                            .ok()
+                            .and_then(|found| only_exact_match(found, label))
+                    }
+                    _ => None,
+                };
+                matched_node = matched_node.or(looked_up.as_ref());
+                // Dive-Vision 2-Stage Foveated Local Hands: when `visual` is requested (or a `name`
+                // isn't in UIA) and local `Dive-Vision-0.8B` has vision ready, ground via 480p
+                // coarse + 1:1 native 448x448 crop zoom locally with zero cloud screenshot upload!
+                // A name missing from a full UIA tree is not on screen, so grounding it guesses
+                // a spot: seconds spent and the wrong control clicked. Pixels only when asked,
+                // or where the tree says little (canvas and sparse windows).
+                let pixels_needed = visual.is_some()
+                    || last_snap.is_none_or(|s| s.is_sparse || crate::harness::is_canvas_app_snap(s));
+                if matched_node.is_none()
+                    && explicit_xy.is_none()
+                    && pixels_needed
+                    && cfg.local_reflex_enabled
+                    && buadive_providers::discover_dive_vision().has_vision()
+                {
+                    if let Some(vis_desc) = visual.or(name) {
+                        if let Some((pt, _ms, _zoomed)) =
+                            ground_visual_foveated(vis_desc, visual_area(args, last_snap)).await
+                        {
+                            explicit_xy = Some(pt);
+                            if let Some(snap) = last_snap {
+                                matched_node = visual_control_at(&snap.nodes, pt)?;
+                            }
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                if independent && matched_node.is_none() && !right && !double
+                    && id.is_none() && name.is_none() && args.get("number").is_none()
+                {
+                    if let (Some(snap), Some((x, y))) = (last_snap, explicit_xy) {
+                        // Only resolve within the observed window. verify_target below
+                        // must still confirm the control before any UIA action.
+                        matched_node = independent_target(&snap.nodes, x, y)?;
+                    }
+                }
+                // Resolve the agent cursor against live accessibility bounds. A virtual
+                // mouse device on the user's Wayland seat would move their pointer.
+                #[cfg(target_os = "linux")]
+                let hits;
+                #[cfg(target_os = "linux")]
+                if independent && matched_node.is_none() && !right && !double {
+                    if let Some((x, y)) = explicit_xy {
+                        anyhow::ensure!(window != 0, "No target window for independent click");
+                        let point = buadive_uia::Rect { left: x, top: y, right: x, bottom: y };
+                        hits = self.uia.query_region(window, point, 64).await?;
+                        matched_node = independent_target(&hits, x, y)?;
+                        if matched_node.is_none() {
+                            anyhow::ensure!(id.is_none() && name.is_none() && args.get("number").is_none(),
+                                "Stale named target. Refresh controls before clicking.");
+                            anyhow::ensure!(!last_snap.is_some_and(|s| s.nodes.iter().any(|n|
+                                n.rect.contains_point(x,y) && (n.is_protected || (!n.is_enabled && n.is_interactive())))),
+                                "Protected or disabled target");
+                        }
+                    }
+                }
                 let target_label = matched_node
                     .map(|n| if !n.name.is_empty() { n.name.clone() } else { n.id.clone() })
                     .or_else(|| name.map(|s| s.to_string()))
+                    .or_else(|| visual.map(|s| s.to_string()))
                     .or_else(|| id.map(|s| s.to_string()))
                     .unwrap_or_else(|| {
                         explicit_xy
@@ -898,16 +1375,21 @@ impl ToolExecutor {
                             Ok(buadive_uia::TargetVerification::ProtectedField { name }) => {
                                 return Err(anyhow!("Blocked: '{name}' is a protected password field"));
                             }
+                            Ok(buadive_uia::TargetVerification::NotCached) | Err(_) if independent => {
+                                return Err(anyhow!("Stale accessibility target. Refresh controls before clicking."));
+                            }
                             Ok(buadive_uia::TargetVerification::NotCached) | Err(_) => node.center(),
                         };
                         Some(middle_in_view(center, node.rect, last_snap.map(|s| s.window.rect)))
                     }
                     None => None,
                 };
-                let coords = live_center.or(explicit_xy);
+                let coords = live_center
+                    .filter(|_| matched_node.is_some_and(|n| !n.rect.is_empty()))
+                    .or(explicit_xy);
                 if let Some((cx, cy)) = coords {
                     if cfg.animate_cursor {
-                        if let Some(ref animator) = self.cursor {
+                        if let Some(animator) = cursor {
                             let glide_ms = if observe_after {
                                 cfg.cursor_glide_ms
                             } else {
@@ -931,9 +1413,16 @@ impl ToolExecutor {
                     // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
                     // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
                     // that report S_OK without firing React onClick — use hardware mouse_click!
+                    #[cfg(target_os = "linux")]
+                    check_cancel()?;
+                    let is_explorer_file_item = last_snap.is_some_and(|s| {
+                        s.window.process_name.eq_ignore_ascii_case("explorer.exe")
+                            && matches!(node.role.as_str(), "item" | "edit" | "group")
+                    });
                     let prefer_hw_click = double
                         || right
-                        || last_snap.is_some_and(|s| {
+                        || (!independent && is_explorer_file_item)
+                        || !independent && last_snap.is_some_and(|s| {
                             is_chromium_or_browser(&s.window.process_name)
                                 && !matches!(
                                     node.role.as_str(),
@@ -955,7 +1444,16 @@ impl ToolExecutor {
                         // whenever invoke only fell back to `LegacyIAccessible`!
                         let is_chromium = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                        match self.uia.invoke(&node.id).await {
+                        let activation = if independent && node.role == "edit" {
+                            self.uia.focus(&node.id).await
+                        } else if independent && node.actions.contains(&buadive_uia::UiAction::Select)
+                            && !node.actions.contains(&buadive_uia::UiAction::Invoke)
+                        {
+                            self.uia.select(&node.id).await
+                        } else {
+                            self.uia.invoke(&node.id).await
+                        };
+                        match activation {
                             Ok(res)
                                 if res.used_pattern
                                     && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
@@ -964,24 +1462,64 @@ impl ToolExecutor {
                             }
                             _ => {
                                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "click fallback")?;
-                                let (cx, cy) = live_center;
+                                let (cx, cy) = element_click_point(window, node.rect, live_center, &node.name)?;
                                 mouse_click(window, cx, cy, false, false)?;
                                 output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
                     } else {
                         ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "pointer click")?;
-                        let (cx, cy) = live_center;
+                        let (cx, cy) = element_click_point(window, node.rect, live_center, &node.name)?;
                         mouse_click(window, cx, cy, right, double)?;
                         output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
-                    ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
-                    mouse_click(window, cx, cy, right, double)?;
-                    output = format!("Sent click to ({},{})", cx, cy);
+                    #[cfg(target_os = "linux")]
+                    let touch = independent && !right && !double;
+                    #[cfg(not(target_os = "linux"))]
+                    let touch = false;
+                    if touch {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let target = &last_snap.ok_or_else(|| anyhow!("No window for independent tap"))?.window;
+                            buadive_cursor::input::independent_tap(target, cx, cy, || check_cancel().is_err())
+                                .await.map_err(|e| anyhow!("No accessible control. Independent tap unavailable ({e}). Do not repeat blind clicks or search the page for a control."))?;
+                        }
+                        output = format!("Sent independent touch at ({cx},{cy}). Verify the result visually.");
+                    } else {
+                        // Safety guard (multi-monitor sign-drop protection): block raw `(x, y)`
+                        // coordinate clicks that fall far outside the active window bounds (e.g.
+                        // dropping a minus sign `y=+1085` when active window is on an upper monitor
+                        // at `y=-2171..-61`, which would otherwise click the desktop and select files!),
+                        // while allowing verified macOS system HUD overlays (e.g. Cmd+Shift+5 bar,
+                        // Control Center, Menu Bar Extras, Notification Center, Spotlight).
+                        // A point inside the window that the taskbar covers was meant for the window.
+                        if last_snap.is_some_and(|s| s.window.rect.contains_point(cx, cy))
+                            && shell_covering(window, cx, cy).is_some()
+                        {
+                            return Err(anyhow!("({cx},{cy}) is under the taskbar; scroll the target into view first"));
+                        }
+                        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+                            if is_off_window_click(win, cx, cy) {
+                                #[cfg(target_os = "macos")]
+                                let hits_system_hud = buadive_uia::is_system_hud_at(cx, cy);
+                                #[cfg(not(target_os = "macos"))]
+                                let hits_system_hud = false;
+                                if should_block_off_window_click(win, cx, cy, hits_system_hud) {
+                                    return Err(anyhow!(
+                                        "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
+                                        win.left, win.top, win.right, win.bottom
+                                    ));
+                                }
+                            }
+                        }
+                        ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "coordinate click")?;
+                        mouse_click(window, cx, cy, right, double)?;
+                        output = format!("Sent click to ({},{})", cx, cy);
+                    }
                 } else {
                     return Err(anyhow!(
-                        "click target not found (id={:?}, name={:?}); check latest UIA IDs or pass (x,y)",
+                        "click target not found (id={:?}, name={:?}); check latest UIA IDs, or use {{\"visual\":\"...\"}} for something only drawn on screen",
                         id,
                         name
                     ));
@@ -1000,6 +1538,13 @@ impl ToolExecutor {
                 summary = format!("Typing \"{}\"", short_label(text, 18));
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
 
+
+                if let Some(node) = matched_node.filter(|n| n.role == "edit" && n.name.to_lowercase().contains("comment")) {
+                    if !matches!(self.uia.verify_target(&node.id,&node.role,&node.name,node.rect).await,
+                        Ok(buadive_uia::TargetVerification::Matched { center }) if center == node.center()) {
+                        return Err(anyhow!("Comment editor moved or expired. Refresh the thread before typing."));
+                    }
+                }
                 let mut value_set = false;
                 if let Some(node) = matched_node {
                     if node.is_protected {
@@ -1024,19 +1569,51 @@ impl ToolExecutor {
                         }
                     }
                     if !aborted_by_user {
-                        if clear && node.role == "edit" && !press_enter {
+                        // NEVER use UIA `ValuePattern::SetValue` on Chromium/Electron/browser editors
+                        // (WhatsApp Web Lexical, Slack, Discord, Docs, Gmail) — Chromium returns S_OK
+                        // without firing React/Lexical input events, leaving the box visually blank!
+                        let is_browser_editor = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
+                        if clear && node.role == "edit" && !press_enter && !is_browser_editor {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                             if value_set { crate::undo::typed(window, node, node.value.as_deref(), text); }
                         }
                         if !value_set {
+                            let fg_hwnd = foreground_window_rect().map(|(fg, ..)| fg);
+                            let preserve_caret = should_preserve_caret_without_click(
+                                clear,
+                                node.has_focus,
+                                window,
+                                fg_hwnd,
+                            );
                             if window != 0 {
                                 let _ = focus_window_by_hwnd(window);
                             }
-                            let _ = self.uia.focus(&node.id).await;
-                            // Also dispatch an independent (zero-physical-mouse) click so Chromium/WhatsApp
-                            // Lexical contenteditable boxes activate their caret cleanly!
-                            let _ = mouse_click(window, cx, cy, false, false);
-                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            if !preserve_caret {
+                                let focused = self.uia.focus(&node.id).await;
+                                #[cfg(target_os = "linux")]
+                                check_cancel()?;
+                                if independent {
+                                    anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
+                                } else {
+                                    match element_click_point(window, node.rect, (cx, cy), &node.name) {
+                                        Ok((x, y)) => {
+                                            let _ = mouse_click(window, x, y, false, false);
+                                        }
+                                        // Focused through UIA, so the typing still reaches the field.
+                                        Err(_) if focused.is_ok_and(|f| f.used_pattern) => {}
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                if should_move_caret_to_end(
+                                    clear,
+                                    preserve_caret,
+                                    node.value.as_deref(),
+                                ) {
+                                    let _ = send_hotkey(MOVE_TO_END);
+                                }
+                            }
                         }
                     }
                 } else if id.is_some() || name.is_some() {
@@ -1045,7 +1622,6 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    cue(focus(), "Typing", false)?;
                 }
 
                 if aborted_by_user {
@@ -1056,10 +1632,14 @@ impl ToolExecutor {
                         return Err(anyhow!("the cursor is in \"{}\", so this would be sent to someone. Nothing was typed. Give the box by id or name, and use open_url for a web address",
                             before.as_ref().map(|b| short_label(b.name.trim(), 40)).unwrap_or_default()));
                     }
+                    #[cfg(target_os = "linux")]
+                    check_cancel()?;
                     if clear && !value_set {
                         send_hotkey(SELECT_ALL)?;
                         if text.is_empty() { send_hotkey("backspace")?; }
                     }
+                    #[cfg(target_os = "linux")]
+                    check_cancel()?;
                     if !value_set && !text.is_empty() && !paste_long_text(text).await? {
                         type_unicode_text(text)?;
                     }
@@ -1078,6 +1658,8 @@ impl ToolExecutor {
                         }
                     }
                     if press_enter {
+                        #[cfg(target_os = "linux")]
+                        check_cancel()?;
                         send_hotkey("enter")?;
                     }
                     proven = landed == Some(true) && !press_enter;
@@ -1105,9 +1687,15 @@ impl ToolExecutor {
                 let node = last_snap
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("toggle target not found"))?;
+                let wanted = args["expect_checked"].as_bool();
+                let current = node.state.as_deref().and_then(crate::verify::checked_value);
+                let already_set = wanted.is_some() && wanted == current;
+                if wanted.is_some() && current.is_none() {
+                    return Err(anyhow!("Cannot verify current toggle state. Refresh before changing it."));
+                }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
-                if cfg.animate_cursor {
-                    if let Some(ref animator) = self.cursor {
+                if !already_set && cfg.animate_cursor {
+                    if let Some(animator) = cursor.filter(|_| !node.rect.is_empty()) {
                         let (cx, cy) = node.center();
                         if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true)
                             || land(Some(edges(&node.rect))).is_err()
@@ -1119,16 +1707,24 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    match self.uia.toggle(&node.id).await {
-                        Ok(res) if res.used_pattern => output = res.message,
-                        _ => {
-                            let (cx, cy) = node.center();
-                            mouse_click(window, cx, cy, false, false)?;
-                            output = format!("Clicked to toggle \"{}\"", node.name);
+                    if already_set {
+                        output = format!("{} is already in the requested state", node.name);
+                    } else {
+                        match self.uia.toggle(&node.id).await {
+                            Ok(res) if res.used_pattern => output = res.message,
+                            // A failed readback may follow a successful dispatch.
+                            // A fallback click could undo the change.
+                            Err(err) => return Err(err),
+                            Ok(_) => {
+                                let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
+                                check_pointer_fallback()?;
+                                mouse_click(window, cx, cy, false, false)?;
+                                output = format!("Clicked to toggle \"{}\"", node.name);
+                            }
                         }
                     }
                 }
-                need_dom_refresh = !aborted_by_user;
+                need_dom_refresh = !aborted_by_user && !already_set;
                 settle_ms = 24;
             }
 
@@ -1139,12 +1735,13 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
-                cue(Some(node.center()), &summary, true)?;
+                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 land(Some(edges(&node.rect)))?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
+                        check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to select \"{}\"", node.name);
                     }
@@ -1161,12 +1758,13 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
-                cue(Some(node.center()), &summary, true)?;
+                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
                 land(Some(edges(&node.rect)))?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
-                        let (cx, cy) = node.center();
+                        let (cx, cy) = element_click_point(window, node.rect, node.center(), &node.name)?;
+                        check_pointer_fallback()?;
                         mouse_click(window, cx, cy, false, false)?;
                         output = format!("Clicked to toggle expand \"{}\"", node.name);
                     }
@@ -1207,10 +1805,20 @@ impl ToolExecutor {
                     let place = hover_xy.or_else(focus).or_else(|| last_snap.map(|s| s.window.rect.center()));
                     if let Some((x, y)) = place { c.carry_to(x, y); }
                 }
-                if window != 0 {
+                if frame_follows_keys {
+                    // Never steal focus to continue a rapid sequence after a
+                    // switch. Revalidate each key against the live foreground.
+                    let live = self.uia.foreground_window_info().await?;
+                    anyhow::ensure!(window != 0 && live.hwnd == window
+                        && !cfg.is_app_excluded(&live.process_name, &live.title)
+                        && !buadive_uia::is_self_window(&live),
+                        "Active window changed before keyboard input");
+                    check_cancel()?;
+                }
+                if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
-                if let Some((hx, hy)) = hover_xy {
+                if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
                     send_hotkey(keys)?;
@@ -1230,7 +1838,9 @@ impl ToolExecutor {
                 }
                 output = format!("Sent hotkey '{}'", keys);
                 need_dom_refresh = true;
-                settle_ms = 24;
+                // Preserve the key-down/up interval and the final accessibility
+                // refresh. The requested frame replaces the additional CV poll.
+                settle_ms = if frame_follows_keys { 0 } else { 24 };
             }
 
             "scroll" => {
@@ -1238,7 +1848,8 @@ impl ToolExecutor {
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
-                let amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(6) as i32;
+                let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                let amount = normalize_scroll_ticks(raw_amount);
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
                 let explicit_xy = args
@@ -1246,48 +1857,75 @@ impl ToolExecutor {
                     .and_then(|v| v.as_i64())
                     .zip(args.get("y").and_then(|v| v.as_i64()))
                     .map(|(x, y)| (x as i32, y as i32));
+                let require_panel = args
+                    .get("require_panel")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 summary = format!("Scrolling {}", dir);
                 if let Some(snap) = last_snap {
-                    let (point, target_kind) =
-                        resolve_scroll_target_point(snap, id, name, explicit_xy)?;
-                    cue(Some(point), &summary, false)?;
+                    let (point, target_kind, panel_rect) = resolve_scroll_target_detailed(
+                        snap,
+                        id,
+                        name,
+                        explicit_xy,
+                        require_panel,
+                        None,
+                    )?;
+                    scroll_panel_rect = Some(panel_rect);
+                    scroll_point = Some(point);
+                    // An inferred viewport center is not a visible target.
+                    cue((explicit_xy.is_some() || id.is_some() || name.is_some()).then_some(point), &summary, false)?;
                     // Chromium/Electron UIA ScrollPattern frequently reports success without moving
                     // web scrollers (e.g. LinkedIn/YouTube/Dia). Use hardware SendInput wheel at target
                     // directly for browser/Electron hosts, and UIA ScrollPattern for native Win32 lists.
-                    let use_hw_wheel = id.is_none()
-                        || explicit_xy.is_some()
-                        || is_chromium_or_browser(&snap.window.process_name);
-                    if !use_hw_wheel {
-                        if let Some(elem_id) = id {
-                            match self.uia.scroll(elem_id, dir).await {
-                                Ok(res) if res.used_pattern => output = res.message,
-                                _ => {
-                                    mouse_scroll(window, point, dir, amount)?;
-                                    output = format!(
-                                        "Sent scroll {} x{} at ({},{}) [{}]",
-                                        dir, amount, point.0, point.1, target_kind
-                                    );
+                    let accessible = if independent {
+                        id.or_else(|| snap.find_node(None, name).map(|n| n.id.as_str()))
+                            .or_else(|| {
+                                if explicit_xy.is_none() && !require_panel {
+                                    snap.nodes
+                                        .iter()
+                                        .filter(|n| {
+                                            n.is_enabled
+                                                && n.actions.contains(&buadive_uia::UiAction::Scroll)
+                                                && n.rect.contains_point(point.0, point.1)
+                                        })
+                                        .min_by_key(|n| n.rect.area())
+                                        .map(|n| n.id.as_str())
+                                } else {
+                                    None
                                 }
-                            }
-                        } else {
-                            mouse_scroll(window, point, dir, amount)?;
-                            output = format!(
-                                "Sent scroll {} x{} at ({},{}) [{}]",
-                                dir, amount, point.0, point.1, target_kind
-                            );
-                        }
+                            })
                     } else {
+                        id.filter(|_| explicit_xy.is_none() && !is_chromium_or_browser(&snap.window.process_name))
+                    };
+                    let scrolled = if let Some(elem_id) = accessible {
+                        self.uia.scroll(elem_id, dir).await.ok().filter(|res| res.used_pattern)
+                    } else { None };
+                    if let Some(res) = scrolled {
+                        output = res.message;
+                    } else if cfg!(target_os = "linux") && independent && id.is_none() && name.is_none()
+                        && explicit_xy.is_none() && !require_panel && snap.window.is_foreground
+                        && matches!(dir, "up" | "down")
+                    {
+                        // Only unscoped page navigation can safely use keyboard scrolling.
+                        #[cfg(target_os = "linux")]
+                        check_cancel()?;
+                        send_hotkey(if dir == "down" { "pagedown" } else { "pageup" })?;
+                        output = format!("Sent page {dir} to the active window");
+                    } else {
+                        check_pointer_fallback()?;
                         mouse_scroll(window, point, dir, amount)?;
-                        output = format!(
-                            "Sent scroll {} x{} at ({},{}) [{}]",
-                            dir, amount, point.0, point.1, target_kind
-                        );
+                        output = format!("Sent scroll {} x{} at ({},{}) [{}]",
+                            dir, amount, point.0, point.1, target_kind);
                     }
+                } else if require_panel {
+                    return Err(anyhow!("panel_unresolved: missing foreground tree"));
                 } else if id.is_none() && name.is_none() {
                     let (fg_hwnd, l, t, r, b) = foreground_window_rect()
                         .ok_or_else(|| anyhow!("Scroll requires an active foreground window"))?;
                     let center = explicit_xy.unwrap_or(((l + r) / 2, (t + b) / 2));
-                    cue(Some(center), &summary, false)?;
+                    cue(None, &summary, false)?;
+                    ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
                     mouse_scroll(fg_hwnd, center, dir, amount)?;
                     output = format!("Sent scroll {} x{} at ({},{})", dir, amount, center.0, center.1);
                 } else {
@@ -1400,20 +2038,63 @@ impl ToolExecutor {
 
             "drag_drop" => {
                 ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, "drag_drop")?;
-                let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
-                let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
-                let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
-                let (fx, fy) = if let Some(n) = from_node {
-                    n.center()
-                } else {
-                    let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
-                        anyhow!("drag_drop requires from_id/from_name or from_x/from_y")
-                    })? as i32;
-                    (x, y)
-                };
+                // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
+                let mut src_points: Vec<(i32, i32)> = Vec::new();
+                let mut src_labels: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("from_ids").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(id) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(Some(id), None)) {
+                                src_points.push(n.center());
+                                src_labels.push(short_label(&n.name, 14));
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_names").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(nm) = v.as_str() {
+                            if let Some(n) = last_snap.and_then(|s| s.find_node(None, Some(nm))) {
+                                let pt = n.center();
+                                if !src_points.contains(&pt) {
+                                    src_points.push(pt);
+                                    src_labels.push(short_label(&n.name, 14));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(arr) = args.get("from_points").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(pair) = v.as_array() {
+                            if let (Some(x), Some(y)) = (
+                                pair.first().and_then(|n| n.as_i64()),
+                                pair.get(1).and_then(|n| n.as_i64()),
+                            ) {
+                                src_points.push((x as i32, y as i32));
+                            }
+                        }
+                    }
+                }
+                if src_points.is_empty() {
+                    let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
+                    let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
+                    let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
+                    let (fx, fy) = if let Some(n) = from_node {
+                        src_labels.push(short_label(&n.name, 16));
+                        n.center()
+                    } else {
+                        let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                            anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
+                        })? as i32;
+                        (x, y)
+                    };
+                    src_points.push((fx, fy));
+                }
+                let (fx, fy) = src_points[0];
 
                 let to_window_q = args
                     .get("to_window")
@@ -1424,32 +2105,44 @@ impl ToolExecutor {
                 let (dst_hwnd, default_dst_xy) = if let Some(ref q) = to_window_q {
                     let wins = self.uia.list_windows().await?;
                     let is_generic_browser = matches!(q.as_str(), "browser" | "my browser" | "web browser");
-                    let target_win = wins
+                    let other_win = wins
                         .iter()
                         .find(|w| {
                             w.hwnd != window
                                 && (if is_generic_browser {
                                     is_chromium_or_browser(&w.process_name)
                                 } else {
-                                    w.title.to_ascii_lowercase().contains(q)
-                                        || w.process_name.to_ascii_lowercase().contains(q)
+                                    window_matches_query(w, q)
                                 })
                         })
-                        .cloned()
-                        .ok_or_else(|| {
-                            let open_list: Vec<String> = wins
-                                .iter()
-                                .filter(|w| w.hwnd != window && !w.title.is_empty())
-                                .take(6)
-                                .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
-                                .collect();
-                            anyhow!(
-                                "no destination window matching '{}' (open windows: {})",
-                                q,
-                                open_list.join(", ")
-                            )
-                        })?;
-                    (Some(target_win.hwnd), Some(target_win.rect.center()))
+                        .cloned();
+                    if let Some(target_win) = other_win {
+                        (Some(target_win.hwnd), Some(target_win.rect.center()))
+                    } else if wins.iter().any(|w| {
+                        w.hwnd == window
+                            && (if is_generic_browser {
+                                is_chromium_or_browser(&w.process_name)
+                            } else {
+                                window_matches_query(w, q)
+                            })
+                    }) {
+                        // Model passed `to_window` naming the CURRENT active window (same-window
+                        // drag, e.g. dragging files into a folder inside the same File Explorer
+                        // window) — treat cleanly as same-window drag!
+                        (None, None)
+                    } else {
+                        let open_list: Vec<String> = wins
+                            .iter()
+                            .filter(|w| w.hwnd != window && !w.title.is_empty())
+                            .take(6)
+                            .map(|w| format!("\"{}\"", short_label(&w.title, 28)))
+                            .collect();
+                        return Err(anyhow!(
+                            "no destination window matching '{}' (open windows: {})",
+                            q,
+                            open_list.join(", ")
+                        ));
+                    }
                 } else {
                     (None, None)
                 };
@@ -1472,9 +2165,14 @@ impl ToolExecutor {
                     ));
                 };
 
-                let src_label = from_node
-                    .map(|n| short_label(&n.name, 16))
-                    .unwrap_or_else(|| format!("({fx},{fy})"));
+                let src_label = if src_points.len() > 1 {
+                    format!("{} items", src_points.len())
+                } else {
+                    src_labels
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| format!("({fx},{fy})"))
+                };
                 let dst_label = to_window_q
                     .as_deref()
                     .map(|q| short_label(q, 16))
@@ -1483,11 +2181,19 @@ impl ToolExecutor {
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
                 land(None)?;
-                mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
-                output = format!(
-                    "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
-                    src_label, fx, fy, dst_label, tx, ty
-                );
+                if src_points.len() > 1 {
+                    mouse_multi_drag_drop_tracked(window, &src_points, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Multi-selected {} item(s) and dragged them directly onto {} at ({},{}) without copy/paste.",
+                        src_points.len(), dst_label, tx, ty
+                    );
+                } else {
+                    mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
+                    output = format!(
+                        "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
+                        src_label, fx, fy, dst_label, tx, ty
+                    );
+                }
                 need_dom_refresh = true;
                 settle_ms = 60;
             }
@@ -1610,7 +2316,7 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
-                    if let Some((hx, hy)) = hover_xy {
+                    if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
                         send_hotkey(PASTE)?;
@@ -1652,6 +2358,7 @@ impl ToolExecutor {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
+                let crop_bool = args.get("crop").and_then(|v| v.as_bool()).unwrap_or(false);
                 let target_window = args
                     .get("window")
                     .and_then(|v| v.as_str())
@@ -1662,24 +2369,22 @@ impl ToolExecutor {
                 let mut focused_snap: Option<UiSnapshot> = None;
                 if let Some(win_q) = target_window {
                     let q_low = win_q.to_ascii_lowercase();
-                    if !is_self_target_query(&q_low) {
-                        let mut switched = false;
-                        if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(w) = wins.into_iter().find(|w| {
-                                !buadive_uia::is_self_window(w)
-                                    && (w.title.to_ascii_lowercase().contains(&q_low)
-                                        || w.process_name.to_ascii_lowercase().contains(&q_low))
-                            }) {
-                                let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
-                                switched = true;
-                            }
+                    let mut switched = false;
+                    if let Ok(wins) = self.uia.list_windows().await {
+                        if let Some(w) = wins.into_iter().find(|w| {
+                            !buadive_uia::is_self_window(w) && window_matches_query(w, &q_low)
+                        }) {
+                            check_cancel()?;
+                            let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
+                            switched = true;
                         }
-                        if !switched {
-                            let _ = self.try_activate_existing_tab(win_q, None).await;
-                        }
-                        tokio::time::sleep(Duration::from_millis(160)).await;
-                        focused_snap = self.uia.snapshot_foreground(50).await.ok();
                     }
+                    if !switched && !is_self_target_query(&q_low) {
+                        let _ = self.try_activate_existing_tab(win_q, None, cancel_hub.as_ref()).await;
+                    }
+                    check_cancel()?;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    focused_snap = self.uia.snapshot_foreground(50).await.ok();
                 }
                 let active_snap = focused_snap.as_ref().or(last_snap);
                 if let Some(snap) = active_snap {
@@ -1700,13 +2405,14 @@ impl ToolExecutor {
                 }
                 let scope = if let Some(reg) = parse_region_scope(args, active_snap) {
                     reg
-                } else if matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
+                } else if crop_bool || matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
                     smart_content_crop_scope(active_snap).unwrap_or(ScreenshotScope::Window)
                 } else {
                     ScreenshotScope::Window
                 };
 
                 let region = matches!(scope, ScreenshotScope::Region { .. });
+                let cap_t0 = Instant::now();
                 let res = capture_snippet_sized(
                     resolution,
                     scope,
@@ -1714,6 +2420,7 @@ impl ToolExecutor {
                     save_path,
                     max_width,
                 )?;
+                let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let shot = res.screenshot;
                 if attach {
                     self.numbers.set_picture(&shot);
@@ -1731,6 +2438,14 @@ impl ToolExecutor {
                 if let Some(p) = res.saved_path {
                     extra.push(format!("Saved PNG to {p}."));
                 }
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
                     "Snippet captured ({}, {}x{}, {} bytes). Screen origin=({},{}), region={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for draw_strokes: x = {} + ix*{}/{}, y = {} + iy*{}/{}. {}",
                     shot.resolution,
@@ -1753,6 +2468,16 @@ impl ToolExecutor {
                     frame((shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height));
                 }
                 if attach {
+                    let b64_len = shot.base64_data.len() as u64;
+                    image_meta = Some(ExecutedImageMeta {
+                        #[cfg(target_os = "linux")]
+                        progress_frame: shot.progress_frame,
+                        width: shot.img_width,
+                        height: shot.img_height,
+                        encode_ms: cap_ms,
+                        encoded_bytes: b64_len,
+                        is_snippet: true,
+                    });
                     attached_image = Some(ChatImage {
                         mime_type: shot.mime_type,
                         base64_data: shot.base64_data,
@@ -1793,7 +2518,163 @@ impl ToolExecutor {
                 let duration_ms = args.get("duration_ms").and_then(|v| v.as_u64()).filter(|ms| *ms > 0)
                     .unwrap_or(if stay { 20_000 } else { 9000 }).min(20_000);
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
-                let items = parse_annotation_args(args, last_snap)?;
+                let shot_tr = *self.last_shot.lock();
+                // If `name` was requested and isn't in the capped 82-node `last_snap` (e.g. GitHub
+                // right-sidebar "Releases"), do one fast <35ms deep live UIA lookup first!
+                let mut enriched_snap: Option<UiSnapshot> = None;
+                let direct_name = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(nm) = direct_name {
+                    let missing = last_snap.is_none_or(|s| s.find_node(None, Some(nm)).is_none());
+                    if missing && window != 0 {
+                        if let Ok(found) = self
+                            .uia
+                            .query_controls(
+                                window,
+                                vec![
+                                    "link".into(),
+                                    "btn".into(),
+                                    "text".into(),
+                                    "group".into(),
+                                    "item".into(),
+                                    "tab".into(),
+                                ],
+                                Some(nm.to_string()),
+                                12,
+                            )
+                            .await
+                        {
+                            if !found.is_empty() {
+                                let mut s = last_snap.cloned().unwrap_or_default();
+                                for n in found {
+                                    if !n.rect.is_empty() {
+                                        s.nodes.push(n);
+                                    }
+                                }
+                                enriched_snap = Some(s);
+                            }
+                        }
+                    }
+                }
+                let snap_for_parse = enriched_snap.as_ref().or(last_snap);
+                let visual_target = args
+                    .get("visual")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut items = match parse_annotation_args(args, snap_for_parse, shot_tr) {
+                    Ok(parsed) => parsed,
+                    Err(parse_err) => {
+                        if cfg.local_reflex_enabled
+                            && buadive_providers::discover_dive_vision().has_vision()
+                        {
+                            if let Some(vis_desc) = visual_target.or(direct_name) {
+                                if let Some(((gx, gy), _ms, _zoomed)) =
+                                    ground_visual_foveated(vis_desc, visual_area(args, snap_for_parse)).await
+                                {
+                                    let top_color = args
+                                        .get("color")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string())
+                                        .or_else(|| Some("cyan".to_string()));
+                                    let lbl = args
+                                        .get("label")
+                                        .or_else(|| args.get("text"))
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| vis_desc.to_string());
+                                    vec![AnnotationItem::Box {
+                                        x: gx - 56,
+                                        y: gy - 20,
+                                        width: 112,
+                                        height: 40,
+                                        color: top_color,
+                                        label: Some(lbl),
+                                        fill_alpha: args
+                                            .get("fill_alpha")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|v| v as u8),
+                                    }]
+                                } else {
+                                    return Err(parse_err);
+                                }
+                            } else {
+                                return Err(parse_err);
+                            }
+                        } else {
+                            return Err(parse_err);
+                        }
+                    }
+                };
+
+                // Precision UIA snap: when a visual highlight box carries a short UI label (like
+                // "Releases" or "Releases (6)") that was past the 82-node snapshot cap, query live
+                // UIA and snap the box to the exact real element rect if found nearby (<600px) so
+                // LLM mental-math or 480p-grid offsets drop to 0 pixels!
+                let used_explicit_uia = args.get("id").is_some() || direct_name.is_some();
+                if !used_explicit_uia && window != 0 && items.len() == 1 {
+                    if let AnnotationItem::Box {
+                        ref mut x,
+                        ref mut y,
+                        ref mut width,
+                        ref mut height,
+                        ref label,
+                        ..
+                    } = items[0]
+                    {
+                        if let Some(kw) = label.as_deref().and_then(extract_annotation_uia_keyword) {
+                            if let Ok(found) = self
+                                .uia
+                                .query_controls(
+                                    window,
+                                    vec![
+                                        "link".into(),
+                                        "btn".into(),
+                                        "text".into(),
+                                        "group".into(),
+                                        "item".into(),
+                                        "tab".into(),
+                                    ],
+                                    Some(kw.clone()),
+                                    12,
+                                )
+                                .await
+                            {
+                                let box_cx = *x + *width / 2;
+                                let box_cy = *y + *height / 2;
+                                let kw_low = kw.to_ascii_lowercase();
+                                // Prefer a matching control whose center is closest to the visual box
+                                // (within 600px so we never jump to an unrelated link in a far header!).
+                                if let Some(best) = found
+                                    .into_iter()
+                                    .filter(|n| {
+                                        !n.rect.is_empty()
+                                            && n.rect.width() >= 12
+                                            && n.rect.height() >= 10
+                                            && n.name.to_ascii_lowercase().contains(&kw_low)
+                                    })
+                                    .filter_map(|n| {
+                                        let (nx, ny) = n.center();
+                                        let dist = ((nx - box_cx) as f64).hypot((ny - box_cy) as f64);
+                                        (dist <= 600.0).then_some((dist, n))
+                                    })
+                                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                                    .map(|(_, n)| n)
+                                {
+                                    let pad = 8;
+                                    *x = best.rect.left - pad;
+                                    *y = best.rect.top - pad;
+                                    *width = (best.rect.width() + pad * 2).max(28);
+                                    *height = (best.rect.height() + pad * 2).max(24);
+                                }
+                            }
+                        }
+                    }
+                }
                 let anchor = items.first().and_then(|item| match item {
                     AnnotationItem::Box { x, y, width, height, .. } => Some((x + width, y + height)),
                     AnnotationItem::Label { x, y, .. } => Some((*x, y + 32)),
@@ -1811,7 +2692,9 @@ impl ToolExecutor {
                     AnnotationItem::Arrow { to_x, to_y, .. } => Some((to_x - 12, to_y - 12, to_x + 12, to_y + 12)),
                     _ => None,
                 }));
-                let count = show_screen_annotations(items, duration_ms, append)?;
+                let count = buadive_cursor::annotate::show_with_pointer(
+                    items, duration_ms, append, cursor, cfg.cursor_glide_ms,
+                )?;
                 summary = format!("Highlighted {} item(s) on screen", count);
                 output = format!("Drew {count} click-through annotation(s) on screen (auto-fades in {}s).", (duration_ms + 500) / 1000);
             }
@@ -1838,7 +2721,10 @@ impl ToolExecutor {
                     None => {
                         clear_screen_annotations()?;
                         self.numbers.clear();
-                        buadive_cursor::clear_caption();
+                        // Only the user takes an answer away. The AI tidying its drawings must not.
+                        if args.get("answer").and_then(|v| v.as_bool()) == Some(true) {
+                            buadive_cursor::clear_caption();
+                        }
                     }
                 }
                 summary = "Cleared screen annotations".into();
@@ -1848,7 +2734,7 @@ impl ToolExecutor {
             "show_numbers" => {
                 let snap = match last_snap {
                     Some(s) => s.clone(),
-                    None => self.uia.snapshot_foreground(90).await?,
+                    None => self.uia.snapshot_foreground(VIEW_NODES).await?,
                 };
                 if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
                     return Err(anyhow!(
@@ -1951,6 +2837,7 @@ impl ToolExecutor {
                             "click_number",
                         )?;
                         let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
+                        let (cx, cy) = element_click_point(target_hwnd, expected_rect, (cx, cy), &cand.name)?;
                         mouse_click(target_hwnd, cx, cy, false, false)?;
                         output = format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy);
                     }
@@ -1978,21 +2865,35 @@ impl ToolExecutor {
                 } else {
                     500
                 };
-                let max_ms = if has_watch || wait_until_change {
+                let asked_ms = args
+                    .get("ms")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
+                    .unwrap_or(default_ms);
+                // A long wait with no condition means "until something happens". Watch the
+                // screen's text for that, instead of sleeping or asking the model to poll.
+                // Canvas apps and windows with next to no UIA tree keep the pixel watcher.
+                change_watch = !has_watch
+                    && observe_after
+                    && cv_region.is_none()
+                    && (wait_until_change || asked_ms >= CHANGE_WATCH_MIN_MS)
+                    && last_snap.is_some_and(|s| !s.is_sparse && !crate::harness::is_canvas_app_snap(s));
+                // A game or video moves on without any text changing: look again soon.
+                let moving_picture = last_snap.is_some_and(|s| crate::harness::media_region(s).is_some());
+                let max_ms = if moving_picture && !has_watch {
+                    3_000
+                } else if has_watch || wait_until_change || change_watch {
                     30_000
                 } else {
                     4_000
                 };
-                let ms = args
-                    .get("ms")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
-                    .unwrap_or(default_ms)
-                    .clamp(16, max_ms);
+                let ms = asked_ms.clamp(16, max_ms);
                 summary = if let Some(ref spec) = dom_watch_spec {
                     format!("Watching DOM: {}", short_label(&spec.describe(), 24))
                 } else if wait_until_change {
                     "Watching for next reply/update".into()
+                } else if change_watch {
+                    "Watching the screen for a change".into()
                 } else {
                     "Waiting for state settle".into()
                 };
@@ -2046,11 +2947,39 @@ impl ToolExecutor {
                 settle_ms = 0;
             }
 
+            "read_page" => {
+                let find = args.get("find").and_then(Value::as_str).map(str::trim).filter(|q| !q.is_empty());
+                let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(4000).clamp(500, 12_000);
+                let snap = match last_snap {
+                    Some(s) => s.clone(),
+                    None => self.uia.snapshot_foreground(VIEW_NODES).await?,
+                };
+                if cfg.is_app_excluded(&snap.window.process_name, &snap.window.title) {
+                    return Err(anyhow!("Blocked: '{}' is in privacy excluded_apps", snap.window.process_name));
+                }
+                let text = self.uia.read_page(snap.window.hwnd, 40_000).await?;
+                summary = match find {
+                    Some(query) => format!("Searching the page for \"{}\"", query.chars().take(40).collect::<String>()),
+                    None => "Reading the page".into(),
+                };
+                output = page_excerpt(&text, find, max_chars as usize);
+                settle_ms = 0;
+            }
+
             "screenshot" => {
+                // A plain screenshot of a game or video page shows the picture itself.
+                let mut media = None;
+                if args.get("scope").is_none() {
+                    if let Some(snap) = last_snap {
+                        if self.uia.foreground_window_info().await.is_ok_and(|w| w.hwnd == snap.window.hwnd) {
+                            media = crate::harness::media_region(snap);
+                        }
+                    }
+                }
                 let res_str = args
                     .get("resolution")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("240p");
+                    .unwrap_or(if media.is_some() { "480p" } else { "240p" });
                 let scope_str = args
                     .get("scope")
                     .and_then(|v| v.as_str())
@@ -2081,8 +3010,12 @@ impl ToolExecutor {
                         ));
                     }
                 }
-                let scope = if let Some(reg) = parse_region_scope(args, last_snap) {
+                let explicit = parse_region_scope(args, last_snap);
+                let media = media.filter(|_| explicit.is_none());
+                let scope = if let Some(reg) = explicit {
                     reg
+                } else if let Some(r) = media {
+                    ScreenshotScope::Region { left: r.left, top: r.top, width: r.width(), height: r.height() }
                 } else if scope_str.eq_ignore_ascii_case("screen") {
                     ScreenshotScope::Screen
                 } else {
@@ -2102,6 +3035,7 @@ impl ToolExecutor {
                     Vec::new()
                 };
 
+                let cap_t0 = Instant::now();
                 let (shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
                     let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
                     let mut notes = Vec::new();
@@ -2152,6 +3086,14 @@ impl ToolExecutor {
                     scope_str,
                     (shot.size_bytes + 512) / 1024
                 );
+                *self.last_shot.lock() = Some(ShotTransform {
+                    orig_left: shot.orig_left,
+                    orig_top: shot.orig_top,
+                    orig_width: shot.orig_width as i32,
+                    orig_height: shot.orig_height as i32,
+                    img_width: shot.img_width as i32,
+                    img_height: shot.img_height as i32,
+                });
                 output = format!(
                     "Screenshot captured ({}, {}x{}, {} bytes). Screen origin=({},{}), original size={}x{}. To click or scroll something seen only here, give its place in this picture as \"px\":[ix,iy]. Only for draw_strokes: x = {} + ix*{}/{}, y = {} + iy*{}/{}.{}{}",
                     shot.resolution,
@@ -2174,6 +3116,20 @@ impl ToolExecutor {
                 if region {
                     frame((shot.orig_left, shot.orig_top, shot.orig_width, shot.orig_height));
                 }
+                if media.is_some() {
+                    output.push_str(" This is the page's picture area only; pass \"scope\":\"window\" for the whole window.");
+                }
+                let cap_ms = cap_t0.elapsed().as_millis() as u64;
+                let b64_len = shot.base64_data.len() as u64;
+                image_meta = Some(ExecutedImageMeta {
+                    #[cfg(target_os = "linux")]
+                    progress_frame: shot.progress_frame,
+                    width: shot.img_width,
+                    height: shot.img_height,
+                    encode_ms: cap_ms,
+                    encoded_bytes: b64_len,
+                    is_snippet: false,
+                });
                 attached_image = Some(ChatImage {
                     mime_type: shot.mime_type,
                     base64_data: shot.base64_data,
@@ -2259,14 +3215,39 @@ impl ToolExecutor {
         if look == Look::Arrived && place.is_none() && matches!(tool, "open_url" | "open_app") {
             self.enlarge(tool, args, window, app_window, last_snap, cfg).await;
         }
+        let obs_t0 = Instant::now();
+        // `until_change` gates the rest of a batch like a named condition does.
+        let had_dom_watch_spec = dom_watch_spec.is_some() || (change_watch && wait_until_change);
         let quick = if look == Look::Arrived && place.is_none() && matches!(tool, "open_url" | "open_app") {
-            self.uia.snapshot_foreground(90).await.ok().filter(|now| has_arrived(tool, args, last_snap, now))
+            self.uia.snapshot_foreground(VIEW_NODES).await.ok().filter(|now| has_arrived(tool, args, last_snap, now))
         } else {
             None
         };
         let still_opening = quick.is_some();
-        let new_snapshot = if still_opening {
+        let new_snapshot = if confirmed_site.is_some() {
+            confirmed_site
+        } else if still_opening {
             quick
+        } else if change_watch {
+            let watched = self
+                .watch_screen_change(
+                    last_snap,
+                    snapshot_is_current,
+                    Duration::from_millis(refresh_budget),
+                    cancel_hub.as_ref(),
+                    uia_rev_rx.as_mut(),
+                )
+                .await;
+            uia_full_snapshots += watched.snapshots;
+            let elapsed_ms = started.elapsed().as_millis();
+            output = match &watched.changes {
+                _ if watched.cancelled => format!("Watch cancelled after {elapsed_ms}ms."),
+                Some(changes) => format!("[SCREEN CHANGED after {elapsed_ms}ms]\n{changes}"),
+                None => format!("No change to the text or values on screen for {elapsed_ms}ms (running numbers aside)."),
+            };
+            aborted_by_user |= watched.cancelled;
+            dom_watch_hit = watched.changes.is_some();
+            watched.latest
         } else if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
@@ -2274,16 +3255,34 @@ impl ToolExecutor {
             let deadline = Instant::now() + Duration::from_millis(refresh_budget.max(100));
             let mut latest: Option<UiSnapshot> = None;
             let mut triggered_msg: Option<String> = None;
+            let mut recheck = None;
+            let mut missing_once = false;
             loop {
                 if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                     aborted_by_user = true;
                     break;
                 }
-                if let Ok(snap) = self.uia.snapshot_foreground(90).await {
-                    if let Some(hit) = eval_dom_watch_predicate(&spec, &snap, last_snap) {
-                        triggered_msg = Some(hit);
+                uia_full_snapshots += 1;
+                if let Ok(snap) = self.uia.snapshot_foreground(WATCH_NODES).await {
+                    if last_snap.is_some_and(|prior| prior.window.hwnd != snap.window.hwnd) {
+                        recheck = Some("Window changed. Resolve the original target again.");
+                        break;
+                    }
+                    let hit = eval_dom_watch_predicate(&spec, &snap, last_snap);
+                    // Pages drop elements for a frame while they redraw.
+                    if hit.is_some() && (!spec.reports_absence(&snap) || missing_once) {
+                        triggered_msg = hit;
+                        dom_watch_hit = true;
                         latest = Some(snap);
                         break;
+                    }
+                    missing_once = hit.is_some();
+                    if let Some(expected) = &spec.wait_for_exact {
+                        if latest.as_ref().or(last_snap).is_some_and(|old| new_status_candidate(expected, old, &snap)) {
+                            recheck = Some("New text contains the expected status but no unique exact match. Verify the row and meaning before acting.");
+                            latest = Some(snap);
+                            break;
+                        }
                     }
                     latest = Some(snap);
                 }
@@ -2291,40 +3290,17 @@ impl ToolExecutor {
                 if now >= deadline {
                     break;
                 }
-                let sleep_dur = Duration::from_millis(60).min(deadline - now);
-                if let Some(ref hub) = cancel_hub {
-                    if let Some(ref mut rev_rx) = uia_rev_rx {
-                        tokio::select! {
-                            biased;
-                            _ = hub.cancelled() => {
-                                aborted_by_user = true;
-                                break;
-                            }
-                            _ = rev_rx.changed() => {}
-                            _ = tokio::time::sleep(sleep_dur) => {}
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = hub.cancelled() => {
-                                aborted_by_user = true;
-                                break;
-                            }
-                            _ = tokio::time::sleep(sleep_dur) => {}
-                        }
-                    }
-                } else if let Some(ref mut rev_rx) = uia_rev_rx {
-                    tokio::select! {
-                        _ = rev_rx.changed() => {}
-                        _ = tokio::time::sleep(sleep_dur) => {}
-                    }
-                } else {
-                    tokio::time::sleep(sleep_dur).await;
+                let pause = Duration::from_millis(60).min(deadline - now);
+                if !next_poll(cancel_hub.as_ref(), uia_rev_rx.as_mut(), pause).await {
+                    aborted_by_user = true;
+                    break;
                 }
             }
             let elapsed_ms = started.elapsed().as_millis();
             if aborted_by_user {
                 output = format!("DOM watch cancelled after {elapsed_ms}ms.");
+            } else if let Some(reason) = recheck {
+                output = format!("[WATCH RECHECK after {elapsed_ms}ms] {reason}");
             } else if let Some(hit) = triggered_msg {
                 output = format!("[DOM TRIGGERED in {elapsed_ms}ms]: {hit}");
             } else {
@@ -2341,11 +3317,13 @@ impl ToolExecutor {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (750, 380, 24),
                     "window_control" | "focus_window" => (180, 140, 20),
+                    "drag" | "draw_strokes" if cfg.realtime_mode => (45, 75, 16),
                     "drag" | "draw_strokes" => (60, 100, 18),
                     "wait" if wait_until_change => (refresh_budget, 240, 50),
                     // What was going to move has mostly begun by now. A long wait was asked for.
                     "wait" if refresh_budget < 2000 => (refresh_budget.clamp(220, 450), refresh_budget, 36),
                     "wait" => (refresh_budget.clamp(220, 1000), refresh_budget, 36),
+                    _ if cfg.realtime_mode => (45, 85, 14),
                     _ => (75, 135, 18),
                 };
                 let hub_for_cv = cancel_hub.clone();
@@ -2374,6 +3352,14 @@ impl ToolExecutor {
                 aborted_by_user = true;
             }
             if let Some(ref rep) = cv_report {
+                cv_checked = true;
+                cv_saw_change = rep.changed;
+                #[cfg(target_os = "linux")]
+                {
+                    // A slow single-frame capture can be marked settled by the time cap.
+                    settled_visual_change = rep.changed && rep.settled
+                        && rep.frames_sampled >= 2 && !rep.window_switched;
+                }
                 output.push(' ');
                 output.push_str(&rep.summary_tag());
             }
@@ -2397,7 +3383,8 @@ impl ToolExecutor {
             let mut fresh = if same_sparse_gpu_window {
                 last_snap.cloned()
             } else {
-                self.uia.snapshot_foreground(90).await.ok()
+                uia_full_snapshots += 1;
+                self.uia.snapshot_foreground(VIEW_NODES).await.ok()
             };
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally only when needed (CV already settled normal clicks & waits!).
@@ -2410,6 +3397,7 @@ impl ToolExecutor {
                 || opened_url.contains("sheets.new")
                 || opened_url.contains("slides.new");
             let is_youtube_results = opened_url.contains("youtube.com/results?");
+            #[cfg(not(target_os = "macos"))]
             let launched_app_q = if tool == "open_app" {
                 args.get("app")
                     .and_then(|v| v.as_str())
@@ -2417,6 +3405,7 @@ impl ToolExecutor {
             } else {
                 None
             };
+            #[cfg(not(target_os = "macos"))]
             let launched_key = launched_app_q.as_ref().map(|q| self.app_key(q).0);
             let cv_already_settled = cv_report.as_ref().is_some_and(|r| r.changed && r.settled);
             let is_yt_sort_tab = matches!(tool, "click" | "select")
@@ -2433,7 +3422,7 @@ impl ToolExecutor {
                 "open_url" | "open_path" if cv_already_settled => 350,
                 "open_url" | "open_path" => 1100,
                 "click" | "select" if is_yt_sort_tab => 700,
-                "wait" if wait_until_change || cv_already_settled => 0,
+                "wait" if wait_until_change || cv_already_settled || refresh_budget <= 300 => 0,
                 "wait" if refresh_budget < 2000 => refresh_budget.min(450),
                 "wait" => refresh_budget.min(600),
                 _ => 0,
@@ -2443,6 +3432,9 @@ impl ToolExecutor {
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && buadive_uia::is_self_process(&now.window.process_name);
+                #[cfg(target_os = "macos")]
+                let app_ready = launched_app_q.as_ref().is_none_or(|q| mac_app_matches(&now.window, q));
+                #[cfg(not(target_os = "macos"))]
                 let app_ready = if let Some(ref q) = launched_app_q {
                     let q_key = match q.as_str() {
                         "calc" => "calculator",
@@ -2460,9 +3452,17 @@ impl ToolExecutor {
                 // If an already-open minimized app (e.g. Notepad) didn't jump to foreground on launch,
                 // automatically restore & focus its window instead of wasting 3 LLM turns!
                 if !app_ready && !tried_restore_existing && started.elapsed() >= Duration::from_millis(450) {
-                    if let Some(ref key) = launched_key {
+                    #[cfg(target_os = "macos")]
+                    let wanted = launched_app_q.as_ref();
+                    #[cfg(not(target_os = "macos"))]
+                    let wanted = launched_key.as_ref();
+                    if let Some(key) = wanted {
                         if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(found) = running_window(&wins, key) {
+                            #[cfg(target_os = "macos")]
+                            let found = wins.into_iter().find(|w| mac_app_matches(w, key));
+                            #[cfg(not(target_os = "macos"))]
+                            let found = running_window(&wins, key);
+                            if let Some(found) = found {
                                 tried_restore_existing = true;
                                 if found.is_minimized {
                                     let _ = manage_window_hwnd(found.hwnd, WindowAction::Restore);
@@ -2507,23 +3507,37 @@ impl ToolExecutor {
                 };
                 if !pending { break; }
                 tokio::time::sleep(Duration::from_millis(65)).await;
-                fresh = self.uia.snapshot_foreground(90).await.ok();
+                uia_full_snapshots += 1;
+                fresh = self.uia.snapshot_foreground(VIEW_NODES).await.ok();
             }
             fresh
         } else {
             None
         };
+        let observation_ms = if observe_after && (need_dom_refresh || had_dom_watch_spec) {
+            obs_t0.elapsed().as_millis() as u64
+        } else {
+            0
+        };
 
+        let dom_changed = new_snapshot
+            .as_ref()
+            .zip(last_snap)
+            .is_some_and(|(new, old)| new.diff_from(old).is_some());
+        if tool == "inspect" && observe_after {
+            let snap = new_snapshot.as_ref().ok_or_else(|| anyhow!(
+                "Foreground UIA inspection failed. Previous element IDs may be stale."
+            ))?;
+            output = format!("{} ({} nodes). Use the current DOM below.",
+                if dom_changed { "Updated foreground UIA" } else { "No UIA change detected" },
+                snap.nodes.len());
+        }
         let is_raw_xy_click = tool == "click"
             && args.get("id").is_none()
             && args.get("name").is_none()
             && args.get("x").is_some()
             && args.get("y").is_some();
         if is_raw_xy_click && observe_after {
-            let dom_changed = new_snapshot
-                .as_ref()
-                .zip(last_snap)
-                .is_some_and(|(new, old)| new.diff_from(old).is_some());
             let cv_unchanged = output.contains("CV: unchanged") || !output.contains("CV: screen changed");
             if !dom_changed && cv_unchanged {
                 output.push_str(
@@ -2536,11 +3550,57 @@ impl ToolExecutor {
             || tool == "open_app" && new_snapshot.as_ref().is_some_and(|now| has_arrived(tool, args, None, now));
         crate::commands::remember(tool, args);
         note_what_changed(tool, args, window, last_snap, new_snapshot.as_ref(), &windows_before, opened_new_page);
+
+        // Honest effect detection (D4.0): never infer desktop effect merely from returning Ok(()).
+        // Read-only / capture / memory tools complete directly; mutating desktop actions require
+        // observed DOM change, CV change, watch trigger, or verified pattern readback when observed.
+        let is_read_only_tool = matches!(
+            tool,
+            "list_apps"
+                | "list_files"
+                | "read_file"
+                | "list_windows"
+                | "inspect"
+                | "read_page"
+                | "screenshot"
+                | "snippet"
+                | "clipboard_read"
+                | "memory_save"
+                | "memory_search"
+                | "memory_read"
+                | "annotate_screen"
+                | "note"
+                | "draw"
+                | "highlight"
+                | "clear_annotations"
+                | "show_numbers"
+                | "hide_numbers"
+        );
+        let observed_effect = !aborted_by_user
+            && (is_read_only_tool
+                || dom_watch_hit
+                || dom_changed
+                || proven
+                || cv_saw_change);
+
         Ok(ExecutedAction {
+            watch_matched: had_dom_watch_spec.then_some(dom_watch_hit),
+            #[cfg(target_os = "linux")]
+            opened_fallback,
             tool: tool.to_string(),
             summary,
             output,
             duration_ms: started.elapsed().as_millis() as u64,
+            dispatched_at_offset_ms,
+            observation_ms,
+            observed_effect,
+            cv_checked,
+            #[cfg(target_os = "linux")]
+            settled_visual_change,
+            uia_full_snapshots,
+            image_meta,
+            scroll_panel_rect,
+            scroll_point,
             new_snapshot,
             attached_image,
             aborted_by_user,
@@ -2562,7 +3622,8 @@ impl ToolExecutor {
             return false;
         }
         let asked = Instant::now();
-        while asked.elapsed() < Duration::from_millis(300) {
+        // A minimised X11 window is put back by the window manager, which takes longer.
+        while asked.elapsed() < Duration::from_millis(if cfg!(target_os = "linux") { 900 } else { 300 }) {
             if foreground_window_rect().is_some_and(|w| w.0 == hwnd) {
                 return true;
             }
@@ -2639,7 +3700,7 @@ impl ToolExecutor {
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        let snap = self.uia.snapshot_foreground(90).await.ok()?;
+        let snap = self.uia.snapshot_foreground(VIEW_NODES).await.ok()?;
         page_address(&snap)
             .is_none_or(|a| crate::opening::normal_url(&a) == wanted)
             .then_some(tab)
@@ -2734,6 +3795,66 @@ impl ToolExecutor {
         tokio::time::timeout(Duration::from_millis(300), self.uia.query_focused()).await.ok()?.ok()?
     }
 
+    /// Waits until the screen reads differently from what the model saw, so
+    /// nothing that changed while it was thinking is missed and no model turn
+    /// is spent while the screen stays the same.
+    async fn watch_screen_change(
+        &self,
+        observed: Option<&UiSnapshot>,
+        observed_is_current: bool,
+        budget: Duration,
+        cancel_hub: Option<&SteeringHub>,
+        mut uia_rev: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    ) -> ScreenWatch {
+        let deadline = Instant::now() + budget;
+        let mut watch = ScreenWatch::default();
+        let observed = observed.filter(|_| observed_is_current);
+        // The model's view was captured at VIEW_NODES: a different size would
+        // report text as appearing or disappearing.
+        let mut baseline = observed.cloned();
+        let mut readings = crate::settle::Readings::default();
+        // A difference must be seen twice, so a page caught mid-render does not count.
+        let mut seen = false;
+        loop {
+            if cancel_hub.is_some_and(SteeringHub::is_cancelled) {
+                watch.cancelled = true;
+                break;
+            }
+            watch.snapshots += 1;
+            if let Ok(snap) = self.uia.snapshot_foreground(VIEW_NODES).await {
+                match baseline.as_ref() {
+                    None => baseline = Some(snap.clone()),
+                    Some(before) => {
+                        if crate::settle::screen_changes_ignoring_counters(before, &snap).is_some() {
+                            if seen {
+                                watch.changes = crate::settle::screen_changes(before, &snap);
+                            }
+                            seen = true;
+                        } else {
+                            seen = false;
+                            let numbers = crate::settle::number_changes(before, &snap);
+                            watch.changes = readings.settled(numbers, Instant::now(), COUNTER_HOLD);
+                        }
+                    }
+                }
+                watch.latest = Some(snap);
+                if watch.changes.is_some() {
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let pause = Duration::from_millis(if seen { 80 } else { 200 }).min(deadline - now);
+            if !next_poll(cancel_hub, uia_rev.as_deref_mut(), pause).await {
+                watch.cancelled = true;
+                break;
+            }
+        }
+        watch
+    }
+
     pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
         focus_window_by_hwnd(hwnd)
     }
@@ -2747,7 +3868,10 @@ impl ToolExecutor {
         &self,
         query: &str,
         url_hint: Option<&str>,
+        hub: Option<&SteeringHub>,
     ) -> Option<(WindowInfo, BrowserTab)> {
+        let cancelled = || hub.is_some_and(|h| h.is_cancelled());
+        if cancelled() { return None; }
         let (direct_candidates, memory_candidates) =
             self.build_tab_search_candidates(query, url_hint);
         if direct_candidates.is_empty() && memory_candidates.is_empty() {
@@ -2761,6 +3885,7 @@ impl ToolExecutor {
         let mut all_tabs: Vec<(WindowInfo, BrowserTab)> = Vec::new();
         let mut fallback_title_win: Option<(usize, WindowInfo)> = None;
         for win in wins {
+            if cancelled() { return None; }
             // Also check the browser's live window title directly so even if an occluded/minimized
             // WinUI browser returns 0 tabs from `list_browser_tabs`, an active matching tab STILL matches!
             let wscore = buadive_uia::score_browser_tab_match(&win.title, &direct_candidates);
@@ -2795,12 +3920,42 @@ impl ToolExecutor {
             }
         }
 
-        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json)
+        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json).
+        // Require EXACT normalized key match (never loose substring like "Ali Sharjeel" matching
+        // GitHub tab "AliSharjeell (Ali Sharjeel)") AND skip any tab whose latest recorded host
+        // explicitly belongs to a DIFFERENT site brand!
+        let mut matched_via_memory = false;
+        let requested_brand = buadive_core::memory::detect_known_site_brand(query)
+            .or_else(|| url_hint.and_then(buadive_core::memory::detect_known_site_brand));
         if best.is_none() && !memory_candidates.is_empty() {
+            let mem_keys: Vec<String> = memory_candidates
+                .iter()
+                .map(|m| buadive_core::memory::normalize_tab_match_key(m))
+                .filter(|k| k.len() >= 2)
+                .collect();
             for (win, tab) in &all_tabs {
-                let score = buadive_uia::score_browser_tab_match(&tab.title, &memory_candidates);
-                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
-                    best = Some((score, win.clone(), tab.clone()));
+                let tab_key = buadive_core::memory::normalize_tab_match_key(&tab.title);
+                if tab_key.len() < 2 {
+                    continue;
+                }
+                if let Some(req_brand) = requested_brand {
+                    if let Some(tab_brand) = buadive_core::memory::detect_known_site_brand(&tab.title)
+                        .or_else(|| {
+                            self.memory
+                                .host_for_tab_title(&tab.title)
+                                .as_deref()
+                                .and_then(buadive_core::memory::detect_known_site_brand)
+                        })
+                    {
+                        if tab_brand != req_brand {
+                            continue;
+                        }
+                    }
+                }
+                if mem_keys.iter().any(|mk| mk == &tab_key) {
+                    best = Some((60, win.clone(), tab.clone()));
+                    matched_via_memory = true;
+                    break;
                 }
             }
         }
@@ -2819,12 +3974,14 @@ impl ToolExecutor {
         }
 
         let (_, win, tab) = best?;
+        if cancelled() { return None; }
         let was_minimized = win.is_minimized;
         let _ = manage_window_hwnd(win.hwnd, WindowAction::Focus);
         if was_minimized {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         if !tab.is_selected {
+            if cancelled() { return None; }
             let _ = self
                 .uia
                 .activate_browser_tab(win.hwnd, vec![tab.title.clone()])
@@ -2843,8 +4000,12 @@ impl ToolExecutor {
             .map(|w| w.title)
             .filter(|t| t != &win.title || tab.is_selected)
             .unwrap_or_else(|| tab.title.clone());
-        self.memory
-            .record_visit(url_hint, &tab.title, &fresh_win_title, &win.process_name);
+        self.memory.record_visit(
+            if matched_via_memory { None } else { url_hint },
+            &tab.title,
+            &fresh_win_title,
+            &win.process_name,
+        );
         Some((win, tab))
     }
 
@@ -2965,6 +4126,21 @@ fn short_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Normalizes LLM `scroll.amount` into natural mouse-wheel notches (`1..=8`):
+/// - Models frequently pass pixel distances (`300`, `500`, `650`) instead of notches; convert
+///   values `>= 30` at ~150 px/notch so a 600px request scrolls ~4 notches (~half page) rather
+///   than slamming 100 notches (10+ full pages!).
+/// - Standard notch counts (`1..=29`) clamp cleanly to `1..=8` (~2=little, 3=normal, 6=a lot).
+pub(crate) fn normalize_scroll_ticks(raw: i32) -> i32 {
+    if raw <= 0 {
+        3
+    } else if raw >= 30 {
+        ((raw + 75) / 150).clamp(1, 8)
+    } else {
+        raw.clamp(1, 8)
+    }
+}
+
 fn is_channel(snap: &UiSnapshot) -> bool {
     snap.nodes.iter().any(|n| n.role == "doc" && n.value.as_deref().is_some_and(|url|
         url.starts_with("https://www.youtube.com/@") && url.contains("/videos")))
@@ -3068,6 +4244,96 @@ fn note_what_changed(
         "wait" | "inspect" | "scroll" => crate::opening::went_on(window, false, here(now)),
         _ => {}
     }
+}
+
+/// Generic words from desktop-entry display names ("... Web Browser",
+/// "... Text Editor") that must never identify an app's window on their own.
+#[cfg(any(test, target_os = "linux"))]
+const GENERIC_APP_WORDS: &[&str] = &[
+    "app", "application", "browser", "client", "desktop", "editor", "file", "for", "image",
+    "launcher", "manager", "media", "music", "player", "studio", "suite", "text", "the", "video",
+    "viewer", "web", "window",
+];
+
+/// Keys identifying the windows of `app_query`: its significant words plus the
+/// desktop entry's executable stem (`Firefox ESR Web Browser` →
+/// `firefox-esr.desktop` → `firefox-esr`, `firefox`).
+#[cfg(target_os = "linux")]
+fn app_window_keys(app_query: &str, apps: &AppCatalog) -> Vec<String> {
+    let launch_target = apps
+        .search(Some(app_query), 1)
+        .into_iter()
+        .next()
+        .map(|app| app.launch_target);
+    app_window_keys_for(app_query, launch_target.as_deref())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn app_window_keys_for(app_query: &str, launch_target: Option<&str>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for word in app_query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        push_app_window_key(&mut keys, word);
+    }
+    if let Some(id) = launch_target.and_then(|target| target.strip_prefix("desktop:")) {
+        let stem = id.strip_suffix(".desktop").unwrap_or(id);
+        push_app_window_key(&mut keys, stem);
+        if let Some((brand, _)) = stem.split_once('-') {
+            push_app_window_key(&mut keys, brand);
+        }
+    }
+    keys
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn push_app_window_key(keys: &mut Vec<String>, word: &str) {
+    let key = word.trim().to_ascii_lowercase();
+    if key.len() < 3 || GENERIC_APP_WORDS.contains(&key.as_str()) || keys.contains(&key) {
+        return;
+    }
+    keys.push(key);
+}
+
+// Core Graphics reports the owner separately. A document title cannot identify an app.
+#[cfg(target_os = "macos")]
+fn mac_app_matches(w: &WindowInfo, &(name, full): &(&str, &str)) -> bool {
+    let owner = w.process_name.trim();
+    if owner.is_empty() || !u32::try_from(w.hwnd).is_ok_and(|id| id != 0) || buadive_uia::is_self_window(w) {
+        return false;
+    }
+    owner.eq_ignore_ascii_case(name) || owner.eq_ignore_ascii_case(full)
+        || (name.eq_ignore_ascii_case("Visual Studio Code") && owner.eq_ignore_ascii_case("Code"))
+        || (name.eq_ignore_ascii_case("OBS Studio") && owner.eq_ignore_ascii_case("OBS"))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn window_matches_app(window: &WindowInfo, keys: &[String]) -> bool {
+    if keys.is_empty() || window.title.trim().is_empty() {
+        return false;
+    }
+    let title = window.title.to_ascii_lowercase();
+    let process = window.process_name.to_ascii_lowercase();
+    keys.iter().any(|key| {
+        if process.contains(key.as_str()) {
+            return true;
+        }
+        if key.len() >= 4 {
+            title.contains(key.as_str())
+        } else {
+            // Short keys such as "obs" or "esr" only match a whole title word.
+            title
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word == key)
+        }
+    })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_reuse_window_app(keys: &[String]) -> bool {
+    const REUSE: &[&str] = &[
+        "blender", "spotify", "discord", "slack", "obsidian", "notion", "figma", "dia", "chrome",
+        "edge", "msedge", "firefox", "brave", "arc", "teams", "steam", "obs",
+    ];
+    keys.iter().any(|key| REUSE.contains(&key.as_str()))
 }
 
 fn is_slow_launch_app(app_low: &str) -> bool {
@@ -3179,6 +4445,38 @@ fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
         return None;
     }
     site_key_from_url(trimmed)
+}
+
+fn matches_active_site(s: &UiSnapshot, query: &str, root: &str) -> bool {
+    buadive_uia::is_browser_process(&s.window.process_name)
+        && s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref())
+            .is_some_and(|page| matches_site_root(page, query, root))
+}
+
+fn matches_site_root(page: &str, query: &str, root: &str) -> bool {
+    let Some(host) = root.strip_prefix("https://") else { return false };
+    let host = host.strip_suffix('/').unwrap_or(host);
+    if !host.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) {
+        return false;
+    }
+    let Some(page) = page.strip_prefix("https://") else { return false };
+    let active = page.split(['/', '?', '#']).next().unwrap_or_default();
+    let brand = host.strip_prefix("www.").unwrap_or(host);
+    let Some((name, suffix)) = brand.split_once('.') else { return false };
+    let q = query.split_whitespace().collect::<String>();
+    !name.is_empty() && !suffix.is_empty() && active.eq_ignore_ascii_case(host)
+        && (q.eq_ignore_ascii_case(brand) || (!suffix.contains('.') && q.eq_ignore_ascii_case(name)))
+}
+
+#[test]
+fn preserve_active_profile_only_for_matching_site_root() {
+    let page = "https://huggingface.co/alisharjeell";
+    let root = "https://huggingface.co";
+    assert!(matches_site_root(page, "hugging face", root));
+    assert!(!matches_site_root(page, "collections", root));
+    assert!(!matches_site_root(page, "hugging face", "https://huggingface.co/new"));
+    assert!(!matches_site_root("https://huggingface.co.example/", "hugging face", root));
+    assert!(!matches_site_root("https://huggingface.co@other.example/", "hugging face", root));
 }
 
 fn site_key_from_url(url: &str) -> Option<String> {
@@ -3471,19 +4769,139 @@ fn middle_in_view((cx, cy): (i32, i32), rect: buadive_uia::Rect, window: Option<
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
 const ADDRESS_BAR: &str = if cfg!(target_os = "macos") { "cmd+l" } else { "ctrl+l" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+const MOVE_TO_END: &str = if cfg!(target_os = "macos") { "cmd+down" } else { "ctrl+end" };
 
-fn is_web_browser_process(process_name: &str) -> bool {
-    if cfg!(target_os = "macos") {
-        return buadive_uia::is_browser_process(process_name);
+/// Preserves an already-focused field's caret when appending (`clear == false`) so
+/// multi-line editors (T3 Code, WhatsApp, Slack, Docs) never get center-clicked mid-paragraph.
+pub(crate) fn should_preserve_caret_without_click(
+    clear: bool,
+    node_focused: bool,
+    window: isize,
+    fg_window: Option<isize>,
+) -> bool {
+    !clear && node_focused && (window == 0 || fg_window == Some(window))
+}
+
+/// Moves the caret to the end of existing text after clicking to focus a non-empty field
+/// for an append (`clear == false`), avoiding mid-sentence insertion.
+pub(crate) fn should_move_caret_to_end(
+    clear: bool,
+    preserved_caret: bool,
+    existing_value: Option<&str>,
+) -> bool {
+    !clear && !preserved_caret && existing_value.is_some_and(|v| !v.trim().is_empty())
+}
+
+fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
+    windows.into_iter().filter(|w| {
+        let title = w.title.trim().to_ascii_lowercase();
+        let name = w.process_name.to_ascii_lowercase();
+        let browser = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            buadive_uia::is_browser_process(&name)
+        } else {
+            matches!(name.trim_end_matches(".exe"), "dia" | "chrome" | "chromium" | "msedge"
+                | "arc" | "brave" | "firefox" | "opera" | "vivaldi" | "zen")
+        };
+        browser && w.hwnd != 0 && !title.is_empty()
+            && !title.contains("drag destination") && !title.starts_with("devtools -")
+            && !title.contains("picture-in-picture")
+            && (w.is_minimized || (w.rect.width() >= 240 && w.rect.height() >= 160))
+    }).max_by_key(|w| (w.is_foreground, !w.is_minimized,
+        i64::from(w.rect.width()) * i64::from(w.rect.height())))
+}
+
+/// Matches a window query against a live `WindowInfo`, handling plain titles/process names,
+/// truncated `…` / `...` prefixes copied from compact DOM `WIN:`/`OPEN:` headers, AND nested
+/// `"Title… (T3 Code (Beta))"` process suffixes.
+fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
+    fn strip_ellipsis(s: &str) -> &str {
+        s.trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim()
     }
-    let p = process_name.to_ascii_lowercase();
-    ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
-        .iter()
-        .any(|k| p.contains(k))
+    let q = strip_ellipsis(query_low);
+    if q.is_empty() {
+        return false;
+    }
+    let title = w.title.to_ascii_lowercase();
+    let proc = w.process_name.to_ascii_lowercase();
+    let proc_stem = proc.trim_end_matches(".exe");
+    if title.contains(q) || proc.contains(q) {
+        return true;
+    }
+    if !proc_stem.is_empty() {
+        let formatted = format!("{title} ({proc_stem})");
+        if formatted.contains(q) {
+            return true;
+        }
+    }
+    // Parse a balanced trailing "(process)" group so nested parens like
+    // "BUADive-Computer / Build BUAD… (T3 Code (Beta))" extract paren="t3 code (beta)"!
+    if q.ends_with(')') {
+        let mut depth = 0usize;
+        let mut open_idx = None;
+        for (idx, ch) in q.char_indices().rev() {
+            match ch {
+                ')' => depth += 1,
+                '(' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        open_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(open) = open_idx {
+            let base = strip_ellipsis(&q[..open]);
+            let paren = q[open + 1..q.len() - 1].trim().trim_end_matches(".exe");
+            let base_ok = !base.is_empty() && (title.contains(base) || proc.contains(base));
+            let paren_ok = paren.is_empty() || proc.contains(paren) || proc_stem == paren;
+            if base_ok && paren_ok {
+                return true;
+            }
+            if base.is_empty() && !paren.is_empty() && (proc.contains(paren) || proc_stem == paren) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn unique_open_label(wins: &[WindowInfo], query_low: &str) -> Option<WindowInfo> {
+    let mut matches = wins.iter().filter(|w| {
+        let proc = w.process_name.to_ascii_lowercase();
+        let suffix = format!(" ({})", proc.trim_end_matches(".exe"));
+        !buadive_uia::is_self_window(w)
+            && query_low.strip_suffix(&suffix).is_some_and(|title| {
+                let prefix = title.trim_end_matches('…').trim_end_matches("...").trim();
+                !prefix.is_empty() && w.title.to_ascii_lowercase().starts_with(prefix)
+                    && (prefix.len() != title.len() || prefix.len() == w.title.len())
+            })
+    });
+    let win = matches.next()?;
+    matches.next().is_none().then(|| win.clone())
+}
+
+#[test]
+fn literal_open_label_skips_tab_search_only_for_unique_windows() {
+    let dia = WindowInfo {
+        hwnd: 9, title: "Main: alisharjeell (Ali Sharjeel)".into(),
+        process_name: "Dia.exe".into(), ..Default::default()
+    };
+    let label = "main: alisharjeell (ali sharj… (dia)";
+    assert_eq!(unique_open_label(&[dia.clone()], label).unwrap().hwnd, 9);
+    assert!(unique_open_label(&[dia.clone()], "main: ali (dia)").is_none());
+    assert!(unique_open_label(&[dia.clone(), dia], label).is_none());
 }
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
+    if cfg!(target_os = "linux") && buadive_uia::is_browser_process(&p) {
+        return true;
+    }
     // VS Code's Mac process is only called "Code".
     if cfg!(target_os = "macos") && (p == "code" || buadive_uia::is_browser_process(process_name)) {
         return true;
@@ -3633,6 +5051,43 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
         relative,
         is_3d,
     })
+}
+
+/// Where to click a control of `window` whose center is `center`. One cut off at the bottom of a
+/// maximized window has its center under the taskbar, where a click opens whatever is pinned
+/// there, so the click moves into the part still showing, or is refused.
+fn element_click_point(window: isize, rect: buadive_uia::Rect, center: (i32, i32), name: &str) -> Result<(i32, i32)> {
+    match shell_covering(window, center.0, center.1) {
+        None => Ok(center),
+        Some(shell) => uncovered_point(rect, shell)
+            .ok_or_else(|| anyhow!("'{name}' is under the taskbar; scroll it into view first")),
+    }
+}
+
+/// The middle of what the strip `(left, top, right, bottom)` leaves showing of `rect`.
+fn uncovered_point(rect: buadive_uia::Rect, strip: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    let (left, top, right, bottom) = strip;
+    let mut part = rect;
+    if right - left >= bottom - top {
+        // A taskbar along the top or bottom.
+        if top > rect.top { part.bottom = part.bottom.min(top) } else { part.top = part.top.max(bottom) }
+    } else if left > rect.left {
+        part.right = part.right.min(left)
+    } else {
+        part.left = part.left.max(right)
+    }
+    (part.right - part.left >= 4 && part.bottom - part.top >= 4).then(|| part.center())
+}
+
+#[test]
+fn a_control_cut_off_by_the_taskbar_is_clicked_where_it_still_shows() {
+    let rect = |top, bottom| buadive_uia::Rect { left: 100, top, right: 300, bottom };
+    let taskbar = (0, 1824, 3072, 1920);
+    assert_eq!(uncovered_point(rect(1790, 1890), taskbar), Some((200, 1807)));
+    assert_eq!(uncovered_point(rect(1840, 1890), taskbar), None);
+    // A taskbar along the top, and one down the left side.
+    assert_eq!(uncovered_point(rect(40, 140), (0, 0, 3072, 96)), Some((200, 118)));
+    assert_eq!(uncovered_point(rect(500, 540), (0, 0, 150, 1920)), Some((225, 520)));
 }
 
 /// For hover-routed creative / 3D apps (Blender GHOST 3D viewport, Krita, Figma, Excalidraw),
@@ -3904,6 +5359,19 @@ fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope
     None
 }
 
+fn parse_region_obj(obj: &serde_json::Map<String, Value>) -> Option<ScreenshotScope> {
+    let x = obj.get("x").or_else(|| obj.get("left")).and_then(|v| v.as_i64())? as i32;
+    let y = obj.get("y").or_else(|| obj.get("top")).and_then(|v| v.as_i64())? as i32;
+    let w = obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64())? as i32;
+    let h = obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64())? as i32;
+    (w > 4 && h > 4).then_some(ScreenshotScope::Region {
+        left: x,
+        top: y,
+        width: w,
+        height: h,
+    })
+}
+
 pub(crate) fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
     if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
         if arr.len() >= 4 {
@@ -3921,19 +5389,19 @@ pub(crate) fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -
             }
         }
     }
-    if let (Some(x), Some(y), Some(w), Some(h)) = (
-        args.get("x").and_then(|v| v.as_i64()),
-        args.get("y").and_then(|v| v.as_i64()),
-        args.get("width").or_else(|| args.get("w")).and_then(|v| v.as_i64()),
-        args.get("height").or_else(|| args.get("h")).and_then(|v| v.as_i64()),
-    ) {
-        if w > 4 && h > 4 {
-            return Some(ScreenshotScope::Region {
-                left: x as i32,
-                top: y as i32,
-                width: w as i32,
-                height: h as i32,
-            });
+    if let Some(obj) = args.get("region").and_then(|v| v.as_object()) {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
+        }
+    }
+    if let Some(obj) = args.get("crop").and_then(|v| v.as_object()) {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
+        }
+    }
+    if let Some(obj) = args.as_object() {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
         }
     }
     let id = args.get("id").and_then(|v| v.as_str());
@@ -3954,15 +5422,50 @@ pub(crate) fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -
     None
 }
 
-fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Option<Vec<AnnotationItem>> {
-    let color = obj.get("color").and_then(|v| v.as_str()).map(|s| s.to_string());
+fn extract_annotation_uia_keyword(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip trailing parenthetical counts like "Releases (6)" -> "Releases"
+    let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let base = base
+        .strip_suffix(" section")
+        .or_else(|| base.strip_suffix(" button"))
+        .or_else(|| base.strip_suffix(" card"))
+        .or_else(|| base.strip_suffix(" area"))
+        .or_else(|| base.strip_suffix(" link"))
+        .unwrap_or(base)
+        .trim();
+    let wc = base.split_whitespace().count();
+    if base.len() >= 3 && wc >= 1 && wc <= 3 {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_single_annotation(
+    obj: &Value,
+    last_snap: Option<&UiSnapshot>,
+    default_color: Option<&str>,
+    default_label: Option<&str>,
+    shot_tr: Option<ShotTransform>,
+) -> Option<Vec<AnnotationItem>> {
+    let color = obj
+        .get("color")
+        .and_then(|v| v.as_str())
+        .or(default_color)
+        .map(|s| s.to_string());
     let label = obj
         .get("label")
         .or_else(|| obj.get("text"))
         .and_then(|v| v.as_str())
+        .or(default_label)
         .map(|s| s.to_string());
     let kind = obj
         .get("type")
+        .or_else(|| obj.get("shape"))
         .and_then(|v| v.as_str())
         .unwrap_or("box")
         .to_ascii_lowercase();
@@ -4056,13 +5559,94 @@ fn parse_single_annotation(obj: &Value, last_snap: Option<&UiSnapshot>) -> Optio
             color,
         }]),
         _ => {
+            // 1. Exact zero-math image-pixel rectangle `img_rect: [ix1, iy1, ix2, iy2]` or `ix, iy`!
+            if let Some(tr) = shot_tr {
+                if let Some(ir) = obj
+                    .get("img_rect")
+                    .or_else(|| obj.get("image_rect"))
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 4)
+                {
+                    let (x, y, w, h) = tr.to_screen_rect(
+                        ir[0].as_f64()?,
+                        ir[1].as_f64()?,
+                        ir[2].as_f64()?,
+                        ir[3].as_f64()?,
+                    );
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                    }]);
+                }
+                if let (Some(ix), Some(iy)) = (
+                    obj.get("ix").and_then(|v| v.as_f64()),
+                    obj.get("iy").and_then(|v| v.as_f64()),
+                ) {
+                    let (x, y, w, h) = match (
+                        obj.get("iw").or_else(|| obj.get("width")).or_else(|| obj.get("w")).and_then(|v| v.as_f64()),
+                        obj.get("ih").or_else(|| obj.get("height")).or_else(|| obj.get("h")).and_then(|v| v.as_f64()),
+                    ) {
+                        (Some(iw), Some(ih)) => tr.to_screen_rect(ix, iy, ix + iw, iy + ih),
+                        _ => {
+                            let (sx, sy) = tr.to_screen_point(ix, iy);
+                            (sx - 60, sy - 24, 120, 48)
+                        }
+                    };
+                    return Some(vec![AnnotationItem::Box {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        color,
+                        label,
+                        fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                    }]);
+                }
+            }
+            // 2. Screen-space `[x1, y1, x2, y2]` under `rect` / `bbox` / `bounds` (common on Gemini models!)
+            if let Some(rect_arr) = obj
+                .get("rect")
+                .or_else(|| obj.get("bbox"))
+                .or_else(|| obj.get("bounds"))
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() == 4)
+            {
+                let x1 = rect_arr[0].as_i64()? as i32;
+                let y1 = rect_arr[1].as_i64()? as i32;
+                let x2 = rect_arr[2].as_i64()? as i32;
+                let y2 = rect_arr[3].as_i64()? as i32;
+                return Some(vec![AnnotationItem::Box {
+                    x: x1.min(x2),
+                    y: y1.min(y2),
+                    width: (x2 - x1).abs().max(12),
+                    height: (y2 - y1).abs().max(12),
+                    color,
+                    label,
+                    fill_alpha: obj.get("fill_alpha").and_then(|v| v.as_u64()).map(|v| v as u8),
+                }]);
+            }
             let x = obj.get("x")?.as_i64()? as i32;
             let y = obj.get("y")?.as_i64()? as i32;
-            let w = obj.get("width").or_else(|| obj.get("w"))?.as_i64()? as i32;
-            let h = obj.get("height").or_else(|| obj.get("h"))?.as_i64()? as i32;
+            let (bx, by, w, h) = match (
+                obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64()),
+                obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64()),
+            ) {
+                (Some(w), Some(h)) => (x, y, (w as i32).max(12), (h as i32).max(12)),
+                _ => {
+                    // Graceful point-highlight default when model passes `{x, y, label}` without w/h
+                    let dw = 110;
+                    let dh = 42;
+                    (x - dw / 2, y - dh / 2, dw, dh)
+                }
+            };
             Some(vec![AnnotationItem::Box {
-                x,
-                y,
+                x: bx,
+                y: by,
                 width: w,
                 height: h,
                 color,
@@ -4155,15 +5739,25 @@ fn parse_notes(args: &Value, snap: Option<&UiSnapshot>, numbers: &crate::numbers
     Ok((notes, missing))
 }
 
-fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Vec<AnnotationItem>> {
+fn parse_annotation_args(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+    shot_tr: Option<ShotTransform>,
+) -> Result<Vec<AnnotationItem>> {
     let mut out = Vec::new();
+    let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
+    let top_color = args.get("color").and_then(|v| v.as_str());
+    let top_label = args
+        .get("label")
+        .or_else(|| args.get("text"))
+        .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
         for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap) {
+            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label, shot_tr) {
                 out.extend(parsed);
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap) {
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None, shot_tr) {
         out.extend(parsed);
     }
     if out.is_empty() {
@@ -4171,11 +5765,42 @@ fn parse_annotation_args(args: &Value, last_snap: Option<&UiSnapshot>) -> Result
             "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
         ));
     }
+    // Catch unconverted 480p/360p screenshot pixel coords on multi-monitor setups (e.g. y=55 when
+    // active window is on an upper monitor at y=-2171..-61) so highlights ALWAYS land on the target!
+    if explicit_coords_used {
+        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+            let margin = 140;
+            for item in &out {
+                let pt = match item {
+                    AnnotationItem::Box { x, y, width, height, .. } => (*x + *width / 2, *y + *height / 2),
+                    AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy),
+                    AnnotationItem::Label { x, y, .. } => (*x, *y),
+                    AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
+                    AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
+                };
+                let dropped_y_sign = win.bottom < 0 && pt.1 > 0;
+                let dropped_x_sign = win.right < 0 && pt.0 > 0;
+                if dropped_y_sign
+                    || dropped_x_sign
+                    || pt.0 < win.left - margin
+                    || pt.0 > win.right + margin
+                    || pt.1 < win.top - margin
+                    || pt.1 > win.bottom + margin
+                {
+                    return Err(anyhow!(
+                        "annotate_screen coord ({},{}) is outside active window [{},{}..{},{}] — convert screenshot (ix,iy) pixels to real screen coords using the screenshot formula (or pass UIA id/name)!",
+                        pt.0, pt.1, win.left, win.top, win.right, win.bottom
+                    ));
+                }
+            }
+        }
+    }
     Ok(out)
 }
 
 #[derive(Debug, Clone)]
 struct DomWatchSpec {
+    wait_for_exact: Option<String>,
     wait_for_button: Option<String>,
     wait_for: Option<String>,
     wait_gone: Option<String>,
@@ -4183,10 +5808,84 @@ struct DomWatchSpec {
     watch_name: Option<String>,
     watch_text: Option<String>,
     current_value: Option<String>,
+    /// The watched element as the model saw it. `eN` ids are renumbered on every snapshot.
+    anchor: Option<WatchAnchor>,
+    /// What the watched element and everything inside it said then.
+    content: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct WatchAnchor {
+    role: String,
+    name: String,
+    automation_id: String,
+    center: (i32, i32),
+}
+
+impl WatchAnchor {
+    fn of(node: &UiNode) -> Self {
+        Self {
+            role: node.role.clone(),
+            name: node.name.clone(),
+            automation_id: node.automation_id.clone(),
+            center: node.center(),
+        }
+    }
+
+    fn find<'a>(&self, snap: &'a UiSnapshot) -> Option<&'a UiNode> {
+        let distance = |n: &UiNode| {
+            let (x, y) = n.center();
+            (x - self.center.0).abs() + (y - self.center.1).abs()
+        };
+        let same = |n: &&UiNode| {
+            n.role == self.role
+                && if self.automation_id.is_empty() {
+                    n.name == self.name
+                } else {
+                    n.automation_id == self.automation_id
+                }
+        };
+        snap.nodes.iter().filter(same).min_by_key(|n| distance(n)).or_else(|| {
+            // A status line renames itself when it changes, so take what sits where it was.
+            snap.nodes
+                .iter()
+                .filter(|n| n.role == self.role && distance(n) <= 24)
+                .min_by_key(|n| distance(n))
+        })
+    }
+}
+
+/// The element and the labels drawn inside it, without running clocks. A panel
+/// keeps its own name when its text changes, so its name alone says nothing.
+fn watched_content(snap: &UiSnapshot, target: &UiNode) -> Vec<String> {
+    let line = |n: &UiNode| crate::settle::without_ticks(&node_state_signature(n));
+    let mut lines = vec![line(target)];
+    lines.extend(
+        snap.nodes
+            .iter()
+            .filter(|n| {
+                let (x, y) = n.center();
+                n.id != target.id && n.rect.area() < target.rect.area() && target.rect.contains_point(x, y)
+            })
+            .map(line),
+    );
+    lines
 }
 
 impl DomWatchSpec {
+    /// Whether a hit on this snapshot would rest on something not being there.
+    fn reports_absence(&self, snap: &UiSnapshot) -> bool {
+        self.wait_gone.is_some()
+            || (self.wait_for.is_none()
+                && self.wait_for_exact.is_none()
+                && self.wait_for_button.is_none()
+                && self.anchor.as_ref().is_some_and(|anchor| anchor.find(snap).is_none()))
+    }
+
     fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for_exact {
+            return format!("exact status '{s}'");
+        }
         if let Some(ref s) = self.wait_for_button {
             return format!("enabled button '{s}'");
         }
@@ -4240,39 +5939,145 @@ fn text_matches_needle(haystack: &str, needle: &str) -> bool {
     h.contains(&n)
 }
 
+/// A plain wait this long is waiting for something to happen, not for an
+/// animation to settle.
+const CHANGE_WATCH_MIN_MS: u64 = 3000;
+/// Watches read further down a page than a planning snapshot does.
+const WATCH_NODES: usize = 300;
+
+/// Controls and text the planner sees. At 90, text past the 57th node was
+/// dropped, so new chat lines and pager buttons never reached it.
+pub(crate) const VIEW_NODES: usize = 160;
+/// How long a change in bare numbers alone must hold, since counters tick each second.
+const COUNTER_HOLD: Duration = Duration::from_millis(1300);
+
+#[derive(Default)]
+struct ScreenWatch {
+    changes: Option<String>,
+    latest: Option<UiSnapshot>,
+    cancelled: bool,
+    snapshots: usize,
+}
+
+/// Sleeps one poll interval, or less when UI Automation reports a change.
+/// Returns false when the user cancelled.
+async fn next_poll(
+    cancel_hub: Option<&SteeringHub>,
+    uia_rev: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    pause: Duration,
+) -> bool {
+    let woken = async {
+        match uia_rev {
+            Some(rev) => tokio::select! {
+                _ = rev.changed() => {}
+                _ = tokio::time::sleep(pause) => {}
+            },
+            None => tokio::time::sleep(pause).await,
+        }
+    };
+    match cancel_hub {
+        Some(hub) => tokio::select! {
+            biased;
+            _ = hub.cancelled() => false,
+            _ = woken => true,
+        },
+        None => {
+            woken.await;
+            true
+        }
+    }
+}
+
+/// Page text as the planner reads it: non-empty lines without image placeholders
+/// or immediate repeats. With `find`, only the matching lines and two around each.
+fn page_excerpt(text: &str, find: Option<&str>, max_chars: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.replace(['\u{fffc}', '\u{200b}'], " ");
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !line.is_empty() && lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    if lines.is_empty() {
+        return "This page has no readable text. Use screenshot.".into();
+    }
+    let shown = match find {
+        None => lines.join("\n"),
+        Some(query) => {
+            let query = query.to_lowercase();
+            let lower: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+            let matching = |needles: &[&str]| -> Vec<usize> {
+                (0..lines.len()).filter(|&i| needles.iter().any(|n| lower[i].contains(n))).collect()
+            };
+            let mut hits = matching(&[query.as_str()]);
+            if hits.is_empty() {
+                let words: Vec<&str> = query.split_whitespace().filter(|w| w.len() >= 3).collect();
+                hits = matching(&words);
+            }
+            if hits.is_empty() {
+                return format!("No line of this page mentions \"{query}\". Call read_page without find to read it all.");
+            }
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for i in hits {
+                let (from, to) = (i.saturating_sub(2), (i + 3).min(lines.len()));
+                match ranges.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = to,
+                    _ => ranges.push((from, to)),
+                }
+            }
+            ranges.iter().map(|&(from, to)| lines[from..to].join("\n")).collect::<Vec<_>>().join("\n…\n")
+        }
+    };
+    let total = shown.chars().count();
+    if total <= max_chars {
+        return format!("[PAGE TEXT, including off-screen content]\n{shown}");
+    }
+    let cut: String = shown.chars().take(max_chars).collect();
+    format!("[PAGE TEXT, including off-screen content; cut at {max_chars} of {total} chars, narrow it with find]\n{cut}")
+}
+
+/// A document or address bar URL names the page, not something shown on it.
+fn is_url(value: &str) -> bool {
+    let v = value.trim();
+    !v.contains(char::is_whitespace)
+        && (v.contains("://")
+            || v.starts_with("about:")
+            || v.starts_with("file:")
+            // Address bars usually drop the scheme: "127.0.0.1:8080/page".
+            || v.split_once('/').is_some_and(|(host, _)| host.contains(['.', ':'])))
+}
+
+/// Whether `part` shows up on the node. A URL only counts for a needle that is
+/// itself part of an address, and a developer id only for a control with no
+/// visible name, which is the one case where the model is shown that id.
+fn node_shows(node: &UiNode, part: &str, skip_value: bool) -> bool {
+    text_matches_needle(&node.name, part)
+        || (!skip_value
+            && node.value.as_deref().is_some_and(|v| {
+                (!is_url(v) || part.contains(['/', '.'])) && text_matches_needle(v, part)
+            }))
+        || (node.name.is_empty() && text_matches_needle(&node.automation_id, part))
+}
+
 /// For `wait_for` (appear), skip matching the typed `value` of a focused `edit` input so
 /// `type_text("Siam") -> wait(wait_for="Siam")` waits for real search results rather than
 /// immediately matching the search input box itself! Still matches `edit.name` (e.g. "Your answer").
 fn node_matches_wait_for(node: &UiNode, spec_pattern: &str) -> Option<String> {
     let ignore_value = node.role == "edit" && node.has_focus;
-    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-        if text_matches_needle(&node.name, part)
-            || (!ignore_value
-                && node
-                    .value
-                    .as_deref()
-                    .is_some_and(|v| text_matches_needle(v, part)))
-            || text_matches_needle(&node.automation_id, part)
-        {
-            return Some(part.to_string());
-        }
-    }
-    None
+    spec_pattern
+        .split('|')
+        .map(str::trim)
+        .find(|part| !part.is_empty() && node_shows(node, part, ignore_value))
+        .map(str::to_string)
 }
 
 fn node_matches_any_needle(node: &UiNode, spec_pattern: &str) -> Option<String> {
-    for part in spec_pattern.split('|').map(str::trim).filter(|s| !s.is_empty()) {
-        if text_matches_needle(&node.name, part)
-            || node
-                .value
-                .as_deref()
-                .is_some_and(|v| text_matches_needle(v, part))
-            || text_matches_needle(&node.automation_id, part)
-        {
-            return Some(part.to_string());
-        }
-    }
-    None
+    spec_pattern
+        .split('|')
+        .map(str::trim)
+        .find(|part| !part.is_empty() && node_shows(node, part, false))
+        .map(str::to_string)
 }
 
 fn node_matches_substring(node: &UiNode, needle_low: &str) -> bool {
@@ -4358,6 +6163,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
             None
         })
     };
+    let wait_for_exact = get_str(&["wait_for_exact"]);
     let wait_for_button = get_str_or_pipe(&["wait_for_button"]);
     let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
     let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
@@ -4366,7 +6172,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     let watch_text = get_str(&["watch_text", "last_message"]);
     let mut current_value = get_str(&["current_value", "current", "from_value"]);
 
-    if wait_for_button.is_none() && wait_for.is_none()
+    if wait_for_exact.is_none() && wait_for_button.is_none() && wait_for.is_none()
         && wait_gone.is_none()
         && watch_id.is_none()
         && watch_name.is_none()
@@ -4375,15 +6181,21 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
         return None;
     }
 
-    // If caller passed watch_id/watch_name without explicit current_value, snapshot its current
-    // text/value/state from `last_snap` automatically!
-    if current_value.is_none() && (watch_id.is_some() || watch_name.is_some()) {
-        if let Some(node) = last_snap.and_then(|s| s.find_node(watch_id.as_deref(), watch_name.as_deref())) {
-            current_value = Some(node_state_signature(node));
-        }
+    // If caller passed watch_id/watch_name, remember the element the model meant and, unless
+    // it named the value to leave, what the element says right now.
+    let watched = last_snap
+        .filter(|_| watch_id.is_some() || watch_name.is_some())
+        .and_then(|s| Some((s, s.find_node(watch_id.as_deref(), watch_name.as_deref())?)));
+    let anchor = watched.map(|(_, node)| WatchAnchor::of(node));
+    let content = watched
+        .filter(|_| current_value.is_none())
+        .map(|(s, node)| watched_content(s, node));
+    if current_value.is_none() {
+        current_value = watched.map(|(_, node)| node_state_signature(node));
     }
 
     Some(DomWatchSpec {
+        wait_for_exact,
         wait_for_button,
         wait_for,
         wait_gone,
@@ -4391,6 +6203,8 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
         watch_name,
         watch_text,
         current_value,
+        anchor,
+        content,
     })
 }
 
@@ -4404,6 +6218,17 @@ pub(crate) fn enabled_button<'a>(snap: &'a UiSnapshot, alternatives: &str) -> Op
     candidates.next().is_none().then_some(first)
 }
 
+/// Return an observation early, never a positive trigger. Dynamic labels can
+/// include subject, timestamp and status in a single accessibility node.
+fn new_status_candidate(expected: &str, before: &UiSnapshot, after: &UiSnapshot) -> bool {
+    let matches = |node: &UiNode| {
+        !node.is_protected && matches!(node.role.as_str(), "text" | "status" | "label" | "item")
+            && (text_matches_needle(&node.name, expected)
+                || node.value.as_deref().is_some_and(|s| text_matches_needle(s, expected)))
+    };
+    after.nodes.iter().any(matches) && !before.nodes.iter().any(matches)
+}
+
 /// Evaluates a semantic parsed-DOM watch condition against a live `UiSnapshot`.
 /// Returns `Some(reason)` the exact instant the condition triggers, or `None` to keep polling.
 fn eval_dom_watch_predicate(
@@ -4411,6 +6236,18 @@ fn eval_dom_watch_predicate(
     snap: &UiSnapshot,
     baseline: Option<&UiSnapshot>,
 ) -> Option<String> {
+    if let Some(expected) = &spec.wait_for_exact {
+        if baseline.is_some_and(|b| b.window.hwnd != snap.window.hwnd) {
+            return None;
+        }
+        let mut hits = snap.nodes.iter().filter(|node| {
+            matches!(node.role.as_str(), "text" | "status" | "label")
+                && (node.name.trim().eq_ignore_ascii_case(expected)
+                    || node.value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(expected)))
+        });
+        let hit = hits.next()?;
+        return hits.next().is_none().then(|| format!("Exact status {expected} ({})", hit.id));
+    }
     if let Some(ref names) = spec.wait_for_button {
         return enabled_button(snap, names).map(|n| format!("Enabled {} ({})", n.name, n.id));
     }
@@ -4426,6 +6263,16 @@ fn eval_dom_watch_predicate(
                     "Element matching '{matched}' appeared: {} {} \"{}\"",
                     node.id, node.role, node.name
                 ));
+            }
+        }
+        // A phrase can span nodes, such as a name followed by its status.
+        let phrases = || needle.split('|').map(str::trim).filter(|p| p.contains(' '));
+        if phrases().next().is_some() {
+            for run in snap.nodes.windows(2).filter(|run| !run.iter().any(|n| n.is_protected)) {
+                let joined = format!("{} {}", run[0].name.trim(), run[1].name.trim());
+                if let Some(part) = phrases().find(|p| text_matches_needle(&joined, p)) {
+                    return Some(format!("Text matching '{part}' appeared: \"{joined}\""));
+                }
             }
         }
         return None;
@@ -4485,7 +6332,27 @@ fn eval_dom_watch_predicate(
     }
 
     // Element value/text/state change watch (`watch_id` / `watch_name` + `current_value`)
-    let target_node = snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref());
+    let target_node = match &spec.anchor {
+        Some(anchor) => anchor.find(snap),
+        None => snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref()),
+    };
+    if let (Some(node), Some(before)) = (target_node, &spec.content) {
+        let now = watched_content(snap, node);
+        return (now != *before).then(|| {
+            let fresh: Vec<&str> = now
+                .iter()
+                .filter(|line| !before.contains(line))
+                .map(|line| line.trim_end_matches('|'))
+                .take(4)
+                .collect();
+            format!(
+                "Watched {} \"{}\" changed. Now: {}",
+                node.role,
+                node.name,
+                if fresh.is_empty() { "some of its text is gone".into() } else { fresh.join("; ") }
+            )
+        });
+    }
     match (target_node, spec.current_value.as_deref()) {
         (Some(node), Some(cur)) => {
             let cur_low = cur.trim().to_ascii_lowercase();
@@ -4526,19 +6393,91 @@ pub(crate) fn resolve_scroll_target_point(
     name: Option<&str>,
     explicit_xy: Option<(i32, i32)>,
 ) -> Result<((i32, i32), &'static str)> {
+    resolve_scroll_target_detailed(snap, id, name, explicit_xy, false, None)
+        .map(|(pt, kind, _)| (pt, kind))
+}
+
+/// Extended D4.3 scroll target resolver that also returns the resolved panel bounding box,
+/// honors a recently verified scroll panel, and refuses to fall back to `window_center` when
+/// `require_panel_target` is true (e.g. `"scroll this list"` when the popup is unresolved).
+pub(crate) fn resolve_scroll_target_detailed(
+    snap: &UiSnapshot,
+    id: Option<&str>,
+    name: Option<&str>,
+    explicit_xy: Option<(i32, i32)>,
+    require_panel_target: bool,
+    verified_panel: Option<(buadive_uia::Rect, (i32, i32))>,
+) -> Result<((i32, i32), &'static str, buadive_uia::Rect)> {
+    let win = snap.window.rect;
+    let rail = snap.nodes.iter().find(|n| {
+        matches!(n.automation_id.as_str(), "main-menu" | "navigation-rail" | "side-menu")
+            && n.role == "menu" && !n.rect.is_empty()
+    }).map(|n| n.rect);
+    let in_rail = |n: &UiNode| rail.is_some_and(|r| {
+        let (x, y) = n.center();
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+    });
+    let chart_doc = snap.nodes.iter().find(|n| n.role == "doc" && !n.rect.is_empty()
+        && (n.value.as_deref().is_some_and(|s| s.starts_with("https://studio.youtube.com/") && s.contains("/analytics"))
+            || snap.nodes.iter().any(|c| matches!(c.role.as_str(), "chart" | "graph") && !c.rect.is_empty())));
+    let gutter = |doc: &UiNode| {
+        let r = doc.rect;
+        let right = r.right.min(win.right);
+        let top = r.top.max(win.top);
+        let bottom = r.bottom.min(win.bottom);
+        ((right - (r.width() / 32).clamp(16, 96), top + (bottom - top) / 4), "document_gutter", r)
+    };
     if let Some(pt) = explicit_xy {
-        return Ok((pt, "coords"));
+        // Recover the full live popup for explicit points rather than testing a synthetic patch.
+        if let Ok((_, kind, rect)) = resolve_scroll_target_detailed(snap, None, None, None, true, None) {
+            if pt.0 >= rect.left && pt.0 < rect.right && pt.1 >= rect.top && pt.1 < rect.bottom {
+                return Ok((pt, kind, rect));
+            }
+        }
+        if require_panel_target {
+            return Err(anyhow!("panel_unresolved: previous panel no longer contains the target"));
+        }
+        if let Some(doc) = chart_doc {
+            let (x,y) = doc.center();
+            if (i64::from(pt.0) - i64::from(x)).abs() < 24 && (i64::from(pt.1) - i64::from(y)).abs() < 24 {
+                return Ok(gutter(doc));
+            }
+        }
+        let r = buadive_uia::Rect {
+            left: pt.0 - 160,
+            top: pt.1 - 160,
+            right: pt.0 + 160,
+            bottom: pt.1 + 160,
+        };
+        return Ok((pt, "coords", r));
     }
     if id.is_some() || name.is_some() {
         let node = snap
             .find_node(id, name)
             .ok_or_else(|| anyhow!("Scroll target missing"))?;
-        return Ok((node.center(), "element"));
+        if node.role == "doc" && chart_doc.is_some() && !require_panel_target {
+            return Ok(gutter(node));
+        }
+        if require_panel_target && (node.role == "doc" || in_rail(node)) {
+            return Err(anyhow!("panel_unresolved: expected a popup or scroller"));
+        }
+        return Ok((node.center(), "element", node.rect));
     }
 
-    let win = snap.window.rect;
     let win_w = win.width().max(1);
     let win_h = win.height().max(1);
+
+    // 0. Recently verified panel for contextual follow-ups ("more down") when still inside window!
+    if let Some((vrect, vpt)) = verified_panel {
+        if !vrect.is_empty()
+            && vpt.0 >= win.left
+            && vpt.0 <= win.right
+            && vpt.1 >= win.top
+            && vpt.1 <= win.bottom
+        {
+            return Ok((vpt, "verified_panel", vrect));
+        }
+    }
 
     // 1. Explicit floating overlay/popup menu or dialog (e.g. dropdown list, Accounts popover)
     let overlay_nodes: Vec<&buadive_uia::UiNode> = snap
@@ -4548,16 +6487,22 @@ pub(crate) fn resolve_scroll_target_point(
             matches!(
                 n.layer,
                 Some(buadive_uia::UiLayer::Menu | buadive_uia::UiLayer::Dialog | buadive_uia::UiLayer::Sheet)
-            ) && !n.rect.is_empty()
+            ) && !in_rail(n) && !n.rect.is_empty()
                 && n.rect.width() < (win_w * 85) / 100
         })
         .collect();
     if let Some(container) = overlay_nodes
         .iter()
         .filter(|n| n.rect.height() >= 80 && n.rect.width() >= 90)
-        .max_by_key(|n| (n.actions.contains(&buadive_uia::UiAction::Scroll) as i32, n.rect.width() * n.rect.height()))
+        .max_by_key(|n| {
+            (
+                n.has_focus as i32,
+                n.actions.contains(&buadive_uia::UiAction::Scroll) as i32,
+                n.rect.width() * n.rect.height(),
+            )
+        })
     {
-        return Ok((container.center(), "overlay"));
+        return Ok((container.center(), "overlay", container.rect));
     }
     if overlay_nodes.len() >= 3 {
         let l = overlay_nodes.iter().map(|n| n.rect.left).min().unwrap_or(win.left);
@@ -4565,8 +6510,14 @@ pub(crate) fn resolve_scroll_target_point(
         let r = overlay_nodes.iter().map(|n| n.rect.right).max().unwrap_or(win.right);
         let b = overlay_nodes.iter().map(|n| n.rect.bottom).max().unwrap_or(win.bottom);
         if (b - t) >= 80 && (r - l) < (win_w * 75) / 100 {
-            return Ok((((l + r) / 2, (t + b) / 2), "overlay_menu"));
+            let rect = buadive_uia::Rect { left: l, top: t, right: r, bottom: b };
+            return Ok((rect.center(), "overlay_menu", rect));
         }
+    }
+
+    if let Some(doc) = chart_doc.filter(|_| !require_panel_target && !snap.nodes.iter().any(|n|
+        n.has_focus && matches!(n.role.as_str(), "list" | "menu" | "item" | "combo") && !in_rail(n))) {
+        return Ok(gutter(doc));
     }
 
     // 2. Narrow scrollable sub-container (dropdown list, Accounts scroller, modal pane)
@@ -4583,6 +6534,7 @@ pub(crate) fn resolve_scroll_target_point(
                 && !n.rect.is_empty()
                 && n.rect.width() >= 100
                 && n.rect.height() >= 100
+                && !in_rail(n)
                 && n.rect.width() < (win_w * 78) / 100
         })
         .map(|n| {
@@ -4598,34 +6550,61 @@ pub(crate) fn resolve_scroll_target_point(
         .collect();
     scroll_containers.sort_by_key(|(_, sc)| std::cmp::Reverse(*sc));
     if let Some((best, _)) = scroll_containers.first() {
-        return Ok((best.center(), "scrollable_panel"));
+        return Ok((best.center(), "scrollable_panel", best.rect));
     }
 
-    // 3. Narrow floating vertical popup column (e.g. YouTube's right-anchored "Accounts" channel
-    //    switcher where Chromium exposes stacked `menu`/`item`/`link`/`btn` rows inside a ~320px
-    //    overlay without advertising `UiLayer::Menu` or `ScrollPattern`).
+    // 2b. Focused floating popup/group/dialog container (e.g. YouTube's "Accounts" switcher
+    //     exposed as `group "Back Accounts ..." *FOCUS*` whose items are mostly `text` nodes
+    //     rather than >=4 `menu`/`link` rows — MUST beat unfocused sidebars like YouTube's Guide!).
     let top_chrome_cutoff = win.top + 92;
+    let max_popup_w = ((win_w * 35) / 100).clamp(460, 720);
+    if let Some(foc_popup) = snap
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.has_focus
+                && !n.rect.is_empty()
+                && !in_rail(n)
+                && matches!(n.role.as_str(), "group" | "dialog" | "menu" | "list" | "pane")
+                && n.rect.top >= top_chrome_cutoff
+                && n.rect.width() >= 180
+                && n.rect.width() <= max_popup_w + 120
+                && n.rect.height() >= 180
+        })
+        .min_by_key(|n| (n.rect.width() as i64) * (n.rect.height() as i64))
+    {
+        return Ok((foc_popup.center(), "focused_popup", foc_popup.rect));
+    }
+
+    // 3. Narrow floating vertical popup column (e.g. YouTube's "Accounts" channel switcher where
+    //    Chromium exposes stacked `menu`/`item`/`link`/`btn` rows without advertising `UiLayer::Menu`
+    //    or `ScrollPattern`).
+    //    D4.3 CRITICAL: Keep `has_focus` STRICTLY above `menu_role` and `count` so a focused popup
+    //    ALWAYS beats a denser inset sidebar regardless of left/right monitor layout!
     let popup_rows: Vec<&buadive_uia::UiNode> = snap
         .nodes
         .iter()
         .filter(|n| {
             matches!(n.role.as_str(), "menu" | "item" | "link" | "btn")
                 && !n.rect.is_empty()
+                && !in_rail(n)
                 && n.rect.top >= top_chrome_cutoff
                 && n.rect.width() >= 90
-                && n.rect.width() <= 460
+                && n.rect.width() <= max_popup_w
                 && n.rect.height() >= 20
-                && n.rect.height() <= 110
+                && n.rect.height() <= 140
         })
         .collect();
-    let mut best_cluster: Option<(usize, i32, i32, i32, i32, bool)> = None;
+    // (has_focus, has_menu_role, count, l, t, r, b)
+    let mut best_cluster: Option<(bool, bool, usize, i32, i32, i32, i32)> = None;
     for anchor in &popup_rows {
         let mut count = 0usize;
         let mut l = anchor.rect.left;
         let mut r = anchor.rect.right;
         let mut t = anchor.rect.top;
         let mut b = anchor.rect.bottom;
-        let mut has_focus_or_menu = anchor.has_focus || matches!(anchor.role.as_str(), "menu" | "item");
+        let mut has_focus = anchor.has_focus;
+        let mut has_menu_role = anchor.role == "menu";
         for other in &popup_rows {
             if (other.rect.left - anchor.rect.left).abs() <= 48
                 && (other.rect.right - anchor.rect.right).abs() <= 64
@@ -4635,39 +6614,49 @@ pub(crate) fn resolve_scroll_target_point(
                 r = r.max(other.rect.right);
                 t = t.min(other.rect.top);
                 b = b.max(other.rect.bottom);
-                has_focus_or_menu |= other.has_focus || matches!(other.role.as_str(), "menu" | "item");
+                has_focus |= other.has_focus;
+                has_menu_role |= other.role == "menu";
             }
         }
         let span_h = b - t;
         let span_w = r - l;
-        // Prefer right/center-anchored popups (like YouTube Accounts on right side) over a fixed left nav bar,
-        // unless the cluster explicitly contains menu/item rows or focused elements.
-        let is_left_edge_sidebar = l <= win.left + 32 && !has_focus_or_menu;
-        if count >= 4 && span_h >= 160 && span_w <= 480 && !is_left_edge_sidebar {
+        // Exclude unfocused flush-left navigation sidebars; focused columns are ALWAYS eligible
+        // even when mirrored onto the left side of the window!
+        let is_unfocused_left_edge = l <= win.left + 32 && !has_focus && !has_menu_role;
+        if count >= 4 && span_h >= 160 && span_w <= max_popup_w + 40 && !is_unfocused_left_edge {
+            let key = (has_focus, has_menu_role, count);
             let take = match best_cluster {
                 None => true,
-                Some((bc, _, _, _, _, bfm)) => (has_focus_or_menu, count) > (bfm, bc),
+                Some((bf, bm, bc, ..)) => key > (bf, bm, bc),
             };
             if take {
-                best_cluster = Some((count, l, t, r, b, has_focus_or_menu));
+                best_cluster = Some((has_focus, has_menu_role, count, l, t, r, b));
             }
         }
     }
-    if let Some((_, l, t, r, b, _)) = best_cluster {
-        return Ok((((l + r) / 2, (t + b) / 2), "popup_column"));
+    if let Some((_, _, _, l, t, r, b)) = best_cluster {
+        let rect = buadive_uia::Rect { left: l, top: t, right: r, bottom: b };
+        return Ok((rect.center(), "popup_column", rect));
     }
 
     // 4. Focused control inside a dropdown/list below the top bar
     if let Some(foc) = snap.nodes.iter().find(|n| {
         n.has_focus
             && !n.rect.is_empty()
+            && !in_rail(n)
             && n.rect.top > top_chrome_cutoff
             && matches!(n.role.as_str(), "menu" | "list" | "item" | "combo")
     }) {
-        return Ok((foc.center(), "focused_list"));
+        return Ok((foc.center(), "focused_list", foc.rect));
     }
 
-    Ok((win.center(), "window_center"))
+    if require_panel_target {
+        return Err(anyhow!(
+            "panel_unresolved: active list or popup could not be resolved; refusing to scroll window center"
+        ));
+    }
+
+    Ok((win.center(), "window_center", win))
 }
 
 #[cfg(test)]
@@ -4706,13 +6695,13 @@ mod tests {
         let mut before = None;
         for (said, pages, adds) in jobs {
             crate::opening::new_job();
-            let mut snap = uia.snapshot_foreground(90).await.ok();
+            let mut snap = uia.snapshot_foreground(VIEW_NODES).await.ok();
             for (plan, url) in *pages {
                 crate::opening::heard(said, *plan > 0);
                 if let Some(url) = url.strip_prefix("user:") {
                     super::AppCatalog::open_url(url).unwrap();
                     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-                    snap = uia.snapshot_foreground(90).await.ok();
+                    snap = uia.snapshot_foreground(VIEW_NODES).await.ok();
                     continue;
                 }
                 let started = std::time::Instant::now();
@@ -4721,7 +6710,7 @@ mod tests {
                 println!("  {url}: {} in {} ms", done.as_ref().map_or_else(|e| format!("{e:#}"), |d| d.output.clone()), started.elapsed().as_millis());
                 // Titles change now, as they do while the AI thinks.
                 tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
-                snap = uia.snapshot_foreground(90).await.ok();
+                snap = uia.snapshot_foreground(VIEW_NODES).await.ok();
             }
             let front = uia.foreground_window_info().await.unwrap();
             let asked = std::time::Instant::now();
@@ -4995,12 +6984,13 @@ mod tests {
         let ann = parse_annotation_args(
             &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
             Some(&snap),
+            None,
         )
         .unwrap();
         assert_eq!(ann.len(), 2); // Box + pointer Arrow!
 
         let circle = parse_annotation_args(
-            &serde_json::json!({"items": [{"type": "circle", "x": 300, "y": 400, "width": 260, "height": 200}]}), None,
+            &serde_json::json!({"items": [{"type": "circle", "x": 300, "y": 400, "width": 260, "height": 200}]}), None, None,
         )
         .unwrap();
         assert!(matches!(circle[0], AnnotationItem::Circle { cx: 430, cy: 500, rx: 130, ry: Some(100), .. }));
@@ -5064,6 +7054,37 @@ mod tests {
             ..Default::default()
         };
 
+        // Vary the event order and delay. Neither instructions nor a matching
+        // control in another window may release the queued action.
+        for delay in 1..=24 {
+            let mut board = UiSnapshot::default();
+            board.nodes.push(mk_node("e1", "text", "Wait for Relay online", None));
+            board.nodes.push(mk_node("e2", "btn", "Relay online", None));
+            board.nodes.push(mk_node("e3", "text", "Relay online soon", None));
+            let initial = board.clone();
+            let gate = parse_dom_watch_spec(&serde_json::json!({"wait_for_exact":"Relay online"}), None).unwrap();
+            for tick in 0..=delay {
+                if tick == delay {
+                    board.nodes[2].name = " RELAY ONLINE ".into();
+                }
+                assert_eq!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_some(), tick == delay);
+            }
+            board.window.hwnd += 1;
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+            board.window.hwnd = initial.window.hwnd;
+            board.nodes.push(mk_node("e4", "text", "Relay online", None));
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+        }
+
+        let mut old = UiSnapshot::default();
+        old.nodes.push(mk_node("e1", "text", "Build 12: running", None));
+        let mut new = old.clone();
+        new.nodes[0].name = "Build 12: not ready".into();
+        assert!(new_status_candidate("ready", &old, &new));
+        assert!(!new_status_candidate("ready", &new, &new));
+        let gate = parse_dom_watch_spec(&serde_json::json!({"wait_for_exact":"ready"}), None).unwrap();
+        assert!(eval_dom_watch_predicate(&gate, &new, Some(&old)).is_none());
+
         let mut round = UiSnapshot::default();
         let alternatives = serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
         let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
@@ -5075,6 +7096,15 @@ mod tests {
         assert!(eval_dom_watch_predicate(&spec, &round, None).unwrap().contains("e3"));
         round.nodes[1].is_enabled = true;
         assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
+
+        // A phrase split across nodes, a name then its status, still matches.
+        let mut row = UiSnapshot::default();
+        row.nodes.push(mk_node("e1", "text", "Samir Farah", None));
+        row.nodes.push(mk_node("e2", "text", "Declined", None));
+        let declined = parse_dom_watch_spec(&serde_json::json!({"wait_for":"Samir Farah declined"}), None).unwrap();
+        assert!(eval_dom_watch_predicate(&declined, &row, None).is_some());
+        row.nodes[1].name = "Pending".into();
+        assert!(eval_dom_watch_predicate(&declined, &row, None).is_none());
 
         // 1. wait_for: triggers exact moment "DESCEND" button appears
         let mut s1 = UiSnapshot::default();
@@ -5131,6 +7161,73 @@ mod tests {
         )
         .unwrap();
         assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+    }
+
+    #[test]
+    fn page_excerpt_keeps_matching_lines_with_their_surroundings() {
+        let text = "Orders\nOrders\n\u{fffc}\nNotes\nWindow 12:00 - 14:00\nReplaces 15:00 - 18:00\nFooter A\nFooter B\nFooter C\nFooter D\nHelp\nContact";
+        let all = page_excerpt(text, None, 4000);
+        assert!(all.starts_with("[PAGE TEXT") && all.contains("Orders\nNotes"), "{all}");
+        let found = page_excerpt(text, Some("window 12"), 4000);
+        assert!(found.contains("Notes\nWindow 12:00 - 14:00\nReplaces") && !found.contains("Footer C"), "{found}");
+        assert!(page_excerpt(text, Some("Contact details"), 4000).contains("Help\nContact"));
+        assert!(page_excerpt(text, Some("zebra"), 4000).starts_with("No line"));
+        assert!(page_excerpt(text, None, 10).contains("narrow it with find"));
+    }
+
+    #[test]
+    fn watches_read_what_the_page_shows_and_follow_renumbered_elements() {
+        let at = |id: &str, role: &str, name: &str, rect: (i32, i32, i32, i32)| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 },
+            is_enabled: true,
+            ..Default::default()
+        };
+        let watch = |args: serde_json::Value, snap: &UiSnapshot| parse_dom_watch_spec(&args, Some(snap)).unwrap();
+
+        // The page address mentions the event; the page does not yet.
+        let mut page = UiSnapshot::default();
+        let mut doc = at("e1", "doc", "Shop scene", (0, 0, 800, 600));
+        doc.value = Some("127.0.0.1:15091/rt_cue_at_the_door_a?episode=1".into());
+        page.nodes.push(doc);
+        let door = watch(serde_json::json!({"wait_for":"door"}), &page);
+        assert!(eval_dom_watch_predicate(&door, &page, Some(&page)).is_none());
+        let route = watch(serde_json::json!({"wait_for":"/rt_cue_at_the_door_a"}), &page);
+        assert!(eval_dom_watch_predicate(&route, &page, Some(&page)).is_some());
+
+        // A relay panel keeps its own name while its lines and ids change.
+        page.nodes.push(at("e2", "group", "Booth relay", (500, 0, 800, 200)));
+        page.nodes.push(at("e3", "text", "Stage: 0:12", (520, 20, 700, 40)));
+        let relay = watch(serde_json::json!({"watch_name":"Booth relay","until_change":true}), &page);
+        let mut later = page.clone();
+        later.nodes[1].id = "e9".into();
+        later.nodes[2].name = "Stage: 0:13".into();
+        assert!(eval_dom_watch_predicate(&relay, &later, Some(&page)).is_none(), "a clock is not news");
+        later.nodes.push(at("e10", "text", "The shop door opens.", (520, 50, 700, 70)));
+        let hit = eval_dom_watch_predicate(&relay, &later, Some(&page)).unwrap();
+        assert!(hit.contains("The shop door opens."), "{hit}");
+        assert!(!relay.reports_absence(&later));
+
+        // `e3` now names a different element; the watch still follows the text it was given.
+        let score = watch(serde_json::json!({"watch_id":"e3","current_value":"Stage: 0:12"}), &page);
+        let mut shuffled = page.clone();
+        shuffled.nodes[2].id = "e4".into();
+        shuffled.nodes.push(at("e3", "btn", "GO", (0, 500, 60, 560)));
+        assert!(eval_dom_watch_predicate(&score, &shuffled, Some(&page)).is_none());
+
+        // A developer id only counts for a control shown by that id.
+        let mut ids = UiSnapshot::default();
+        let mut button = at("e1", "btn", "Save", (0, 0, 10, 10));
+        button.automation_id = "open-door".into();
+        ids.nodes.push(button);
+        let by_id = watch(serde_json::json!({"wait_for":"door"}), &ids);
+        assert!(eval_dom_watch_predicate(&by_id, &ids, Some(&ids)).is_none());
+        ids.nodes[0].name.clear();
+        assert!(eval_dom_watch_predicate(&by_id, &ids, Some(&ids)).is_some());
+        let gone = watch(serde_json::json!({"wait_gone":"Spinner"}), &ids);
+        assert!(gone.reports_absence(&ids));
     }
 
     #[test]
@@ -5226,4 +7323,655 @@ mod reaching_others {
         assert!(on_top(&[node("item", "Chat list", (0, 0, 600, 900))], &row, at).is_none());
         assert!(on_top(&[], &row, at).is_none());
     }
+}
+
+#[test]
+fn browser_focus_filters_drag_helpers_and_process_substrings() {
+    let mut main = WindowInfo {
+        hwnd: 1, title: "Main: Repo".into(), process_name: "Dia".into(),
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 1200, bottom: 800 },
+        ..Default::default()
+    };
+    let helper = WindowInfo { title: "Dia New Window Drag Destination".into(),
+        hwnd: 2, is_foreground: true, ..main.clone() };
+    let other = WindowInfo { process_name: "Obsidian".into(), ..main.clone() };
+    assert!(best_browser_window(vec![other, helper.clone()]).is_none());
+    main.is_minimized = true;
+    assert_eq!(best_browser_window(vec![helper, main]).unwrap().hwnd, 1);
+}
+
+#[test]
+fn window_matches_query_handles_open_list_process_suffixes() {
+    let paint = WindowInfo {
+        hwnd: 10,
+        title: "Untitled - Paint".into(),
+        process_name: "mspaint.exe".into(),
+        ..Default::default()
+    };
+    let rdp = WindowInfo {
+        hwnd: 11,
+        title: "Remote Desktop Connection".into(),
+        process_name: "mstsc.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(&paint, "untitled - paint (mspaint)"));
+    assert!(window_matches_query(&paint, "paint (mspaint.exe)"));
+    assert!(window_matches_query(&paint, "paint"));
+    assert!(!window_matches_query(&paint, "untitled - paint (chrome)"));
+    assert!(window_matches_query(&rdp, "remote desktop connection (mstsc)"));
+    assert!(window_matches_query(&rdp, "mstsc"));
+}
+
+#[test]
+fn studio_rail_is_not_a_popup_and_document_center_avoids_chart() {
+    use buadive_uia::{Rect, UiLayer};
+    let mut s = UiSnapshot::default();
+    s.window.rect = Rect {left:0,top:0,right:3072,bottom:1824};
+    s.nodes.push(UiNode { role:"menu".into(), automation_id:"main-menu".into(),
+        layer:Some(UiLayer::Menu), rect:Rect {left:500,top:600,right:890,bottom:1416}, ..Default::default() });
+    s.nodes.push(UiNode {id:"e16".into(),role:"doc".into(),has_focus:true,
+        value:Some("https://studio.youtube.com/video/abc/analytics/hub".into()),
+        rect:Rect {left:448,top:104,right:3072,bottom:1800}, ..Default::default() });
+    for (id,point) in [(None,None),(Some("e16"),None),(None,Some((1760,952)))] {
+        let ((x,_),kind) = resolve_scroll_target_point(&s,id,None,point).unwrap();
+        assert_eq!(kind, "document_gutter");
+        assert!(x > 2900 && x < 3072);
+    }
+    assert!(resolve_scroll_target_detailed(&s,None,None,None,true,None).is_err());
+}
+
+#[test]
+fn scroll_ticks_normalize_pixel_values_and_clamp_overshooting_notches() {
+    assert_eq!(normalize_scroll_ticks(0), 3);
+    assert_eq!(normalize_scroll_ticks(2), 2);
+    assert_eq!(normalize_scroll_ticks(3), 3);
+    assert_eq!(normalize_scroll_ticks(6), 6);
+    assert_eq!(normalize_scroll_ticks(15), 8);
+    // Pixel-style LLM amounts (>= 30) convert smoothly (~150px/notch) instead of scrolling 10 pages!
+    assert_eq!(normalize_scroll_ticks(300), 2);
+    assert_eq!(normalize_scroll_ticks(500), 3);
+    assert_eq!(normalize_scroll_ticks(650), 4);
+    assert_eq!(normalize_scroll_ticks(2000), 8);
+}
+
+#[test]
+fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monitor_coords() {
+    let mut upper_win = UiSnapshot::default();
+    upper_win.window.rect = buadive_uia::Rect {
+        left: -381,
+        top: -2171,
+        right: 3481,
+        bottom: -61,
+    };
+
+    // Gemini-style `rect: [x1, y1, x2, y2]` with top-level color inheritance
+    let tr = ShotTransform {
+        orig_left: -381,
+        orig_top: -2171,
+        orig_width: 3862,
+        orig_height: 2110,
+        img_width: 854,
+        img_height: 467,
+    };
+    let args = serde_json::json!({
+        "color": "#ffaa00",
+        "items": [{"label": "Releases (6)", "rect": [2210, -960, 2620, -760]}]
+    });
+    let parsed = parse_annotation_args(&args, Some(&upper_win), Some(tr)).unwrap();
+    assert_eq!(parsed.len(), 1);
+    match &parsed[0] {
+        AnnotationItem::Box { x, y, width, height, color, label, .. } => {
+            assert_eq!((*x, *y, *width, *height), (2210, -960, 410, 200));
+            assert_eq!(color.as_deref(), Some("#ffaa00"));
+            assert_eq!(label.as_deref(), Some("Releases (6)"));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+
+    // Zero-math `img_rect` converts exact 480p image pixels -> exact upper-monitor screen coords!
+    let img_args = serde_json::json!({
+        "img_rect": [570, 270, 665, 318],
+        "label": "Releases"
+    });
+    let img_parsed = parse_annotation_args(&img_args, Some(&upper_win), Some(tr)).unwrap();
+    match &img_parsed[0] {
+        AnnotationItem::Box { x, y, width, height, .. } => {
+            assert_eq!((*x, *y, *width, *height), (2197, -951, 429, 217));
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+    assert_eq!(extract_annotation_uia_keyword("Releases (6)").as_deref(), Some("Releases"));
+    assert_eq!(extract_annotation_uia_keyword("Releases section").as_deref(), Some("Releases"));
+
+    // Wrong-monitor unconverted positive coords on upper monitor MUST be rejected
+    let oob = serde_json::json!({
+        "items": [{"label": "1 star", "x": 608, "y": 55, "width": 61, "height": 17}]
+    });
+    assert!(parse_annotation_args(&oob, Some(&upper_win), Some(tr)).is_err());
+}
+
+/// Computes a clamped square native-pixel crop region (`crop_side x crop_side`) centered on
+/// `center` strictly inside `win_rect` (supports negative multi-monitor coordinates cleanly).
+fn compute_foveated_crop(
+    center: (i32, i32),
+    win_rect: (i32, i32, i32, i32),
+    crop_side: i32,
+) -> (i32, i32, i32, i32) {
+    let (wl, wt, wr, wb) = win_rect;
+    let ww = (wr - wl).max(1);
+    let wh = (wb - wt).max(1);
+    let cw = crop_side.clamp(64, ww);
+    let ch = crop_side.clamp(64, wh);
+    let mut left = center.0 - cw / 2;
+    let mut top = center.1 - ch / 2;
+    if left < wl {
+        left = wl;
+    }
+    if top < wt {
+        top = wt;
+    }
+    if left + cw > wr {
+        left = (wr - cw).max(wl);
+    }
+    if top + ch > wb {
+        top = (wb - ch).max(wt);
+    }
+    (left, top, left + cw, top + ch)
+}
+
+/// Where to search for a visual target: the element named by `"in"`, else the game, video
+/// or canvas the page is mostly made of. `None` searches the whole window.
+fn visual_area(args: &Value, snap: Option<&UiSnapshot>) -> Option<buadive_uia::Rect> {
+    let snap = snap?;
+    let within = args.get("in").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    within
+        .and_then(|key| snap.find_node(Some(key), Some(key)))
+        .map(|n| n.rect)
+        .filter(|r| r.width() >= 64 && r.height() >= 64)
+        .or_else(|| crate::harness::media_region(snap))
+}
+
+/// Two-stage foveated local visual grounding via `Dive-Vision-0.8B` (Skydive-style local hands):
+/// 1. Stage 1 (Coarse): captures a `480p` frame of `area` (default: the foreground window)
+///    and locates coarse `(cx, cy)`.
+/// 2. Stage 2 (1:1 Native Zoom): captures a `448x448` native-pixel region centered on `(cx, cy)`
+///    when the searched area is large, and refines `(fx, fy)`.
+async fn ground_visual_foveated(
+    desc: &str,
+    area: Option<buadive_uia::Rect>,
+) -> Option<((i32, i32), u64, bool)> {
+    let scope = area.map_or(ScreenshotScope::Window, |r| ScreenshotScope::Region {
+        left: r.left,
+        top: r.top,
+        width: r.width(),
+        height: r.height(),
+    });
+    let shot = tokio::task::spawn_blocking(move || {
+        capture_screenshot(ScreenResolution::P480, scope, &[])
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let effective_rect = (
+        shot.orig_left,
+        shot.orig_top,
+        shot.orig_left + shot.orig_width,
+        shot.orig_top + shot.orig_height,
+    );
+    let (coarse_pt, ms1) = tokio::time::timeout(
+        Duration::from_millis(4000),
+        buadive_providers::shared_onejev().locate_visual_point(
+            desc,
+            &shot.base64_data,
+            effective_rect,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()??;
+
+    // Stage 2: 1:1 native pixel crop refinement on large/high-DPI/4K windows (>1600x1050) where
+    // 480p downscales >2x. On standard <=1600x1050 windows, Dive-Vision v2.5's single-stage 480p
+    // pass already achieves 90.7% zero-shot ScreenSpot with 2x faster latency!
+    let win_w = effective_rect.2 - effective_rect.0;
+    let win_h = effective_rect.3 - effective_rect.1;
+    if win_w > 1600 || win_h > 1050 {
+        let crop_rect = compute_foveated_crop(coarse_pt, effective_rect, 448);
+        let scope = ScreenshotScope::Region {
+            left: crop_rect.0,
+            top: crop_rect.1,
+            width: crop_rect.2 - crop_rect.0,
+            height: crop_rect.3 - crop_rect.1,
+        };
+        if let Ok(Ok(zoom_shot)) = tokio::task::spawn_blocking(move || {
+            capture_screenshot(ScreenResolution::P480, scope, &[])
+        })
+        .await
+        {
+            if let Ok(Ok(Some((fine_pt, ms2)))) = tokio::time::timeout(
+                Duration::from_millis(2000),
+                buadive_providers::shared_onejev().locate_visual_point(
+                    desc,
+                    &zoom_shot.base64_data,
+                    crop_rect,
+                ),
+            )
+            .await
+            {
+                return Some((fine_pt, ms1 + ms2, true));
+            }
+        }
+    }
+    Some((coarse_pt, ms1, false))
+}
+
+#[test]
+fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
+    // Upper-right negative-Y monitor [1920, -1080 .. 3840, 0]
+    let mon = (1920, -1080, 3840, 0);
+    // Near top-left corner: must stay strictly inside window bounds
+    let tl = compute_foveated_crop((1960, -1050), mon, 448);
+    assert_eq!(tl, (1920, -1080, 2368, -632));
+    // Near bottom-right corner: must not spill past bottom or right
+    let br = compute_foveated_crop((3810, -20), mon, 448);
+    assert_eq!(br, (3392, -448, 3840, 0));
+    // Center point: exact 448x448 tile around center
+    let mid = compute_foveated_crop((2880, -540), mon, 448);
+    assert_eq!(mid, (2656, -764, 3104, -316));
+}
+
+/// The one enabled, unprotected control named exactly `label`, if there is only one.
+fn only_exact_match(found: Vec<UiNode>, label: &str) -> Option<UiNode> {
+    let mut exact = found.into_iter().filter(|n| {
+        n.is_enabled
+            && !n.is_protected
+            && !n.rect.is_empty()
+            && n.name.trim().eq_ignore_ascii_case(label)
+    });
+    let first = exact.next()?;
+    exact.next().is_none().then_some(first)
+}
+
+#[test]
+fn a_looked_up_control_must_match_exactly_and_uniquely() {
+    let node = |name: &str, is_enabled: bool| UiNode {
+        name: name.into(),
+        is_enabled,
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 10, bottom: 10 },
+        ..Default::default()
+    };
+    let found = |nodes: Vec<UiNode>| only_exact_match(nodes, "Next page").map(|n| n.name);
+    assert_eq!(found(vec![node("Next page of orders", true), node("Next Page", true)]).as_deref(), Some("Next Page"));
+    assert_eq!(found(vec![node("Next page", true), node("Next page", true)]), None);
+    assert_eq!(found(vec![node("Next page", false)]), None);
+}
+
+// A scrollable document is interactive in UIA, but its center is unrelated
+// to the point located by vision. Preserve that point on custom surfaces.
+fn visual_control_at(nodes: &[UiNode], pt: (i32, i32)) -> Result<Option<&UiNode>> {
+    let mut hit = None;
+    for node in nodes.iter().filter(|n| n.rect.contains_point(pt.0, pt.1)) {
+        anyhow::ensure!(!node.is_protected, "Protected visual target");
+        if !node.is_interactive() || matches!(node.role.as_str(), "doc" | "pane" | "window" | "group") {
+            continue;
+        }
+        if hit.is_none_or(|prev: &UiNode| node.rect.area() < prev.rect.area()) {
+            hit = Some(node);
+        }
+    }
+    anyhow::ensure!(hit.is_none_or(|n| n.is_enabled), "Disabled visual target");
+    Ok(hit)
+}
+
+#[test]
+fn visual_points_do_not_snap_to_page_centers() {
+    let mut nodes = vec![UiNode {
+        role: "doc".into(), actions: vec![buadive_uia::UiAction::Scroll], is_enabled: true,
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 800, bottom: 600 },
+        ..Default::default()
+    }];
+    assert!(visual_control_at(&nodes, (30, 40)).unwrap().is_none());
+    nodes.push(UiNode {
+        role: "btn".into(), is_enabled: true,
+        rect: buadive_uia::Rect { left: 20, top: 30, right: 60, bottom: 50 },
+        ..Default::default()
+    });
+    assert_eq!(visual_control_at(&nodes, (30, 40)).unwrap().unwrap().role, "btn");
+    nodes[1].is_enabled = false;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+    nodes[1].is_protected = true;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn independent_target(nodes: &[UiNode], x: i32, y: i32) -> Result<Option<&UiNode>> {
+    use buadive_uia::UiAction;
+    let mut candidates = nodes.iter().filter(|node| node.rect.contains_point(x, y)
+        && (node.is_protected || node.role == "edit" || node.actions.iter().any(|a|
+            matches!(a, UiAction::Invoke | UiAction::Select | UiAction::Toggle))));
+    anyhow::ensure!(!candidates.clone().any(|n| !n.is_enabled || n.is_protected),
+        "Protected or disabled target");
+    let Some(target) = candidates.clone().min_by_key(|n| n.rect.area()) else { return Ok(None) };
+    anyhow::ensure!(!candidates.any(|n| n.id != target.id && n.rect.area() == target.rect.area()),
+        "Ambiguous controls under the agent cursor");
+    Ok(Some(target))
+}
+
+#[test]
+#[cfg(any(windows, target_os = "linux"))]
+fn independent_click_respects_hit_bounds_and_protection() {
+    let button = UiNode {
+        id: "button".into(), actions: vec![buadive_uia::UiAction::Invoke],
+        is_enabled: true, rect: buadive_uia::Rect { left: 10, top: 20, right: 90, bottom: 60 },
+        ..Default::default()
+    };
+    let mut nodes = vec![button.clone()];
+    assert_eq!(independent_target(&nodes, 20, 30).unwrap().unwrap().id, "button");
+    assert!(independent_target(&nodes, 9, 30).unwrap().is_none());
+    nodes.push(UiNode { id: "other".into(), ..button });
+    assert!(independent_target(&nodes, 20, 30).is_err());
+    nodes[1].rect.right = 40;
+    nodes[1].is_protected = true;
+    assert!(independent_target(&nodes, 20, 30).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn open_app_mac_owner() {
+    for (query, owner, title, hwnd, expected) in [
+        ("Dia", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Blender", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Slack", "BUAMediaProbe", "Blender Manual", 1, false),
+        ("Dia", "Dia", "Schedule", 1, true),
+        ("Files.app", "Files", "", 1, true),
+        ("Files.app", "Finder", "", 1, false),
+        ("files", "Finder", "", 1, true),
+        ("Dia.app", "Dia", "", 1, true),
+        ("Dia", "Obsidian", "Dia", 1, false),
+        ("OBS Studio", "OBS", "", 1, true),
+        ("VS Code", "Visual Studio Code", "", 1, true),
+        ("Dia", "Dia Helper", "Schedule", 1, false),
+        ("Dia", "MyDia", "Schedule", 1, false),
+        ("Blender", "", "Blender", 1, false),
+        ("Slack", "Slack", "", 1, true),
+        ("Slack", "Slack", "Schedule", 0, false),
+        ("Slack", "Slack", "Schedule", -1, false),
+        ("Slack", "Slack", "Schedule", u32::MAX as isize + 1, false),
+        ("Slack", "Slack", "BUADive Cursor", 1, false),
+        ("Chrome", "Google Chrome", "Schedule", 1, true),
+        ("Google Chrome.app", " Google Chrome ", "", 1, true),
+        ("vs code", "Code", "Schedule", 1, true),
+        ("calc", "Calculator", "Schedule", 1, true),
+        ("wt", "Terminal", "Schedule", 1, true),
+        ("msedge", "Microsoft Edge", "Schedule", 1, true),
+        ("Teams", "Microsoft Teams", "Schedule", 1, true),
+        ("OBS", "OBS Studio", "Schedule", 1, true),
+        ("Brave", "Brave Browser", "Schedule", 1, true),
+    ] {
+        let w = WindowInfo {
+            hwnd, process_name: owner.into(), title: title.into(), ..Default::default()
+        };
+        let request = AppCatalog::default().macos_open_app(query).unwrap();
+        assert_eq!(mac_app_matches(&w, &request.names().unwrap()), expected, "{query}: {w:?}");
+    }
+}
+
+#[test]
+fn open_app_reuses_running_windows_of_desktop_entry_names() {
+    // XDG display name resolved from /usr/share/applications/firefox-esr.desktop.
+    let keys = app_window_keys_for("Firefox ESR Web Browser", Some("desktop:firefox-esr.desktop"));
+    assert!(keys.contains(&"firefox".to_string()));
+    assert!(keys.contains(&"firefox-esr".to_string()));
+    assert!(!keys.contains(&"browser".to_string()));
+    assert!(!keys.contains(&"web".to_string()));
+    assert!(is_reuse_window_app(&keys));
+
+    let minimized = WindowInfo {
+        hwnd: 0x4400017,
+        title: "Dashboard | Zero-Bot.net — Mozilla Firefox".into(),
+        process_name: "firefox-esr".into(),
+        is_minimized: true,
+        ..Default::default()
+    };
+    assert!(window_matches_app(&minimized, &keys));
+
+    // Generic words must not make unrelated apps look like the requested one.
+    let brave = WindowInfo {
+        hwnd: 0x7e00004,
+        title: "Web Browser — Brave".into(),
+        process_name: "brave".into(),
+        ..Default::default()
+    };
+    assert!(!window_matches_app(&brave, &keys));
+    let untitled = WindowInfo {
+        hwnd: 1,
+        title: String::new(),
+        process_name: "firefox-esr".into(),
+        ..Default::default()
+    };
+    assert!(!window_matches_app(&untitled, &keys));
+}
+
+#[test]
+fn open_app_reuse_keys_cover_short_aliases_and_plain_names() {
+    assert!(is_reuse_window_app(&app_window_keys_for("firefox", None)));
+    assert!(is_reuse_window_app(&app_window_keys_for("obs", None)));
+    assert!(!is_reuse_window_app(&app_window_keys_for("Notepad", None)));
+
+    let obs = WindowInfo {
+        hwnd: 2,
+        title: "OBS 30.2.3 - Profile: Untitled".into(),
+        process_name: "obs64.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_app(&obs, &app_window_keys_for("obs", None)));
+
+    // A three-letter key only matches a whole title word, not a substring.
+    let essay = WindowInfo {
+        hwnd: 3,
+        title: "My essay draft — Writer".into(),
+        process_name: "soffice".into(),
+        ..Default::default()
+    };
+    assert!(!window_matches_app(&essay, &["esr".to_string()]));
+}
+
+#[test]
+fn append_type_text_preserves_focused_caret_and_moves_to_end_when_refocusing() {
+    // Already-focused field in the foreground window: skip center click so caret stays put.
+    assert!(should_preserve_caret_without_click(false, true, 42, Some(42)));
+    assert!(should_preserve_caret_without_click(false, true, 0, None));
+    // Clear=true, unfocused field, or different foreground window must focus/click normally.
+    assert!(!should_preserve_caret_without_click(true, true, 42, Some(42)));
+    assert!(!should_preserve_caret_without_click(false, false, 42, Some(42)));
+    assert!(!should_preserve_caret_without_click(false, true, 42, Some(99)));
+    // When clicking to refocus a non-empty edit box for append, move caret to end first.
+    assert!(should_move_caret_to_end(false, false, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(false, true, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(true, false, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(false, false, Some("   ")));
+    assert!(!should_move_caret_to_end(false, false, None));
+}
+
+/// Returns `true` when raw coordinate `(cx, cy)` falls far outside `win` (or drops a negative
+/// multi-monitor coordinate sign), catching stray desktop clicks.
+fn is_off_window_click(win: buadive_uia::Rect, cx: i32, cy: i32) -> bool {
+    if win.is_empty() {
+        return false;
+    }
+    let margin = 120;
+    let dropped_y_sign = win.bottom < 0 && cy > 0;
+    let dropped_x_sign = win.right < 0 && cx > 0;
+    let way_outside = cx < win.left - margin
+        || cx > win.right + margin
+        || cy < win.top - margin
+        || cy > win.bottom + margin;
+    dropped_y_sign || dropped_x_sign || way_outside
+}
+
+/// Blocks off-window raw coordinate clicks unless the point hits a verified system HUD overlay
+/// (e.g. macOS `screencaptureui`, `ControlCenter`, `SystemUIServer`, `NotificationCenter`,
+/// `Spotlight`).
+fn should_block_off_window_click(
+    win: buadive_uia::Rect,
+    cx: i32,
+    cy: i32,
+    hits_system_hud: bool,
+) -> bool {
+    is_off_window_click(win, cx, cy) && !hits_system_hud
+}
+
+#[test]
+fn off_window_click_guard_allows_verified_system_hud_and_blocks_other_off_window_points() {
+    let win = buadive_uia::Rect { left: 186, top: 77, right: 1326, bottom: 797 };
+    // Inside window: never blocked.
+    assert!(!should_block_off_window_click(win, 910, 532, false));
+    // Far outside window (e.g. Cmd+Shift+5 bar at bottom or Control Center at top-right):
+    // blocked unless hitting a verified system HUD.
+    assert!(should_block_off_window_click(win, 755, 935, false));
+    assert!(!should_block_off_window_click(win, 755, 935, true));
+    assert!(should_block_off_window_click(win, 1490, 16, false));
+    assert!(!should_block_off_window_click(win, 1490, 16, true));
+
+    // Upper-monitor sign drop (active window y < 0, clicked y > 0): still blocked when non-HUD.
+    let upper = buadive_uia::Rect { left: 0, top: -1080, right: 1920, bottom: -40 };
+    assert!(should_block_off_window_click(upper, 500, 400, false));
+    assert!(!should_block_off_window_click(upper, 500, 400, true));
+}
+
+#[test]
+fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
+    let t3 = WindowInfo {
+        hwnd: 101,
+        title: "BUADive-Computer / Build BUADive-Computer: Pure-Rust Windows Computer-Use Agent".into(),
+        process_name: "T3 Code (Beta).exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(
+        &t3,
+        "buadive-computer / build buad… (t3 code (beta))"
+    ));
+    assert!(window_matches_query(
+        &t3,
+        "buadive-computer / build buadive-computer: pure-rust windows computer…"
+    ));
+
+    let dia = WindowInfo {
+        hwnd: 102,
+        title: "Main: Untitled document - Google Docs".into(),
+        process_name: "Dia.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(&dia, "main: untitled document - goo… (dia)"));
+
+    let crop_args = serde_json::json!({
+        "window": "Main: Video comments - YouTube Studio",
+        "crop": { "x": 500, "y": -1500, "width": 700, "height": 800 }
+    });
+    assert!(matches!(
+        parse_region_scope(&crop_args, None),
+        Some(ScreenshotScope::Region {
+            left: 500,
+            top: -1500,
+            width: 700,
+            height: 800
+        })
+    ));
+}
+
+fn format_list_apps_result(
+    list: &[buadive_cursor::InstalledApp],
+    total: usize,
+) -> (String, String) {
+    let shown = list.len();
+    let summary = if total > shown {
+        format!("Listed {} of {} installed apps", shown, total)
+    } else {
+        format!("Listed {} installed apps", shown)
+    };
+    let output = if list.is_empty() {
+        "No matching installed apps found.".into()
+    } else {
+        let mut out = list
+            .iter()
+            .map(|a| format!("- {} ({})", a.name, a.source))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if total > shown {
+            out.push_str(&format!(
+                "\n(Showing {} of {} matching apps; pass {{\"query\": \"...\"}} to filter.)",
+                shown, total
+            ));
+        }
+        out
+    };
+    (summary, output)
+}
+
+#[test]
+fn list_apps_formatting_notes_truncation_only_when_total_exceeds_shown() {
+    let app = |name: &str| buadive_cursor::InstalledApp {
+        name: name.to_string(),
+        launch_target: format!("/Applications/{name}.app"),
+        source: "app".to_string(),
+    };
+
+    // Empty result
+    let (summary, output) = format_list_apps_result(&[], 0);
+    assert_eq!(summary, "Listed 0 installed apps");
+    assert_eq!(output, "No matching installed apps found.");
+
+    // Non-truncated result keeps exact existing output
+    let two = vec![app("Alpha"), app("Beta")];
+    let (summary, output) = format_list_apps_result(&two, 2);
+    assert_eq!(summary, "Listed 2 installed apps");
+    assert_eq!(output, "- Alpha (app)\n- Beta (app)");
+
+    // Exact boundary (24 of 24) is not truncated
+    let twenty_four: Vec<_> = (1..=24).map(|i| app(&format!("App {i:02}"))).collect();
+    let (summary, output) = format_list_apps_result(&twenty_four, 24);
+    assert_eq!(summary, "Listed 24 installed apps");
+    assert!(!output.contains("Showing"));
+
+    // Truncated result appends concise filter hint and reports totals
+    let (summary, output) = format_list_apps_result(&twenty_four, 94);
+    assert_eq!(summary, "Listed 24 of 94 installed apps");
+    assert!(output.starts_with("- App 01 (app)\n"));
+    assert!(output.ends_with(
+        "\n- App 24 (app)\n(Showing 24 of 94 matching apps; pass {\"query\": \"...\"} to filter.)"
+    ));
+}
+
+#[tokio::test]
+async fn list_apps_tool_reports_truncation_and_filters_with_query() {
+    let apps: Vec<_> = (1..=30)
+        .map(|i| buadive_cursor::InstalledApp {
+            name: format!("App {i:02}"),
+            launch_target: format!("/Applications/App{i:02}.app"),
+            source: "app".to_string(),
+        })
+        .chain([buadive_cursor::InstalledApp {
+            name: "Zed".to_string(),
+            launch_target: "/Applications/Zed.app".to_string(),
+            source: "app".to_string(),
+        }])
+        .collect();
+    let uia = UiaEngine::start().unwrap();
+    let executor = ToolExecutor::new(uia, None, AppCatalog::from_apps(apps));
+    let cfg = AppConfig::default();
+
+    let all = executor
+        .execute("list_apps", &serde_json::json!({}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(all.summary, "Listed 24 of 31 installed apps");
+    assert!(all.output.contains("(Showing 24 of 31 matching apps; pass {\"query\": \"...\"} to filter.)"));
+    assert!(!all.output.contains("- Zed (app)"));
+
+    let filtered = executor
+        .execute("list_apps", &serde_json::json!({"query": "zed"}), None, &cfg)
+        .await
+        .unwrap();
+    assert_eq!(filtered.summary, "Listed 1 installed apps");
+    assert_eq!(filtered.output, "- Zed (app)");
 }

@@ -1,15 +1,21 @@
 mod app_control;
 mod dependencies;
+mod i18n;
+mod locales;
 mod updates;
 mod package;
 mod confirm;
 mod connect;
 mod install;
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+mod tts;
 mod companion;
 mod instance;
 mod mcp;
 mod notch;
 mod startup;
+#[cfg(target_os = "linux")]
+mod voice_route;
 
 use anyhow::Result;
 use buadive_agent::{
@@ -35,7 +41,7 @@ use std::time::Duration;
 #[command(
     name = "buadive",
     version,
-    about = "BUA Dive: Ultra-fast pure-Rust computer-use agent"
+    about = "Doable: Ultra-fast pure-Rust computer-use agent"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,6 +50,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control the running companion from a Linux desktop shortcut
+    #[cfg(target_os = "linux")]
+    Control {
+        #[arg(value_parser = ["toggle-mic", "lens", "stop"])]
+        action: String,
+    },
     /// Launch Dynamic Notch + Full Companion Observability App (default)
     Gui {
         /// Start silently in the system tray with Dynamic Notch active (used for login startup)
@@ -59,6 +71,15 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
+        /// Enable Dive 5 Real-time mode (0 ms cursor glide, steps-first streaming, Effort=Off if unset).
+        #[arg(long)]
+        realtime: bool,
+        /// Enable Tier 0.5 Local Reflex (`Dive-Reflex-0.6B` CPU) before cloud LLM calls.
+        #[arg(long)]
+        local_reflex: bool,
         #[arg(long)]
         no_cursor: bool,
         /// Simulate a mid-flight 3-word voice steer after N milliseconds
@@ -68,11 +89,17 @@ enum Commands {
         steer_delay_ms: u64,
         #[arg(long)]
         trace_out: Option<String>,
+        /// Start a new session instead of continuing the saved one
+        #[arg(long)]
+        fresh: bool,
     },
     /// Inspect foreground window accessibility DOM + estimated token count
     UiaDump {
         #[arg(long, default_value_t = 60)]
         max_nodes: usize,
+        /// Print the page text `read_page` returns, including scrolled-out content
+        #[arg(long)]
+        text: bool,
     },
     /// Try the research tool: print what the AI would get, and how long it took
     Research {
@@ -92,6 +119,24 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Benchmark local sub-1B CPU reflex model (`Dive-Reflex-0.6B`) against the live foreground window
+    TestReflex {
+        goal: String,
+        /// Simulate mid-sentence partial speech instead of a final utterance
+        #[arg(long)]
+        partial: bool,
+    },
+    /// Install or benchmark local offline `OneJev-0.8B` multimodal judge (voice aside/nav + visual verification)
+    TestOnejev {
+        #[arg(default_value = "open youtube and search mrbeast")]
+        goal: String,
+        /// Download & SHA-256 verify the pinned 751 MB OneJev-0.8B pack if not already installed
+        #[arg(long)]
+        install: bool,
+        /// Run a live 640x360 screenshot verification (`done` / `loading` / `blocker`) in addition to text tests
+        #[arg(long)]
+        vision: bool,
+    },
     /// Probe the default microphone + 16 kHz resampler + VAD levels
     TestMic {
         #[arg(long, default_value_t = 1500)]
@@ -107,12 +152,17 @@ enum Commands {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Request Codex Fast mode for this run. May use more credits.
+        #[arg(long)]
+        fast: bool,
     },
     /// Run deterministic Dive Arena replay benchmark suite and optional local Win32 sandbox fixture check
+    #[cfg_attr(target_os = "linux", command(about = "Run deterministic Dive Arena replay benchmark suite and optional local desktop sandbox fixture check"))]
     Arena {
         #[arg(long, default_value_t = 15)]
         trials: usize,
         /// Also run the real out-of-process Win32 accessible sandbox fixture suite
+        #[cfg_attr(target_os = "linux", arg(help = "Also run the real out-of-process accessible sandbox fixture suite"))]
         #[arg(long)]
         live: bool,
     },
@@ -131,7 +181,7 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "127.0.0.1:8787")]
         http: Option<String>,
     },
-    /// Register BUA Dive MCP server in Claude Code, Codex, Antigravity, Cursor, or OpenCode
+    /// Register Doable MCP server in Claude Code, Codex, Antigravity, Cursor, or OpenCode
     Connect {
         /// Target client: claude, codex, antigravity, cursor, opencode, or all
         #[arg(default_value = "all")]
@@ -165,8 +215,11 @@ enum Commands {
     Snap {
         #[arg(long, default_value = "buadive-ui.png")]
         out: String,
-        #[arg(long, default_value = "timeline")]
+        #[arg(long, default_value = "home")]
         tab: String,
+        /// Render the UI in this language (`en`, `zh-CN`, `bn`)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -210,27 +263,37 @@ fn main() -> Result<()> {
         .build()?;
 
     match cli.command.unwrap_or(Commands::Gui { background: false }) {
+        #[cfg(target_os = "linux")]
+        Commands::Control { action } => notch::control(&action),
         Commands::Gui { background } => run_gui(rt, background),
         Commands::Run {
             goal,
             provider,
             model,
             effort,
+            fast,
+            realtime,
+            local_reflex,
             no_cursor,
             steer_after,
             steer_delay_ms,
             trace_out,
+            fresh,
         } => run_desktop_task(&rt, run_cli_task(
             goal,
             provider,
             model,
             effort,
+            fast,
+            realtime,
+            local_reflex,
             no_cursor,
             steer_after,
             steer_delay_ms,
             trace_out,
+            fresh,
         )),
-        Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
+        Commands::UiaDump { max_nodes, text } => rt.block_on(run_uia_dump(max_nodes, text)),
         Commands::Research { query, url } => {
             let started = std::time::Instant::now();
             let args = serde_json::json!({"query": query.join(" "), "url": url});
@@ -240,6 +303,10 @@ fn main() -> Result<()> {
         }
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav, model } => run_test_stt(wav, model),
+        Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
+        Commands::TestOnejev { goal, install, vision } => {
+            rt.block_on(run_test_onejev(goal, install, vision))
+        }
         Commands::TestMic { ms } => {
             println!("{}", buadive_voice::probe_microphone(ms)?);
             Ok(())
@@ -249,13 +316,20 @@ fn main() -> Result<()> {
             provider,
             model,
             effort,
-        } => run_desktop_task(&rt, run_test_suite(mode, provider, model, effort)),
+            fast,
+        } => run_desktop_task(&rt, run_test_suite(
+            mode,
+            provider,
+            model,
+            effort,
+            fast,
+        )),
         Commands::Arena { trials, live } => {
             let report = run_dive_arena(trials);
             println!("{}", report.to_markdown());
             anyhow::ensure!(report.all_gates_passed, "One or more Dive Arena gates failed");
             if live {
-                println!("\n## Dive Arena Live Win32 Sandbox Fixtures\n");
+                println!("\n## Dive Arena Live {} Sandbox Fixtures\n", if cfg!(target_os = "linux") { "Desktop" } else { "Win32" });
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
                 let exec = ToolExecutor::new(uia, None, apps);
@@ -280,7 +354,11 @@ fn main() -> Result<()> {
                         all_ok = false;
                     }
                 }
-                anyhow::ensure!(all_ok, "One or more live Win32 sandbox fixture tests failed");
+                anyhow::ensure!(
+                    all_ok,
+                    "One or more live {} sandbox fixture tests failed",
+                    if cfg!(target_os = "linux") { "desktop" } else { "Win32" }
+                );
             }
             Ok(())
         }
@@ -320,17 +398,22 @@ fn main() -> Result<()> {
             println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
             Ok(())
         }
-        Commands::Snap { out, tab } => {
+        Commands::Snap { out, tab, lang } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
-            companion::render_headless_snap(&out, &tab)?;
+            let lang = match lang {
+                Some(code) => Some(buadive_core::UiLanguage::from_code(&code)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown UI language `{code}`"))?),
+                None => None,
+            };
+            companion::render_headless_snap(&out, &tab, lang)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run_desktop_task(rt: &tokio::runtime::Runtime, task: impl Future<Output = Result<()>>) -> Result<()> {
     rt.block_on(task)
 }
@@ -365,15 +448,23 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
+    updates::cleanup_stale();
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
+        companion::reset_after_update();
         buadive_uia::ax::request_access();
         buadive_cursor::screenshot::request_screen_recording();
     }
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
-    let hub = SteeringHub::new();
-    let traces = TraceStore::new();
+    let pointer_config = Arc::clone(&cfg);
+    let hub = SteeringHub::new().with_point_reader(move |text| {
+        if !buadive_core::steer::pointing_question(text) || !pointer_config.try_read()?.pointer_context {
+            return None;
+        }
+        buadive_cursor::lens::user_pointer()
+    });
+    let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().wait_for_my_hands).ok();
@@ -388,11 +479,27 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         rt.handle().clone(),
     )
     .ok();
-    let mut executor = ToolExecutor::new(uia, cursor, apps.clone());
+    let mut executor = ToolExecutor::new(uia.clone(), cursor, apps.clone());
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let voice = VoiceEngine::start(cfg.read().voice.clone(), hub.clone());
+    let voice_hub = hub.clone();
+    #[cfg(target_os = "linux")]
+    let voice_hub = voice_hub
+        .with_short_pause(buadive_agent::controller::short_navigation_request)
+        .with_early_navigation(buadive_agent::controller::early_navigation_request);
+    {
+        let mut cfg = cfg.write();
+        cfg.voice.feedback_mode = notch::feedback_mode(&cfg);
+    }
+    let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
+    #[cfg(target_os = "macos")]
+    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    #[cfg(target_os = "macos")]
+    {
+        let speaker = speaker.clone();
+        executor = executor.with_action_speech(move |action| speaker.announce(action));
+    }
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
@@ -426,7 +533,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         });
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
+        let _guard = rt.enter();
+        harness.observer.spawn_event_refresher(uia.clone(), w.change_signal());
     }
+    // The session continues across relaunches, and a model picked mid-task takes it over.
+    harness.persist_session = true;
+    let live_cfg = Arc::clone(&cfg);
+    harness = harness.with_live_settings(move || live_cfg.read().clone());
     let installed_names: Vec<String> = apps
         .search(None, 200)
         .into_iter()
@@ -440,10 +553,25 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
 
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
-    let providers_warm = providers.for_account(warm_cfg.account_id(&warm_cfg.provider));
-    // The same words as a request sends, or the ready process would be sent them all again.
-    let warm_prompt = buadive_agent::build_turn_system_prompt(&warm_cfg, &warm_cfg.model, warm_cfg.reasoning_effort);
+    let reflex_warm = harness.local_reflex.clone();
     rt.spawn(async move {
+        if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
+            tracing::info!("Promoted verified Dive-Vision-0.8B v2.5 pack to versioned filenames");
+        }
+        if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
+            if let Err(e) = reflex_warm.warm_up().await {
+                tracing::debug!("Local Reflex background warm-up skipped: {e:#}");
+            } else {
+                tracing::info!("Local Reflex (Dive-Vision-0.8B v2.5 / Reflex) warm and KV-pinned");
+            }
+        }
+    });
+    let providers_warm = providers
+        .for_account(warm_cfg.account_id(&warm_cfg.provider))
+        .with_cli_isolation(warm_cfg.cli_isolation_enabled());
+    rt.spawn(async move {
+        // The same words as a request sends, or the ready process would be sent them all again.
+        let warm_prompt = buadive_agent::build_turn_system_prompt(&warm_cfg, &warm_cfg.model, warm_cfg.reasoning_effort);
         if let Err(e) = providers_warm
             .warm_up_session(
                 warm_cfg.provider.clone(),
@@ -490,41 +618,99 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
     // and Recent never splits one session into multiple chats (unless user clicks "New").
     let mut events = hub.subscribe();
+    // Speech Stop must release held keys/buttons even if the task is waiting
+    // inside a tool and its event receiver is temporarily busy.
+    #[cfg(target_os = "linux")]
+    {
+        let mut stops = hub.subscribe();
+        let stop_hub = hub.clone();
+        rt.spawn(async move {
+            loop {
+                match stops.recv().await {
+                    Ok(ev) if ev.signal == SteerSignal::Stop && stop_hub.is_cancelled() => {
+                        let _ = buadive_cursor::emergency_release_all_inputs();
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        });
+    }
     let runner = harness.clone();
     let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
     let new_session_bg = Arc::clone(&new_session_signal);
+    let reconfigured_signal = Arc::new(AtomicBool::new(false));
+    let reconfigured_bg = Arc::clone(&reconfigured_signal);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let speaker = tts::Speaker::start(&rt, voice.clone());
     rt.spawn(async move {
-        let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+        let mut active_session = runner.load_session();
         let mut offered = buadive_core::later::list();
         loop {
             let ev = match events.recv().await {
+                #[cfg(target_os = "linux")]
+                Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
+                #[cfg(target_os = "macos")]
+                Ok(ev) if ev.signal == SteerSignal::Stop => {
+                    speaker.stop();
+                    continue;
+                }
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                    notch::wake();
                     if !runner.status().running {
-                        let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
+                        tokio::spawn(runner.prepare_for_activation(prep_cfg));
                     }
                     continue;
                 }
+                Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
                 Ok(ev) if ev.is_user_intent() => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
             // A cough or "mm-hmm" while nothing runs is not a request.
             if runner.status().running || buadive_agent::is_only_noise(&ev) { continue; }
+            #[cfg(target_os = "linux")]
+            {
+                let enabled = settings.read().jev_voice_filter;
+                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
+                    continue;
+                }
+            }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
+                runner.forget_session();
+            }
+            if reconfigured_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(session) = active_session.as_mut() {
+                    session.reconfigured();
+                }
             }
             let config = settings.read().clone();
             // Talk in the room is no request either. If it was one after all, it comes again.
             if runner.holds(&ev, &config, active_session.as_ref()) { continue; }
+            // Only a request that was taken on ends the reading of the last answer.
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            speaker.stop();
+            #[cfg(target_os = "macos")]
+            tracing::trace!(target: "buadive_echo_probe", signal = ?ev.signal, text = %ev.text, "app accepted command");
             notch::wake();
             match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
                     let done = outcome.success;
+                    // One voice reads each answer. This one only does when the notch leaves it to it.
+                    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+                    {
+                        let live = runner.status();
+                        if live.output_updated_at.is_some() && notch::is_worth_saying(&live) && tts::reads(&settings.read()) {
+                            speaker.read(&live.output_text);
+                        }
+                    }
+                    // Already handed over, so the next command need not do it again.
+                    if outcome.switched_mid_task {
+                        reconfigured_bg.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
                     active_session = Some(outcome);
                     notch::wake();
                     // Offer what the user asked to remember during the job, once it has been read.
@@ -588,28 +774,122 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         notes_window.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
+    let harness_shutdown = harness.clone();
     let deps = Arc::new(companion::AppDeps {
         harness,
         voice: voice.clone(),
         hub,
-        config: cfg,
+        config: Arc::clone(&cfg),
         runtime: rt.handle().clone(),
         open_companion_signal: open_companion,
         quit_signal: quit,
         instance: Arc::clone(&instance),
         new_session_signal,
+        reconfigured_signal,
         start_in_background,
     });
 
     companion::run_rune_companion(deps);
+    tracing::info!("Companion exited cleanly; running shutdown and pending update finish");
 
     notch::release_shortcut();
     instance.release();
     voice.shutdown();
-    rt.block_on(providers.shutdown_all());
-    let result = updates::finish();
-    if let Err(e) = &result { package::report_error(e); }
+    let _ = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            harness_shutdown.shutdown_local_reflex().await;
+            buadive_providers::jev::shutdown_local().await;
+            providers.shutdown_all().await;
+        })
+        .await
+    });
+    rt.shutdown_timeout(Duration::from_secs(1));
+    let result = updates::finish(cfg.read().automatic_updates);
+    if let Err(e) = &result {
+        tracing::error!("Update finish failed: {e:#}");
+        package::report_error(e);
+    }
     result
+}
+
+fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {
+    anyhow::ensure!(cfg.provider == ProviderKind::Codex, "--fast requires the Codex provider");
+    cfg.codex_fast = true;
+    Ok(())
+}
+
+async fn run_test_onejev(goal: String, do_install: bool, vision: bool) -> Result<()> {
+    let mut status = buadive_providers::discover_onejev();
+    println!("OneJev-0.8B status: {}", status.summary());
+    if do_install && !status.is_installed() {
+        println!(
+            "Downloading pinned OneJev-0.8B pack ({} MB) with SHA-256 verification...",
+            crate::install::onejev_download_mb()
+        );
+        let dir = crate::install::download_onejev(|p| {
+            if p % 10 == 0 {
+                println!("  OneJev-0.8B install: {p}%");
+            }
+        })
+        .await?;
+        println!("Installed OneJev-0.8B into {}", dir.display());
+        status = buadive_providers::discover_onejev();
+    }
+    anyhow::ensure!(
+        status.is_ready(),
+        "OneJev-0.8B not ready: {} (run with --install or click Install OneJev-0.8B in Settings -> Model)",
+        status.summary()
+    );
+    let t0 = std::time::Instant::now();
+    let aside = buadive_providers::jev::is_aside(&goal).await;
+    println!(
+        "[Text Aside]  {} ms | \"{goal}\" -> is_aside={aside}",
+        t0.elapsed().as_millis()
+    );
+    let t1 = std::time::Instant::now();
+    let nav = buadive_providers::jev::navigation(&goal).await;
+    println!(
+        "[Text Nav]    {} ms | \"{goal}\" -> nav={nav:?}",
+        t1.elapsed().as_millis()
+    );
+    if vision {
+        let shot = buadive_cursor::screenshot::capture_screenshot(
+            buadive_cursor::screenshot::ScreenResolution::P360,
+            buadive_cursor::screenshot::ScreenshotScope::Window,
+            &[],
+        )?;
+        let res = buadive_providers::onejev::shared_onejev()
+            .verify_visual_outcome(&goal, "captured live window", &shot.base64_data)
+            .await?;
+        println!(
+            "[Vision P360] {} ms | done={:.2} loading={:.2} blocker={} (conf={:.2})",
+            res.elapsed_ms, res.done_prob, res.loading_prob, res.blocker, res.blocker_confidence
+        );
+    }
+    buadive_providers::jev::shutdown_local().await;
+    Ok(())
+}
+
+async fn run_test_reflex(goal: String, partial: bool) -> Result<()> {
+    let status = buadive_providers::discover_local_reflex();
+    println!("Local Reflex status: {}", status.summary());
+    anyhow::ensure!(
+        status.is_ready(),
+        "Local Reflex not ready: {}",
+        status.summary()
+    );
+    let uia = UiaEngine::start()?;
+    let snap = uia.snapshot_foreground(60).await?;
+    let dom = snap.to_compact_prompt(40);
+    let client = buadive_providers::LocalReflexClient::new();
+    // Warm call #1 (loads model + populates system KV cache)
+    let r1 = client.infer(&goal, !partial, &[], &dom).await?;
+    println!("[Cold/Load]  {} ms | {} -> {:?}", r1.elapsed_ms, r1.raw_ril, r1.decision);
+    // Warm call #2 (measures true pinned-KV CPU turn latency!)
+    let r2 = client.infer(&goal, !partial, &[], &dom).await?;
+    println!("[Warm CPU]   {} ms | {} -> {:?}", r2.elapsed_ms, r2.raw_ril, r2.decision);
+    client.shutdown().await;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,19 +898,36 @@ async fn run_cli_task(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    fast: bool,
+    realtime: bool,
+    local_reflex: bool,
     no_cursor: bool,
     steer_after: Option<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
+    fresh: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;
     }
+    if fast {
+        enable_codex_fast(&mut cfg)?;
+    }
+    if realtime {
+        cfg.realtime_mode = true;
+        cfg.cursor_glide_ms = 0;
+        if effort.is_none() {
+            cfg.reasoning_effort = ReasoningEffort::None;
+        }
+    }
+    if local_reflex {
+        cfg.local_reflex_enabled = true;
+    }
     if let Some(m) = model {
         cfg.model = m;
     }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+    if let Some(e) = effort.as_deref().and_then(ReasoningEffort::from_str_loose) {
         cfg.reasoning_effort = e;
     }
     if no_cursor {
@@ -659,7 +956,13 @@ async fn run_cli_task(
         executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    harness.fixed_effort = effort.as_deref().and_then(ReasoningEffort::from_str_loose).is_some();
+    harness.persist_session = true;
+    if fresh {
+        harness.forget_session();
+    }
+    let session = harness.load_session();
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {
@@ -689,7 +992,7 @@ async fn run_cli_task(
     };
 
     println!(
-        "=== BUA Dive Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
+        "=== Doable Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
         cfg.provider.display_name(),
         cfg.model,
         cfg.reasoning_effort.label(),
@@ -697,7 +1000,7 @@ async fn run_cli_task(
     );
 
     let outcome = harness
-        .run_with_events(initial_event, cfg, None, None, &mut events)
+        .run_with_events(initial_event, cfg, None, session.as_ref(), &mut events)
         .await?;
     drop(watcher);
 
@@ -715,8 +1018,15 @@ async fn run_cli_task(
     Ok(())
 }
 
-async fn run_uia_dump(max_nodes: usize) -> Result<()> {
+async fn run_uia_dump(max_nodes: usize, text: bool) -> Result<()> {
     let uia = UiaEngine::start()?;
+    if text {
+        let started = std::time::Instant::now();
+        let page = uia.read_page(0, 20_000).await?;
+        println!("{page}");
+        println!("--- {} chars in {}ms ---", page.chars().count(), started.elapsed().as_millis());
+        return Ok(());
+    }
     let snap = uia.snapshot_foreground(max_nodes).await?;
     let compact = snap.to_compact_prompt(max_nodes);
     let est_tokens = (compact.len() as f32 / 4.0).ceil() as usize;
@@ -733,7 +1043,7 @@ async fn run_uia_dump(max_nodes: usize) -> Result<()> {
 
 async fn run_providers_probe(discover: bool) -> Result<()> {
     println!("Probing BYOS subscription CLIs (live_discover={})...", discover);
-    let list = probe_all_providers(discover).await;
+    let list = probe_all_providers(discover, &[]).await;
     for p in list {
         println!(
             "- {:22} | installed={:<5} | signed_in={:?} | protocol={:<18} | models={:<2} ({}) | {}",
@@ -745,6 +1055,9 @@ async fn run_providers_probe(discover: bool) -> Result<()> {
             p.source,
             p.executable_path.as_deref().unwrap_or(&p.login_command)
         );
+        if let Some(old) = p.needs_update() {
+            println!("    {}", old.message(p.kind.short_name()));
+        }
         if discover && p.installed {
             let preview: Vec<&str> = p.models.iter().take(6).map(|m| m.id.as_str()).collect();
             println!("    sample models: {}", preview.join(", "));
@@ -758,19 +1071,14 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
+    println!("Speech library:         {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
-    let mut eng = TranscribeEngine::load(
-        Path::new(&cfg.voice.transcribe_dll_path),
-        Path::new(&cfg.voice.stt_model_path),
-        cfg.voice.n_threads,
-        cfg.voice.use_vulkan,
-    )?;
+    let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
     println!(
-        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
+        "Loaded {} ({}) in {}ms!",
         eng.model_label(),
-        eng.version(),
+        eng.engine(),
         started.elapsed().as_millis()
     );
 
@@ -928,10 +1236,14 @@ async fn run_test_suite(
     provider: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    fast: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
         cfg.provider = p;
+    }
+    if fast {
+        enable_codex_fast(&mut cfg)?;
     }
     if let Some(m) = model {
         cfg.model = m;
@@ -977,7 +1289,7 @@ async fn run_test_suite(
         );
     }
 
-    println!("\n=== BUA Dive Test Suite Report ({}) ===", cfg.model);
+    println!("\n=== Doable Test Suite Report ({}) ===", cfg.model);
     let mut all_ok = true;
     for r in &results {
         if !r.passed {

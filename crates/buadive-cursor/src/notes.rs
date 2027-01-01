@@ -770,7 +770,7 @@ fn write_line(pixmap: &mut Pixmap, font: &fontdue::Font, line: &str, px: f32, at
     const WHITE: (u8, u8, u8) = (248, 250, 250);
     let count = line.chars().count();
     // Scripts that join their letters are written as a whole.
-    if progress >= count as f32 + WET || !matches!(crate::typography::shape_visual(line), std::borrow::Cow::Borrowed(_)) {
+    if progress >= count as f32 + WET || crate::typography::joins_letters(line) {
         let opacity = (progress / WET).clamp(0., 1.);
         draw_text_at(pixmap, font, line, px, at.0, at.1, WHITE, opacity);
         return;

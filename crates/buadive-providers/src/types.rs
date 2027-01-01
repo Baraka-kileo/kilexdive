@@ -1,3 +1,4 @@
+use crate::cli_version::OutdatedCli;
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,10 @@ pub struct ProviderStatus {
     pub command: String,
     pub executable_path: Option<String>,
     pub installed: bool,
+    /// Set when the CLI is too old to sign in or run. Its account is then not probed. Kept until a
+    /// supported version is confirmed, even while the executable is missing: see `needs_update`.
+    #[serde(default)]
+    pub outdated: Option<OutdatedCli>,
     /// None for unsupported probes, timeouts and unrecognized CLI errors.
     #[serde(default)]
     pub signed_in: Option<bool>,
@@ -34,6 +39,13 @@ pub struct ProviderStatus {
     pub supports_vision: bool,
     pub models: Vec<ModelInfo>,
     pub source: String,
+}
+
+impl ProviderStatus {
+    /// The update to offer. A CLI that has been removed is missing, not outdated.
+    pub fn needs_update(&self) -> Option<&OutdatedCli> {
+        self.outdated.as_ref().filter(|_| self.installed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +61,8 @@ pub struct TurnRequest {
     pub images: Vec<ChatImage>,
     pub model: String,
     pub effort: ReasoningEffort,
+    /// Only Codex transports read this per-turn override.
+    pub codex_fast: bool,
     /// True on step 1 of a task (starts a fresh session on warm ACP); false reuses the warm task session!
     pub new_session: bool,
 }
@@ -59,6 +73,14 @@ pub enum TurnDelta {
     Text(String),
 }
 
+/// How full a model's conversation is after a call, where the transport reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextFill {
+    /// Tokens the next call starts from: the last call's input and output.
+    pub used: u64,
+    pub window: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnResponse {
     pub raw_text: String,
@@ -66,6 +88,7 @@ pub struct TurnResponse {
     pub elapsed_ms: u64,
     /// When the provider tells.
     pub tokens: Option<TokensUsed>,
+    pub context: Option<ContextFill>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,6 +128,11 @@ impl ProviderCapabilities {
             },
             ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => Self {
                 supports_streaming_actions: true,
+                supports_sidecar_compaction: true,
+                supports_persistent_session: true,
+            },
+            ProviderKind::FreebuffByok => Self {
+                supports_streaming_actions: false,
                 supports_sidecar_compaction: true,
                 supports_persistent_session: true,
             },

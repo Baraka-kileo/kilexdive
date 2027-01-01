@@ -1,6 +1,7 @@
+use crate::i18n::tr;
 use anyhow::{anyhow, Result};
 use buadive_agent::{AgentHarness, Part, PartState, harness::{Activity, LiveStatus}};
-use buadive_core::{AppConfig, SteeringHub};
+use buadive_core::{AppConfig, SteeringHub, VoiceFeedbackMode};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, advance};
@@ -17,15 +18,23 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "notch/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "notch/linux.rs"]
+mod platform;
 #[path = "notch/compact.rs"]
 mod compact;
 #[path = "notch/answers.rs"]
 mod answers;
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub use platform::attach;
+#[cfg(target_os = "linux")]
+pub use platform::control;
 pub use platform::{rebind, registered, release_shortcut, wake};
 use platform::{ensure_timer, escape_down, follow_display, hide, home, present, run_notch_window, slow_timer, Window};
+
+/// A floating notch has this much more room around it, in units.
+const FLOATING_GAP: f32 = 10.;
 
 /// How long the end of a job is shown.
 const ENDING: Duration = Duration::from_secs(5);
@@ -109,6 +118,8 @@ struct NotchRows<'a> {
     loader: Option<f32>,
     /// What is watched, only while the user looks at the notch.
     watched: Option<&'a str>,
+    /// What the user has typed into the notch, while they type there.
+    typed: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +129,15 @@ enum NotchHit {
     HideOutput,
     Body,
     Mic,
+}
+
+/// Where the notch is kept.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Place {
+    /// From 0, close to the edge, to 1, floating clear of the taskbar or menu bar.
+    lift: f32,
+    /// At the bottom of the screen instead of the top.
+    bottom: bool,
 }
 
 struct NotchWindowState {
@@ -157,6 +177,13 @@ struct NotchWindowState {
     answers: answers::Answers,
     /// The user opened the list with the parts of the job.
     list_open: bool,
+    /// How far it floats from the edge, and how fast that changes.
+    lift: f32,
+    lift_vel: f32,
+    /// The user types into the notch.
+    typing: bool,
+    draft: String,
+    text_session: u64,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -167,15 +194,59 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
 
 /// Takes over the colour, text size and voice speed from the settings.
 pub fn apply_look(cfg: &AppConfig) {
+    ELSEWHERE.store(reads_elsewhere(cfg), Ordering::Relaxed);
     buadive_cursor::style::set_look(&cfg.accent, cfg.large_answers);
     buadive_cursor::style::set_pointer_look(cfg.pointer_size, cfg.pointer_shape, cfg.click_effect);
     buadive_voice::set_speaking_rate(cfg.voice.speaking_rate);
     buadive_voice::set_natural_voice(crate::install::natural_voice_folder().map(|folder| buadive_voice::NaturalSetup {
         folder,
-        voice: cfg.voice.natural_voice.clone(),
+        voice: if reads_elsewhere(cfg) { String::new() } else { own_voice(cfg) },
         beside_runtime: cfg.voice.vad_model_path.clone().into(),
     }));
-    buadive_voice::get_ready(cfg.voice.speak_answers);
+    buadive_voice::get_ready(cfg.voice.speak_answers && !reads_elsewhere(cfg));
+    crate::i18n::set_current(cfg.ui_language);
+    if !cfg.reply_bubbles {
+        buadive_cursor::bubbles::clear();
+    }
+}
+
+/// The chosen voice, as `buadive_voice` knows it. Piper is none of its voices.
+fn own_voice(cfg: &AppConfig) -> String {
+    if cfg.voice.natural_voice == PIPER { String::new() } else { cfg.voice.natural_voice.clone() }
+}
+
+/// The id of the small Piper voice in `voice.natural_voice`.
+pub const PIPER: &str = "piper";
+
+/// The answer of `reads_elsewhere` for the settings in use, because that looks at files.
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the voice in `tts` reads the answers, so that only one voice ever speaks.
+fn reads_elsewhere(cfg: &AppConfig) -> bool {
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    return crate::tts::reads(cfg);
+    #[cfg(not(any(target_os = "macos", all(windows, target_arch = "x86_64"))))]
+    {
+        let _ = cfg;
+        false
+    }
+}
+
+/// The voice engine keeps its echo guard ready only for the voice in `tts`.
+pub fn feedback_mode(cfg: &AppConfig) -> VoiceFeedbackMode {
+    if reads_elsewhere(cfg) { VoiceFeedbackMode::Conversational } else { VoiceFeedbackMode::Silent }
+}
+
+fn floats(cfg: &AppConfig) -> bool {
+    cfg.floating_notch || cfg.bottom_notch
+}
+
+/// Hidden always, or whenever nobody speaks.
+fn notch_hidden(st: &NotchWindowState) -> bool {
+    let cfg = st.shared.config.read();
+    cfg.hide_notch || (cfg.speech_only_notch && !st.typing && !(st.shared.voice.is_listening()
+        && (cfg.hotkeys.hold_to_talk || st.shared.voice.ui_state().last_voice_frame
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(900)))))
 }
 
 /// Spawns the native MacBook Pro–style Dynamic Notch overlay on a dedicated UI thread.
@@ -211,6 +282,11 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         stop_flash_until: None,
         answers: Default::default(),
         list_open: false,
+        lift: if floats(&shared.config.read()) { 1. } else { 0. },
+        lift_vel: 0.,
+        typing: false,
+        draft: String::new(),
+        text_session: buadive_voice::next_session(),
     });
 
     buadive_cursor::on_bubble_change(wake);
@@ -222,6 +298,131 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
             }
         })?;
     Ok(())
+}
+
+fn start_animation(hwnd: Window, st: &mut NotchWindowState) {
+    if !st.timer_running {
+        st.last_tick = Instant::now();
+    }
+    ensure_timer(hwnd, st, true);
+}
+
+/// The answer that is shown leaves, because the user asked for that. The next one has another time.
+pub fn dismiss_output() {
+    if let Some(st) = state_slot().lock().as_mut() {
+        st.dismissed_output_at = st.shared.harness.status().output_updated_at;
+        st.answers.close();
+        st.clear_hover();
+    }
+}
+
+/// Opens the place to type in, here in the notch.
+#[cfg(windows)]
+fn start_typing(hwnd: Window) {
+    if let Some(st) = state_slot().lock().as_mut() {
+        st.typing = true;
+        start_animation(hwnd, st);
+    }
+    platform::activate_focus(hwnd);
+}
+
+/// Only Windows hands keys to the notch. Elsewhere the app window has the place to type in.
+#[cfg(not(windows))]
+fn start_typing(_: Window) {
+    if let Some(st) = state_slot().lock().as_ref() {
+        st.shared.open_companion.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a key does to the words in the notch.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum Typed {
+    Goes,
+    /// The place to type in closes.
+    Closes,
+    /// These words are a request.
+    Sends(String),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn type_char(draft: &mut String, ch: char) -> Typed {
+    match ch {
+        '\r' | '\n' => {
+            let text = std::mem::take(draft).trim().to_string();
+            if text.is_empty() { Typed::Closes } else { Typed::Sends(text) }
+        }
+        '\x08' => {
+            draft.pop();
+            Typed::Goes
+        }
+        '\x1b' if draft.is_empty() => Typed::Closes,
+        '\x1b' => {
+            draft.clear();
+            Typed::Goes
+        }
+        c if !c.is_control() => {
+            draft.push(c);
+            Typed::Goes
+        }
+        _ => Typed::Goes,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut().filter(|st| st.typing) else { return };
+    let typed = type_char(&mut st.draft, ch);
+    start_animation(hwnd, st);
+    if typed == Typed::Goes {
+        drop(guard);
+        render_and_present(hwnd);
+        return;
+    }
+    st.typing = false;
+    let hub = st.shared.hub.clone();
+    let session = std::mem::replace(&mut st.text_session, buadive_voice::next_session());
+    drop(guard);
+    platform::deactivate_focus(hwnd);
+    if let Typed::Sends(text) = typed {
+        // During a job this steers it, or waits for its end, like the same words spoken.
+        if let Some(later) = buadive_core::later::parse(&text) {
+            hub.send_later(later);
+        } else if let Some(commands) = buadive_core::app_command::parse(&text) {
+            hub.send_app_commands(&commands);
+        } else {
+            let words = text.split_whitespace().count();
+            hub.send(buadive_core::SteerEvent::text_final(text, words).in_session(session));
+        }
+    }
+    render_and_present(hwnd);
+}
+
+/// Another window was chosen. What was typed is still there the next time.
+#[cfg(windows)]
+pub(super) fn handle_notch_kill_focus(hwnd: Window) {
+    if let Some(st) = state_slot().lock().as_mut().filter(|st| st.typing) {
+        st.typing = false;
+        start_animation(hwnd, st);
+    }
+}
+
+#[test]
+fn typed_words_are_sent_kept_or_thrown_away() {
+    let mut draft = String::new();
+    for c in "Open Maqs".chars() {
+        assert_eq!(type_char(&mut draft, c), Typed::Goes);
+    }
+    type_char(&mut draft, '\x08');
+    type_char(&mut draft, '\x08');
+    "ps".chars().for_each(|c| { type_char(&mut draft, c); });
+    assert_eq!(type_char(&mut draft, '\r'), Typed::Sends("Open Maps".into()));
+    assert_eq!(draft, "");
+    assert_eq!(type_char(&mut draft, '\r'), Typed::Closes, "nothing to send");
+    draft.push('a');
+    assert_eq!(type_char(&mut draft, '\x1b'), Typed::Goes, "the first Esc only clears");
+    assert_eq!(type_char(&mut draft, '\x1b'), Typed::Closes);
 }
 
 fn toggle_mic(hwnd: Window) {
@@ -249,7 +450,7 @@ fn trigger_dive_lens_point(hwnd: Window) {
         let _ = sel.show_preview();
         st.shared
             .harness
-            .set_status_text("Got it. Ask me about this spot.");
+            .set_status_text(crate::i18n::say("Got it. Ask me about this spot."));
         st.shared
             .hub
             .send(buadive_core::SteerEvent::prepare_session(""));
@@ -280,7 +481,7 @@ fn say_answer(live: &LiveStatus, spoken: &mut Option<Instant>, on: bool) {
     }
 }
 
-fn is_worth_saying(live: &LiveStatus) -> bool {
+pub fn is_worth_saying(live: &LiveStatus) -> bool {
     is_compact_output_visible(&live.output_text, live.output_updated_at, None)
         && !buadive_agent::is_receipt(&live.output_text)
         && (!live.output_quiet || !live.question.is_empty())
@@ -346,11 +547,13 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 st.shared.hub.request_cancel();
                 st.shared.voice.stop_listening();
                 buadive_voice::stop_speaking();
+                st.shared.voice.speech_guard().cancel_on_barge_in();
+                st.mic_until = None;
                 st.shared.harness.lens.clear();
                 st.clear_hover();
                 st.dismissed_output_at = live.output_updated_at;
                 if live.running {
-                    st.shared.harness.set_status_text("Stopping…");
+                    st.shared.harness.set_status_text(crate::i18n::say("Stopping…"));
                 }
                 st.stop_flash_until = Some(Instant::now() + STOPPED);
                 st.last_tick = Instant::now();
@@ -375,12 +578,19 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 // While something is shown, a click on the words must not start or change anything.
                 let live = st.shared.harness.status();
                 let running = live.running;
-                if running && live.parts.len() > 1 {
+                if running && (live.parts.len() > 1 || !live.paused_tasks.is_empty()) {
                     st.list_open = !st.list_open;
                     st.last_tick = Instant::now();
                     ensure_timer(hwnd, st, true);
+                    return;
                 }
                 let view = View::new(st);
+                // The words it listens with are also the place to type them.
+                if view.listening || running || st.typing {
+                    drop(guard);
+                    start_typing(hwnd);
+                    return;
+                }
                 let nothing = !running && !view.asking && !view.drawer && !view.ending && !view.listening && view.watched.is_none();
                 if nothing {
                     drop(guard);
@@ -437,17 +647,44 @@ struct View {
     ending: bool,
     on_card: bool,
     stopped: bool,
-    list_open: bool,
+    /// The parts of the job and the tasks that wait for its end, while the list is open.
+    list: Vec<Part>,
     look: (f32, f32),
     watching: bool,
     watched: Option<String>,
+    typed: Option<String>,
+}
+
+/// The parts of the job, then what waits until it is done, the next one first.
+fn list(live: &LiveStatus) -> Vec<Part> {
+    let waiting = live.paused_tasks.iter().map(|task| Part {
+        text: task.goal.clone(),
+        state: PartState::Open,
+        fact: crate::i18n::say("Waits for this job").to_string(),
+    });
+    live.parts.iter().cloned().chain(waiting).collect()
+}
+
+#[test]
+fn the_list_ends_with_the_tasks_that_wait() {
+    let live = LiveStatus {
+        parts: vec![Part { text: "Find a bus".into(), state: PartState::Done, fact: String::new() }],
+        paused_tasks: vec![buadive_agent::PausedTaskStatus::new("Write to Sam")],
+        ..Default::default()
+    };
+    let list = list(&live);
+    assert_eq!(list.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["Find a bus", "Write to Sam"]);
+    assert!(!list[1].fact.is_empty());
 }
 
 impl View {
     fn new(st: &NotchWindowState) -> Self {
         let voice = st.shared.voice.ui_state();
         let live = st.shared.harness.status();
-        let on_screen = st.shared.config.read().shows_answers_on_screen();
+        let (on_screen, detailed) = {
+            let cfg = st.shared.config.read();
+            (cfg.shows_answers_on_screen() || cfg.reply_bubbles, cfg.notch_mode == buadive_core::NotchMode::Detailed)
+        };
         let listening = st.shared.voice.is_listening();
         let provider = st.shared.config.read().provider.clone();
         let starting = st.shared.harness.providers.startup_status_for(&provider);
@@ -460,6 +697,8 @@ impl View {
             && (!voice.partial_transcript.trim().is_empty()
                 || voice.rms_level > 0.014
                 || st.wave.iter().any(|&v| v > 0.18));
+        // An answer stays its whole time while somebody talks, also while the key is held.
+        buadive_cursor::user_speaks(speaking || (listening && st.shared.config.read().hotkeys.hold_to_talk));
         // Also when the user said "stop".
         let stopped = st.stop_flash_until.is_some_and(|until| Instant::now() < until)
             || (!live.running && live.output_text.trim().eq_ignore_ascii_case("Cancelled by user.")
@@ -483,8 +722,10 @@ impl View {
             watching: !names.is_empty(),
             watched,
             drawer,
+            // In the detailed style it is open, and a click closes it.
+            list: if st.list_open != detailed && live.running { list(&live) } else { Vec::new() },
+            typed: st.typing.then(|| st.draft.clone()),
             voice, live, cli_startup, booting, listening, speaking, asking, ending, on_card, stopped, look,
-            list_open: st.list_open,
         }
     }
 
@@ -504,7 +745,7 @@ impl View {
             running: live.running,
             listening: self.listening,
             steps: live.steps,
-            list: if self.list_open && live.running { &live.parts } else { &[] },
+            list: &self.list,
             asking: self.asking,
             finished: self.ending && live.succeeded,
             failed: self.ending && !live.succeeded,
@@ -516,6 +757,7 @@ impl View {
                 (START.get_or_init(Instant::now).elapsed().as_secs_f32() / 1.8).fract()
             }),
             watched: self.watched.as_deref(),
+            typed: self.typed.as_deref(),
         }
     }
 }
@@ -532,10 +774,14 @@ fn tick_notch_animation(hwnd: Window) {
         if !live.running {
             st.list_open = false;
         }
-        let speaks = st.shared.config.read().voice.speak_answers;
+        let speaks = {
+            let cfg = st.shared.config.read();
+            cfg.voice.speak_answers && !ELSEWHERE.load(Ordering::Relaxed)
+        };
         say_answer(live, &mut st.spoken, speaks);
         if !buadive_cursor::is_synthetic_escape_active() && escape_down() {
             buadive_voice::stop_speaking();
+            st.shared.voice.speech_guard().cancel_on_barge_in();
             if live.running {
                 let _ = buadive_cursor::emergency_release_all_inputs();
                 st.shared.harness.lens.clear();
@@ -546,7 +792,7 @@ fn tick_notch_animation(hwnd: Window) {
         follow_display(st, live.running || view.listening);
 
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
-        let busy = mic_feedback || view.listening || live.running || view.booting || view.ending || view.stopped;
+        let busy = mic_feedback || st.typing || view.listening || live.running || view.booting || view.ending || view.stopped;
         st.expanded = busy || view.asking || view.drawer || view.watched.is_some();
         let target = if st.expanded { 1.0 } else { 0.0 };
         spring(&mut st.anim_progress, &mut st.velocity, target, 24.0, dt);
@@ -570,7 +816,12 @@ fn tick_notch_animation(hwnd: Window) {
         let voice = st.wave.iter().copied().fold(0.0, f32::max);
         st.motion.update(dt, &layout, st.anim_progress, !st.expanded, rows.look, voice);
         let wanted = if st.expanded { layout.size } else { compact::REST };
-        let mut resting = true;
+        let up = if floats(&st.shared.config.read()) { 1. } else { 0. };
+        spring(&mut st.lift, &mut st.lift_vel, up, 20., dt);
+        let mut resting = (st.lift - up).abs() < 0.002;
+        if resting {
+            (st.lift, st.lift_vel) = (up, 0.);
+        }
         for (i, goal) in wanted.into_iter().enumerate() {
             soft_spring(&mut st.size[i], &mut st.size_vel[i], goal, dt);
             if (st.size[i] - goal).abs() < 0.2 && st.size_vel[i].abs() < 1.0 {
@@ -593,8 +844,9 @@ fn tick_notch_animation(hwnd: Window) {
             } else {
                 idle > DOZE + Duration::from_secs(3)
             };
-            if quiet && !buadive_voice::is_speaking() && !st.answers.is_aloud() {
-                if view.watching && !st.shared.config.read().hide_notch { slow_timer(hwnd, st) } else { ensure_timer(hwnd, st, false) }
+            let aloud = buadive_voice::is_speaking() || st.shared.voice.speech_guard().is_speaking();
+            if quiet && !aloud && !st.answers.is_aloud() {
+                if view.watching && !notch_hidden(st) { slow_timer(hwnd, st) } else { ensure_timer(hwnd, st, false) }
             }
         }
     }
@@ -606,7 +858,7 @@ fn render_and_present(hwnd: Window) {
     let Some(st) = guard.as_mut() else { return };
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
-    if st.shared.config.read().hide_notch {
+    if notch_hidden(st) {
         st.tracking_mouse = false;
         st.clear_hover();
         drop(guard);
@@ -621,7 +873,8 @@ fn render_and_present(hwnd: Window) {
     );
     st.layout = Some(layout);
     if let Some(frame) = frame {
-        present(hwnd, &frame, st.scale);
+        let place = Place { lift: st.lift, bottom: st.shared.config.read().bottom_notch };
+        present(hwnd, &frame, st.scale, place);
     }
 }
 
@@ -815,4 +1068,10 @@ pub fn preview(path: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The words of the tray icon.
+fn tray_words(cfg: &AppConfig) -> [&'static str; 3] {
+    ["Doable · Click to toggle the mic · Right-click to open or quit", "Open Doable", "Quit Doable"]
+        .map(|words| tr(cfg.ui_language, words))
 }

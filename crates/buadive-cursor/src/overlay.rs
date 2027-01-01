@@ -1,5 +1,6 @@
 //! The pink pointer. It comes out of the notch when a job starts, stays for the whole job, changes
 //! shape with what it does, and goes back when the job ends. What it is doing is said in the notch.
+use crate::annotate::Ink;
 use crate::panel::{active_monitor, escape_down, pump_messages, unit_at, Panel};
 use crate::style::{pointer_look, Effect, Form, PointerLook};
 use anyhow::Result;
@@ -52,6 +53,8 @@ enum CursorCmd {
     /// Where the next letter of a note goes.
     Pen(i32, i32),
     PenDone,
+    /// Draws marks on the screen.
+    Trace(Vec<Ink>),
     Shape(Shape),
     Working(bool),
     Outline { rect: (i32, i32, i32, i32), crop: bool },
@@ -151,6 +154,11 @@ impl CursorAnimator {
     /// Track submitted gesture samples. The renderer coalesces them at frame rate.
     pub fn follow(&self, x: i32, y: i32) {
         self.send(CursorCmd::Follow(x, y));
+    }
+
+    /// Goes along the marks while they are drawn.
+    pub(crate) fn trace(&self, ink: Vec<Ink>) {
+        self.send(CursorCmd::Trace(ink));
     }
 
     pub fn shape(&self, shape: Shape) {
@@ -258,13 +266,46 @@ impl Pointer {
     }
 
     fn change(&mut self, shape: Shape) {
+        self.change_at(Instant::now(), shape);
+    }
+
+    fn change_at(&mut self, now: Instant, shape: Shape) {
         if self.shape != shape {
-            (self.shape, self.shaped) = (shape, Instant::now());
+            (self.shape, self.shaped) = (shape, now);
+        }
+    }
+
+    /// Moves the pen along the marks that are being drawn. At the end `ink` is empty.
+    fn draw_along(&mut self, ink: &mut Vec<Ink>, now: Instant) {
+        let place = |(x, y): (i32, i32)| (x as f32, y as f32);
+        let Some(i) = ink.iter().position(|s| now < s.end()) else {
+            if let Some(last) = ink.last() {
+                (self.motion, self.at) = (None, place(last.sample(1.).1));
+                self.change_at(now, Shape::Arrow);
+                self.leave = (!self.working).then(|| now + LINGER);
+                ink.clear();
+            }
+            return;
+        };
+        let stroke = &ink[i];
+        let begins = stroke.start + stroke.approach;
+        if now < begins {
+            // Between two marks the pen is lifted.
+            let to = place(stroke.sample(0.).1);
+            if self.motion.as_ref().is_none_or(|m| m.to != to) && (self.away() || self.at != to) {
+                self.go_at(now, to, (begins - now).as_secs_f32() * 1000., i > 0, false);
+            }
+        } else {
+            (self.motion, self.at) = (None, place(stroke.sample(stroke.progress(now)).1));
+            self.leave = (!self.working).then(|| now + LINGER);
         }
     }
 
     fn go(&mut self, to: (f32, f32), ms: f32, line: bool, ripple: bool) {
-        let now = Instant::now();
+        self.go_at(Instant::now(), to, ms, line, ripple);
+    }
+
+    fn go_at(&mut self, now: Instant, to: (f32, f32), ms: f32, line: bool, ripple: bool) {
         if self.away() {
             self.at = home();
             self.trail.clear();
@@ -401,6 +442,62 @@ impl Pointer {
     }
 }
 
+/// The same pointer on a clock of the caller, for films and pictures of the app.
+pub struct PointerMotion {
+    p: Pointer,
+    ink: Vec<Ink>,
+}
+
+impl Default for PointerMotion {
+    fn default() -> Self {
+        let mut p = Pointer::new();
+        p.working = true;
+        Self { p, ink: Vec::new() }
+    }
+}
+
+impl PointerMotion {
+    pub fn target(&mut self, now: Instant, x: i32, y: i32, ms: u64, ripple: bool) {
+        self.ink.clear();
+        self.p.change_at(now, Shape::Arrow);
+        self.go(now, (x as f32, y as f32), (ms as f32).clamp(75., 360.), ripple);
+    }
+
+    fn go(&mut self, now: Instant, to: (f32, f32), ms: f32, ripple: bool) {
+        let first = self.p.away();
+        self.p.go_at(now, to, ms, false, ripple);
+        // There is no notch to come out of.
+        if first {
+            self.p.at = to;
+            if let Some(motion) = &mut self.p.motion { motion.from = to; }
+        }
+    }
+
+    pub fn trace(&mut self, strokes: Vec<Ink>) {
+        let Some(first) = strokes.first() else { return };
+        let (now, (x, y), ms) = (first.start, first.sample(0.).1, first.approach.as_secs_f32() * 1000.);
+        self.p.change_at(now, Shape::Pen);
+        self.go(now, (x as f32, y as f32), ms, false);
+        self.ink = strokes;
+    }
+
+    pub fn hide(&mut self) {
+        self.ink.clear();
+        (self.p.motion, self.p.opacity, self.p.ring) = (None, 0., None);
+    }
+
+    /// Left and top on the screen, the picture, and how clear it is.
+    pub fn frame(&mut self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
+        self.p.draw_along(&mut self.ink, now);
+        if self.p.away() {
+            return None;
+        }
+        self.p.step(now);
+        let (x, y, pixmap) = paint_pointer(&self.p, &pointer_look(), now, 1.)?;
+        Some((x, y, pixmap, self.p.opacity.clamp(0., 1.)))
+    }
+}
+
 /// An item lighting up, or an area being chosen.
 struct Outline {
     rect: (i32, i32, i32, i32),
@@ -507,12 +604,13 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
     let (mut visible, mut outlined) = (false, false);
     let mut next = Instant::now();
     let mut pending: Option<(f32, f32)> = None;
+    let mut ink: Vec<Ink> = Vec::new();
     let (mut raised, mut drawn, mut epoch) = (next, pointer_look(), hub.cancel_epoch());
     'worker: loop {
         pump_messages();
         let now = Instant::now();
         let idle = p.away() && p.leave.is_none() || p.still(now) && !p.sample;
-        let timeout = if !idle || pending.is_some() || outline.is_some() || flight.is_some() || outlined || visible == p.away() {
+        let timeout = if !idle || !ink.is_empty() || pending.is_some() || outline.is_some() || flight.is_some() || outlined || visible == p.away() {
             next.saturating_duration_since(now)
         } else if visible {
             let rest = p.leave.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
@@ -530,6 +628,7 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
             epoch = hub.cancel_epoch();
             p.stop(Instant::now());
             (pending, outline, flight) = (None, None, None);
+            ink.clear();
         }
         match received {
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
@@ -540,8 +639,19 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
                     if !kept && hub.is_cancelled() {
                         continue;
                     }
+                    // A new place ends a drawing.
+                    let moves = matches!(command, CursorCmd::GlideTo { .. } | CursorCmd::Follow(..) | CursorCmd::Pen(..) | CursorCmd::Carry(..) | CursorCmd::Hide);
+                    if moves && !ink.is_empty() {
+                        ink.clear();
+                        p.change(Shape::Arrow);
+                    }
                     match command {
                         CursorCmd::Shutdown => break 'worker,
+                        CursorCmd::Trace(strokes) => {
+                            pending = None;
+                            p.change(Shape::Pen);
+                            ink = strokes;
+                        }
                         CursorCmd::Sample(x, y) => {
                             let free = p.motion.is_none() || p.sample || p.leaving;
                             if !p.working && free && pending.is_none() && outline.is_none() && flight.is_none() {
@@ -604,13 +714,14 @@ fn run_overlay_loop(rx: mpsc::Receiver<CursorCmd>, hub: SteeringHub) -> Result<(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
-        if now >= next && (visible || !p.away() || pending.is_some() || outline.is_some() || flight.is_some() || outlined) {
+        if now >= next && (visible || !p.away() || !ink.is_empty() || pending.is_some() || outline.is_some() || flight.is_some() || outlined) {
             next = now + FRAME;
             if let Some(to) = pending.take() {
                 let near = !p.away() && (to.0 - p.at.0).hypot(to.1 - p.at.1) < 160.;
                 let ms = if near { 40. } else { 130. };
                 p.go(to, ms, near, false);
             }
+            p.draw_along(&mut ink, now);
             let look = pointer_look();
             if !p.away() && (!p.still(now) || p.due(now) || !visible || look != drawn) {
                 p.step(now);
@@ -911,6 +1022,47 @@ mod tests {
         assert!(p.leaving && !p.away() && p.opacity == 1., "goes back smoothly");
         for i in 401..500 { p.step(start + FRAME * i); }
         assert!(p.away() && !p.working);
+    }
+
+    #[test]
+    fn a_new_target_goes_on_from_where_the_pointer_is() {
+        let mut pointer = PointerMotion::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        pointer.target(start, 50, 80, 180, true);
+        assert!(pointer.frame(at(0)).is_some());
+        for ms in (14..300).step_by(14) { pointer.frame(at(ms)); }
+        assert_eq!(pointer.p.at, (50., 80.));
+        pointer.target(at(300), 320, 200, 180, false);
+        for ms in (300..380).step_by(14) { pointer.frame(at(ms)); }
+        let before = pointer.p.at;
+        assert!(before.0 > 50. && before.0 < 320.);
+        pointer.target(at(380), -730, 400, 180, false);
+        pointer.frame(at(380));
+        assert!((pointer.p.at.0 - before.0).abs() < 1.);
+        pointer.hide();
+        assert!(pointer.frame(at(400)).is_none());
+    }
+
+    #[test]
+    fn the_pen_lifts_between_marks_without_drawing_a_line_there() {
+        use crate::annotate::{annotation_frame, AnnotationItem};
+        let line = |x| AnnotationItem::Line { points: vec![(x, 50), (x + 100, 50)], color: None, width: None };
+        let items = [line(0), line(500)];
+        let start = Instant::now();
+        let strokes = Ink::sequence(&items, start, 150);
+        let mut pointer = PointerMotion::default();
+        pointer.trace(strokes.clone());
+        let between = strokes[1].start + strokes[1].approach / 2;
+        let mut now = start;
+        while now < between { pointer.frame(now); now += FRAME; }
+        pointer.frame(between);
+        assert!(pointer.p.at.0 > 100. && pointer.p.at.0 < 500., "{:?}", pointer.p.at);
+        let (x, _, picture) = annotation_frame(&items, &strokes, between).unwrap();
+        assert!(x + (picture.width() as i32) < 500);
+        while now < strokes[1].end() + FRAME { pointer.frame(now); now += FRAME; }
+        pointer.frame(now);
+        assert_eq!((pointer.p.at, pointer.p.shape), ((600., 50.), Shape::Arrow));
     }
 
     #[test]

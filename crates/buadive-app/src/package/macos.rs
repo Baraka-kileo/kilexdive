@@ -15,7 +15,7 @@ pub fn installed_path() -> Result<PathBuf> {
     exe.ancestors()
         .find(|p| p.extension().is_some_and(|e| e == "app"))
         .map(Path::to_owned)
-        .context("Move BUA Dive to Applications to install updates")
+        .context("Move Doable to Applications to install updates")
 }
 
 pub fn updates_dir() -> Result<PathBuf> {
@@ -29,7 +29,7 @@ pub fn updates_dir() -> Result<PathBuf> {
 pub fn replace_bundle(target: &Path, archive: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
     let stage = folder.join(format!(".bua-dive-update-{}", std::process::id()));
-    fs::create_dir(&stage).context("BUA Dive cannot write to its folder. Move it to Applications.")?;
+    fs::create_dir(&stage).context("Doable cannot write to its folder. Move it to Applications.")?;
     let result = swap(target, archive, &stage);
     let _ = fs::remove_dir_all(&stage);
     result
@@ -50,14 +50,14 @@ fn swap(target: &Path, archive: &Path, stage: &Path) -> Result<()> {
 
 pub fn launch(bundle: &Path) -> Result<()> {
     let status = Command::new("/usr/bin/open").arg("-n").arg(bundle).status()?;
-    ensure!(status.success(), "BUA Dive was updated. Open it again.");
+    ensure!(status.success(), "Doable was updated. Open it again.");
     Ok(())
 }
 
 pub fn report_error(error: &anyhow::Error) {
     tracing::error!("{error:#}");
     let _ = Command::new("/usr/bin/osascript")
-        .args(["-e", "on run argv", "-e", "display alert \"BUA Dive\" message (item 1 of argv)", "-e", "end run"])
+        .args(["-e", "on run argv", "-e", "display alert \"Doable\" message (item 1 of argv)", "-e", "end run"])
         .arg(format!("{error:#}"))
         .status();
 }

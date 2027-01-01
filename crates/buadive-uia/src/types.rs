@@ -292,6 +292,9 @@ pub struct UiSnapshot {
     pub browser_tabs: Vec<BrowserTab>,
     pub nodes: Vec<UiNode>,
     pub captured_ms: u64,
+    /// Local monotonic time at which this accessibility scan began.
+    #[serde(skip)]
+    pub captured_at: Option<std::time::Instant>,
     pub is_sparse: bool,
     /// Nodes kept beyond the asked number, because the user spoke of them.
     #[serde(default)]
@@ -305,6 +308,9 @@ pub struct UiSnapshot {
     /// True when the foreground window matched `[privacy] excluded_apps` and was withheld.
     #[serde(default)]
     pub is_excluded_window: bool,
+    /// Buttons and fields an open dialog keeps scrolled out of view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub below_fold: Vec<String>,
 }
 
 impl UiSnapshot {
@@ -456,6 +462,13 @@ impl UiSnapshot {
             (n, true) => out.push_str(&format!("... (+{n} or more)\n")),
         }
 
+        if !self.below_fold.is_empty() {
+            out.push_str(&format!(
+                "[More in this dialog, out of view (scroll inside it to reach): {}]\n",
+                self.below_fold.join(", ")
+            ));
+        }
+
         if self.is_sparse {
             out.push_str(
                 "[Note: UIA tree is sparse on this window; call screenshot(resolution=\"480p\") or \"720p\" if you need visual inspection.]\n",
@@ -568,6 +581,19 @@ impl UiSnapshot {
             if q.is_empty() {
                 return None;
             }
+            // Browsers expose a title-bar Close before the document and a
+            // second Close inside an open dialog. A name-only request should
+            // dismiss the unique in-page control. An explicit ID still wins.
+            if q == "close" {
+                if let Some(doc) = self.nodes.iter().position(|n| n.role == "doc") {
+                    let mut page = self.nodes[doc + 1..].iter().filter(|n| {
+                        n.role == "btn" && n.name.eq_ignore_ascii_case(&q)
+                    });
+                    if let (Some(only), None) = (page.next(), page.next()) {
+                        return Some(only);
+                    }
+                }
+            }
             // Prefer exact match on interactive node, then starts-with, then contains
             if let Some(n) = self
                 .nodes
@@ -582,6 +608,19 @@ impl UiSnapshot {
                 .find(|n| n.name.to_ascii_lowercase() == q || n.automation_id.to_ascii_lowercase() == q)
             {
                 return Some(n);
+            }
+            // Windows 11 File Explorer exposes filenames inside `edit "Name" val="TargetFolder"`
+            // cells rather than `node.name` — resolve exact filename matches cleanly!
+            if self.window.process_name.eq_ignore_ascii_case("explorer.exe") {
+                if let Some(n) = self.nodes.iter().find(|n| {
+                    n.role == "edit"
+                        && n.name.eq_ignore_ascii_case("Name")
+                        && n.value
+                            .as_deref()
+                            .is_some_and(|v| v.trim().to_ascii_lowercase() == q)
+                }) {
+                    return Some(n);
+                }
             }
             // A stale ID means the window changed, and "1" is part of many names. Guessing in
             // either case can click something in the wrong app.
@@ -908,6 +947,9 @@ mod tests {
         assert!(prompt.contains("val=\"[PROTECTED]\""), "{prompt}");
         assert!(!prompt.contains("super-secret-123"), "secret leaked in prompt:\n{prompt}");
 
+        let clipped = UiSnapshot { below_fold: vec!["Pickup Window".into(), "Schedule Pickup".into()], ..snap.clone() };
+        assert!(clipped.to_compact_prompt(20).contains("out of view (scroll inside it to reach): Pickup Window, Schedule Pickup]"));
+
         let excluded = UiSnapshot {
             is_excluded_window: true,
             ..snap
@@ -915,5 +957,69 @@ mod tests {
         let blocked = excluded.to_compact_prompt(20);
         assert!(blocked.contains("EXCLUDED PRIVACY APP"));
         assert!(!blocked.contains("Confirm Save"));
+    }
+
+    #[test]
+    fn named_close_prefers_page_dialog_and_preserves_explicit_window_id() {
+        let mut snap = UiSnapshot::default();
+        let close = |id: &str| UiNode {
+            id: id.into(), name: "Close".into(), role: "btn".into(), is_enabled: true,
+            ..Default::default()
+        };
+        snap.nodes = vec![close("e1"), UiNode { role: "doc".into(), ..Default::default() }, close("e3")];
+        assert_eq!(snap.find_node(None, Some("Close")).unwrap().id, "e3");
+        assert_eq!(snap.find_node(Some("e1"), Some("Close")).unwrap().id, "e1");
+    }
+
+    #[test]
+    fn find_node_resolves_explorer_name_cell_values_without_touching_browser_edits() {
+        let explorer = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 10,
+                title: "buadive-drag-demo - File Explorer".into(),
+                process_name: "explorer.exe".into(),
+                ..Default::default()
+            },
+            nodes: vec![
+                UiNode {
+                    id: "e41".into(),
+                    role: "edit".into(),
+                    name: "Name".into(),
+                    value: Some("TargetFolder".into()),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+                UiNode {
+                    id: "e46".into(),
+                    role: "edit".into(),
+                    name: "Name".into(),
+                    value: Some("alpha.txt".into()),
+                    is_enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(explorer.find_node(None, Some("TargetFolder")).map(|n| n.id.as_str()), Some("e41"));
+        assert_eq!(explorer.find_node(None, Some("alpha.txt")).map(|n| n.id.as_str()), Some("e46"));
+
+        let browser = UiSnapshot {
+            window: WindowInfo {
+                hwnd: 20,
+                title: "Search - Dia".into(),
+                process_name: "Dia.exe".into(),
+                ..Default::default()
+            },
+            nodes: vec![UiNode {
+                id: "e5".into(),
+                role: "edit".into(),
+                name: "Search".into(),
+                value: Some("TargetFolder".into()),
+                is_enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(browser.find_node(None, Some("TargetFolder")).is_none());
     }
 }

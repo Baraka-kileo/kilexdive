@@ -75,9 +75,12 @@ const RETRYING: &str = "Trying again";
 
 /// What it is doing, as a face and a few words.
 fn line(rows: &NotchRows<'_>) -> (Mood, Kind, String) {
+    if rows.typed.is_some() {
+        return (Mood::Listening, Kind::Heard, String::new());
+    }
     let (mood, text, plain) = say(rows);
     let kind = if plain { Kind::Plain } else if rows.running && !rows.stopped { Kind::Work } else { Kind::Said };
-    (mood, kind, text)
+    (mood, kind, crate::i18n::say(&text).to_string())
 }
 
 /// The last part tells whether the words say nothing about this job.
@@ -150,17 +153,21 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
     let progress = (rows.running && total > 1).then(|| (MAX_W - TEXT_X, DOT, done.min(total) as f32 * shown as f32 / total as f32, shown));
 
     let heard = rows.partial.trim();
-    let text = if rows.listening && !rows.asking && !rows.stopped && !heard.is_empty() && let Some(font) = bold {
+    let text = if let Some(typed) = rows.typed {
+        // The line at the end shows where the next letter goes.
+        let typed = if typed.is_empty() { format!("|  {}", crate::i18n::say("Type, then press Enter")) } else { format!("{typed}|") };
+        bold.map_or_else(|| typed.clone(), |font| truncate_tail(&typed, font, TEXT, room - 12.))
+    } else if rows.listening && !rows.asking && !rows.stopped && !heard.is_empty() && let Some(font) = bold {
         kind = Kind::Heard;
         truncate_tail(heard, font, TEXT, room - 12.)
     } else if let Some(title) = SHORT.iter().find(|s| s.0 == mood).filter(|_| measure_text(&full, TEXT, bold) > room) {
         // The whole text is on the screen, or can be seen anyway.
-        title.1.to_string()
+        crate::i18n::say(title.1).to_string()
     } else {
         fit(&full, TEXT, bold, room)
     };
     // One small and one large size. A job is always large.
-    let small = !rows.running && heard.is_empty() && !rows.show_compact_output && measure_text(&text, TEXT, bold) <= SMALL_W - TEXT_X - right;
+    let small = !rows.running && rows.typed.is_none() && heard.is_empty() && !rows.show_compact_output && measure_text(&text, TEXT, bold) <= SMALL_W - TEXT_X - right;
     let mut h = ROW;
     let list = (h, rows.list.iter().map(|part| Part {
         text: fit(&part.text, SMALL, bold, MAX_W - TEXT_X - SIDE),
@@ -448,6 +455,7 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         look: (0.6, 0.7),
         loader: None,
         watched: None,
+        typed: None,
     };
     vec![
         ("resting", false, base),
@@ -458,6 +466,7 @@ pub(super) fn samples() -> Vec<(&'static str, bool, NotchRows<'static>)> {
         ("listening", true, NotchRows { listening: true, speaking: true, partial: "Which bag is best for a week away", ..base }),
         ("working", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing three bags", steps: (1, 3), ..base }),
         ("list", true, NotchRows { running: true, activity: Activity::Acting, thinking: "Comparing hotels", steps: (1, 3), list: &PARTS, ..base }),
+        ("typing", true, NotchRows { typed: Some("Open Maps and find a caf"), ..base }),
         ("asking", true, NotchRows { output: "Send this to Sam?", asking: true, ..base }),
         ("done", true, NotchRows { finished: true, listening: true, output: "Here it is. YouTube is open and playing.", ..base }),
         ("answer", true, NotchRows { finished: true, on_card: true, output: "The newest video is a live recording.", ..base }),
@@ -526,6 +535,15 @@ mod tests {
         assert_eq!(open.text, "Watching your export");
         assert_eq!(open.hit(open.size, open.size[0] - 25., 21.), NotchHit::Stop);
         assert_eq!(fitted(&NotchRows { watched: Some("your export"), ..sample("working") }).text, "Comparing three bags", "a job comes first");
+    }
+
+    #[test]
+    fn typed_words_are_shown_and_their_end_stays_in_view() {
+        assert_eq!(fitted(&sample("typing")).text, "Open Maps and find a caf|");
+        assert!(fitted(&NotchRows { typed: Some(""), ..sample("working") }).text.starts_with('|'), "there is a place to type also during a job");
+        let long = "find a hotel near the station ".repeat(5) + "with breakfast";
+        let shown = fitted(&NotchRows { typed: Some(&long), ..sample("typing") });
+        assert!(shown.text.ends_with("with breakfast|") && shown.size == [MAX_W, ROW], "{}", shown.text);
     }
 
     #[test]

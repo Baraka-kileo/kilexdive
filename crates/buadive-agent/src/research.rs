@@ -839,15 +839,8 @@ pub(crate) async fn step(args: &Value, stopped: impl Future<Output = ()>) -> Res
     };
     let output = if output.starts_with(BEGIN) { format!("{output}\n{USE_IT}") } else { output };
     Ok(ExecutedAction {
-        tool: "research".into(),
-        summary: "Researched".into(),
-        output,
-        duration_ms: started.elapsed().as_millis() as u64,
-        new_snapshot: None,
-        attached_image: None,
-        aborted_by_user: false,
         proven: true,
-        still_opening: false,
+        ..ExecutedAction::plain("research", "Researched", output, started.elapsed().as_millis() as u64)
     })
 }
 

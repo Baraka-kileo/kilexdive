@@ -153,6 +153,13 @@ pub fn diagnose_provider_error(
         );
     }
 
+    if ["no longer available", "is not found for api version"].iter().any(|e| low.contains(e)) {
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{provider_name} no longer offers {model_label}. Choose another model in Settings."),
+        );
+    }
+
     if [
         "model not found",
         "unknown model",
@@ -170,7 +177,8 @@ pub fn diagnose_provider_error(
         );
     }
 
-    let is_timeout = low.contains("timeout") || low.contains("timed out");
+    let is_timeout = ["timeout", "timed out", "deadline exceeded", "http 408"]
+        .iter().any(|s| low.contains(s));
     let is_transport = [
         "network is unreachable",
         "connection refused",
@@ -183,6 +191,13 @@ pub fn diagnose_provider_error(
         "network error",
         "broken pipe",
         "unexpected eof",
+        "codex turn stream closed unexpectedly",
+        "claude stream-json turn channel closed",
+        "rpc stream closed before response",
+        "stream disconnected before completion",
+        "connection was forcibly closed",
+        "connection aborted",
+        "temporary failure in name resolution",
         "server error (503",
         "server error (502",
         "server error (504",
@@ -214,11 +229,25 @@ pub fn diagnose_provider_error(
                 FailureDiagnosis::ProviderTimeout,
                 format!("{provider_name} took too long to answer. Ask me again, or choose another AI in Settings."),
             ),
+            NetworkStatus::Healthy { .. } if low.contains("503") => (
+                FailureDiagnosis::TransportError,
+                format!("{provider_name} is very busy right now. Ask me again in a moment, or choose another AI in Settings."),
+            ),
             _ => (
                 FailureDiagnosis::TransportError,
                 format!("I could not reach {provider_name}. Ask me again in a moment."),
             ),
         };
+    }
+
+    // "HTTP 403 Forbidden: reason": the provider's own words say what to fix.
+    let reason = raw.split_once("HTTP ").and_then(|(_, r)| r.split_once(": ")).map(|(_, r)| r.trim());
+    if let Some(reason) = reason.filter(|r| !r.is_empty()) {
+        let short: String = reason.chars().take(200).collect();
+        return (
+            FailureDiagnosis::InvalidModel,
+            format!("{model_label} unavailable. {provider_name} says: {short}"),
+        );
     }
 
     (
@@ -229,7 +258,9 @@ pub fn diagnose_provider_error(
 
 pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
-    let label = if [
+    let label = if lower.contains("daily limit") {
+        "daily limit reached"
+    } else if [
         "quota reached",
         "quota exceeded",
         "quota exhausted",
@@ -261,6 +292,16 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
     } else {
         return None;
     };
+    // Say which limit was hit when the provider does: waiting helps a per-minute one sooner.
+    let which = [
+        ("tokens per min", " (tokens per minute)"),
+        ("tokens per day", " (tokens per day)"),
+        ("requests per min", " (requests per minute)"),
+        ("requests per day", " (requests per day)"),
+    ]
+    .into_iter()
+    .find_map(|(said, shown)| (label == "rate limited" && lower.contains(said)).then_some(shown))
+    .unwrap_or("");
     let reset = lower
         .split_once("resets in ")
         .and_then(|(_, s)| s.split_whitespace().next())
@@ -273,9 +314,9 @@ pub fn detect_quota_or_rate_limit(raw: &str, provider: &str) -> Option<String> {
         });
     Some(match reset {
         Some(delay) => {
-            format!("{provider} {label}. Resets in {delay}. Switch providers or retry later.")
+            format!("{provider} {label}{which}. Resets in {delay}. Switch providers or retry later.")
         }
-        None => format!("{provider} {label}. Switch providers or retry later."),
+        None => format!("{provider} {label}{which}. Switch providers or retry later."),
     })
 }
 
@@ -333,6 +374,11 @@ impl NetworkMonitor {
 
     pub fn set_snapshot(&self, snap: NetworkSnapshot) {
         *self.inner.write() = snap;
+    }
+
+    /// Whether there is anything to probe; without it, "offline" means only "unknown".
+    pub fn can_probe(&self) -> bool {
+        !self.endpoints.is_empty() || !self.fallback_hosts.is_empty()
     }
 
     /// Checks whether a cached probe is still fresh, or runs a fast concurrent TCP probe.
@@ -558,6 +604,29 @@ mod tests {
         assert_eq!(kind, FailureDiagnosis::QuotaExceeded);
         assert!(msg.contains("Resets in 20m"));
 
+        // A rate limit says which limit it was
+        let (_, msg) = diagnose_provider_error(
+            "HTTP 429 Too Many Requests: Tokens per minute limit exceeded - too many tokens processed.",
+            "inkling-2-small",
+            "OpenAI (BYOK)",
+            &healthy,
+        );
+        assert_eq!(msg, "OpenAI (BYOK) rate limited (tokens per minute). Switch providers or retry later.");
+
+        for reason in [
+            "Codex turn stream closed unexpectedly",
+            "Claude stream-json turn channel closed",
+            "RPC stream closed before response 8",
+            "stream disconnected before completion",
+            "HTTP 408 Request Timeout",
+            "deadline exceeded",
+        ] {
+            let (kind, _) = diagnose_provider_error(reason, "test", "CLI", &degraded);
+            assert_eq!(kind, FailureDiagnosis::WeakInternet, "{reason}");
+        }
+        let (kind, _) = diagnose_provider_error("HTTP 401 unauthorized: stream disconnected before completion", "test", "CLI", &degraded);
+        assert_eq!(kind, FailureDiagnosis::AuthRequired);
+
         // Timeout with healthy internet blames provider, NOT internet
         let (kind, msg) = diagnose_provider_error("request timed out", "Gemini Helium", "Antigravity", &healthy);
         assert_eq!(kind, FailureDiagnosis::ProviderTimeout);
@@ -607,6 +676,32 @@ mod tests {
         );
         assert_eq!(kind, FailureDiagnosis::AuthRequired);
         assert!(msg.contains("Settings"), "{msg}");
+
+        // A retired model and other refusals say what the provider answered
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 404 Not Found: This model models/gemini-2.5-flash is no longer available to new users.",
+            "2.5 flash",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::InvalidModel);
+        assert_eq!(msg, "Gemini no longer offers 2.5 flash. Choose another model in Settings.");
+        let (_, msg) = diagnose_provider_error(
+            "HTTP 403 Forbidden: Your project has been denied access.",
+            "Gemini Helium",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(msg, "Gemini Helium unavailable. Gemini says: Your project has been denied access.");
+
+        let (kind, msg) = diagnose_provider_error(
+            "HTTP 503 Service Unavailable: UNAVAILABLE: This model is currently experiencing high demand.",
+            "Gemini Helium",
+            "Gemini",
+            &healthy,
+        );
+        assert_eq!(kind, FailureDiagnosis::TransportError);
+        assert!(msg.starts_with("Gemini is very busy right now."), "{msg}");
 
         // Gateway 503 with custom wording still diagnoses as transport/offline
         let (kind, _) = diagnose_provider_error(

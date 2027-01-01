@@ -509,8 +509,7 @@ impl ToolExecutor {
         Ok(ExecutedAction {
             // Not proven means that the lesson is not over, and the AI sends the steps that are left.
             proven: result.0 != MORE,
-            tool: "note".into(), summary: result.0.into(), output: result.1, duration_ms: started.elapsed().as_millis() as u64,
-            new_snapshot: None, attached_image: None, aborted_by_user: false, still_opening: false,
+            ..ExecutedAction::plain("note", result.0, result.1, started.elapsed().as_millis() as u64)
         })
     }
 
@@ -807,7 +806,7 @@ impl ToolExecutor {
         if stop.name.is_empty() {
             return stop.place;
         }
-        *shown = self.uia.snapshot_foreground(90).await.ok();
+        *shown = self.uia.snapshot_foreground(crate::executor::VIEW_NODES).await.ok();
         let snap = shown.as_ref()?;
         let found = edges(&named(snap, &stop.name)?.rect);
         out_of_sight(found, &snap.window.rect).is_none().then_some(found)
@@ -833,7 +832,7 @@ impl ToolExecutor {
                 _ = tokio::time::sleep(Duration::from_millis(if told { 700 } else { 250 })) => {}
             }
             if started.elapsed() > LEFT_ALONE { return Ok(Again::Stop); }
-            let Ok(now) = self.uia.snapshot_foreground(90).await else { continue };
+            let Ok(now) = self.uia.snapshot_foreground(crate::executor::VIEW_NODES).await else { continue };
             // The user is somewhere else for a moment, or talks to us.
             if buadive_uia::is_self_window(&now.window) || shown.as_ref().is_some_and(|s| s.window.process_name != now.window.process_name) {
                 // Without a word it would look as if nothing goes on.

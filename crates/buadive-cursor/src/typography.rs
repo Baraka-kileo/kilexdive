@@ -1,8 +1,8 @@
+// not Bend: upstream fontdue adapter for Linux font collections.
 //! Inter is shipped with the app so native overlays and the Rune UI share metrics.
 //! When text contains scripts missing from Inter (such as Arabic), we fall back to a system font
 //! and apply contextual shaping + visual BiDi ordering for `fontdue`'s glyph-by-glyph rasterizer.
 use fontdue::{Font, FontSettings};
-use std::borrow::Cow;
 use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
@@ -28,9 +28,186 @@ pub fn inter(semibold: bool) -> Option<&'static Font> {
         .as_ref()
 }
 
-/// System fallback font that maps Arabic Presentation Forms-B (`U+FE70..U+FEFF`).
-fn arabic_fallback() -> Option<&'static Font> {
-    static FALLBACK: OnceLock<Option<Font>> = OnceLock::new();
+// Noto Sans CJK's regional TTC faces share Unicode coverage but not glyph shapes.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn noto_face(locale: &str) -> u32 {
+    let tag = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    match parts.next() {
+        Some("ko") => 1,
+        Some("zh") => match (parts.next(), parts.next()) {
+            (Some("hans"), _) => 2,
+            (Some("hk" | "mo"), _) | (Some("hant"), Some("hk" | "mo")) => 4,
+            (Some("hant" | "tw"), _) => 3,
+            _ => 2,
+        },
+        _ => 0, // Japanese and the existing default for unrelated locales.
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn noto_candidates(single_face: &str) -> [(&str, u32); 5] {
+    const DEBIAN: &str = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+    const ARCH: &str = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc";
+    let index = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .find(|value| !value.is_empty())
+        .map_or(0, |locale| noto_face(&locale));
+    // Older collections can lack a regional face. Keep the original fallbacks.
+    [
+        (DEBIAN, index),
+        (ARCH, index),
+        (DEBIAN, 0),
+        (ARCH, 0),
+        (single_face, 0),
+    ]
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn noto_collection_respects_script_region_and_posix_suffixes() {
+    for (locale, index) in [
+        ("C", 0),
+        ("en_US.UTF-8", 0),
+        ("ja_JP", 0),
+        ("ko_KR.utf8", 1),
+        ("zh_CN", 2),
+        ("zh-SG", 2),
+        ("zh-Hans-TW", 2),
+        ("zh_TW.UTF-8", 3),
+        ("zh-Hant", 3),
+        ("zh_HK", 4),
+        ("zh-Hant-MO", 4),
+    ] {
+        assert_eq!(noto_face(locale), index, "{locale}");
+    }
+}
+
+/// System fallback font for Simplified Chinese scripts missing from Inter.
+fn chinese_fallback(semibold: bool) -> Option<&'static Font> {
+    static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
+    static SEMIBOLD: OnceLock<Option<Font>> = OnceLock::new();
+    let slot = if semibold { &SEMIBOLD } else { &REGULAR };
+    slot.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, u32)] = &[
+            (
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                if semibold { 2 } else { 0 },
+            ),
+            (
+                if semibold {
+                    "/System/Library/Fonts/STHeiti Medium.ttc"
+                } else {
+                    "/System/Library/Fonts/STHeiti Light.ttc"
+                },
+                0,
+            ),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+            ("/Library/Fonts/Arial Unicode.ttf", 0),
+        ];
+        #[cfg(windows)]
+        let candidates: &[(&str, u32)] = &[
+            (
+                if semibold {
+                    r"C:\Windows\Fonts\msyhbd.ttc"
+                } else {
+                    r"C:\Windows\Fonts\msyh.ttc"
+                },
+                0,
+            ),
+            (r"C:\Windows\Fonts\msyh.ttc", 0),
+        ];
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let candidates: &[(&str, u32)] =
+            &noto_candidates("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf");
+
+        for &(path, collection_index) in candidates {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let settings = FontSettings {
+                collection_index,
+                ..FontSettings::default()
+            };
+            let Ok(font) = Font::from_bytes(bytes, settings) else {
+                continue;
+            };
+            if font.lookup_glyph_index('中') != 0
+                && font.lookup_glyph_index('设') != 0
+                && font.lookup_glyph_index('置') != 0
+            {
+                return Some(font);
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// System fallback font for Korean / CJK scripts missing from Inter.
+fn cjk_fallback(semibold: bool) -> Option<&'static Font> {
+    static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
+    static SEMIBOLD: OnceLock<Option<Font>> = OnceLock::new();
+    let slot = if semibold { &SEMIBOLD } else { &REGULAR };
+    slot.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, u32)] = &[
+            (
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                if semibold { 4 } else { 0 },
+            ),
+            ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+            ("/Library/Fonts/Arial Unicode.ttf", 0),
+        ];
+        #[cfg(windows)]
+        let candidates: &[(&str, u32)] = &[
+            (
+                if semibold {
+                    r"C:\Windows\Fonts\malgunbd.ttf"
+                } else {
+                    r"C:\Windows\Fonts\malgun.ttf"
+                },
+                0,
+            ),
+            (r"C:\Windows\Fonts\malgun.ttf", 0),
+            (r"C:\Windows\Fonts\msyh.ttc", 0),
+        ];
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let candidates: &[(&str, u32)] =
+            &noto_candidates("/usr/share/fonts/truetype/noto/NotoSansKR-Regular.otf");
+
+        for &(path, collection_index) in candidates {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let settings = FontSettings {
+                collection_index,
+                ..FontSettings::default()
+            };
+            let Ok(font) = Font::from_bytes(bytes, settings) else {
+                continue;
+            };
+            if font.lookup_glyph_index('한') != 0 && font.lookup_glyph_index('글') != 0 {
+                return Some(font);
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// Keep the OpenType data and rasterizer together so their glyph IDs agree.
+fn arabic_font() -> Option<&'static (Font, Vec<u8>)> {
+    static FALLBACK: OnceLock<Option<(Font, Vec<u8>)>> = OnceLock::new();
     FALLBACK
         .get_or_init(|| {
             #[cfg(target_os = "macos")]
@@ -47,19 +224,22 @@ fn arabic_fallback() -> Option<&'static Font> {
                 r"C:\Windows\Fonts\tahoma.ttf",
             ];
             #[cfg(not(any(target_os = "macos", windows)))]
-            let candidates: [&str; 0] = [];
+            let candidates = [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            ];
 
             for path in candidates {
                 let Ok(bytes) = std::fs::read(path) else {
                     continue;
                 };
-                let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) else {
+                let Ok(font) = Font::from_bytes(bytes.as_slice(), FontSettings::default()) else {
                     continue;
                 };
                 if font.lookup_glyph_index('\u{FE8E}') != 0
                     && font.lookup_glyph_index('\u{FEFC}') != 0
                 {
-                    return Some(font);
+                    return Some((font, bytes));
                 }
             }
             None
@@ -75,203 +255,114 @@ fn is_arabic_presentation(c: char) -> bool {
     matches!(c, '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
 }
 
-fn is_arabic_mark(c: char) -> bool {
-    matches!(c, '\u{064B}'..='\u{065F}' | '\u{0670}')
-}
-
 fn is_rtl_char(c: char) -> bool {
     is_arabic_base(c) || is_arabic_presentation(c)
 }
 
-/// `(isolated, final, initial, medial)` Unicode Presentation Forms-B for Arabic letters.
-/// A `0` entry means the letter does not join on the left.
-fn arabic_forms(c: char) -> Option<(u32, u32, u32, u32)> {
-    Some(match c {
-        'ء' => (0xFE80, 0, 0, 0),
-        'آ' => (0xFE81, 0xFE82, 0, 0),
-        'أ' => (0xFE83, 0xFE84, 0, 0),
-        'ؤ' => (0xFE85, 0xFE86, 0, 0),
-        'إ' => (0xFE87, 0xFE88, 0, 0),
-        'ئ' => (0xFE89, 0xFE8A, 0xFE8B, 0xFE8C),
-        'ا' => (0xFE8D, 0xFE8E, 0, 0),
-        'ب' => (0xFE8F, 0xFE90, 0xFE91, 0xFE92),
-        'ة' => (0xFE93, 0xFE94, 0, 0),
-        'ت' => (0xFE95, 0xFE96, 0xFE97, 0xFE98),
-        'ث' => (0xFE99, 0xFE9A, 0xFE9B, 0xFE9C),
-        'ج' => (0xFE9D, 0xFE9E, 0xFE9F, 0xFEA0),
-        'ح' => (0xFEA1, 0xFEA2, 0xFEA3, 0xFEA4),
-        'خ' => (0xFEA5, 0xFEA6, 0xFEA7, 0xFEA8),
-        'د' => (0xFEA9, 0xFEAA, 0, 0),
-        'ذ' => (0xFEAB, 0xFEAC, 0, 0),
-        'ر' => (0xFEAD, 0xFEAE, 0, 0),
-        'ز' => (0xFEAF, 0xFEB0, 0, 0),
-        'س' => (0xFEB1, 0xFEB2, 0xFEB3, 0xFEB4),
-        'ش' => (0xFEB5, 0xFEB6, 0xFEB7, 0xFEB8),
-        'ص' => (0xFEB9, 0xFEBA, 0xFEBB, 0xFEBC),
-        'ض' => (0xFEBD, 0xFEBE, 0xFEBF, 0xFEC0),
-        'ط' => (0xFEC1, 0xFEC2, 0xFEC3, 0xFEC4),
-        'ظ' => (0xFEC5, 0xFEC6, 0xFEC7, 0xFEC8),
-        'ع' => (0xFEC9, 0xFECA, 0xFECB, 0xFECC),
-        'غ' => (0xFECD, 0xFECE, 0xFECF, 0xFED0),
-        'ـ' => (0x0640, 0x0640, 0x0640, 0x0640),
-        'ف' => (0xFED1, 0xFED2, 0xFED3, 0xFED4),
-        'ق' => (0xFED5, 0xFED6, 0xFED7, 0xFED8),
-        'ك' => (0xFED9, 0xFEDA, 0xFEDB, 0xFEDC),
-        'ل' => (0xFEDD, 0xFEDE, 0xFEDF, 0xFEE0),
-        'م' => (0xFEE1, 0xFEE2, 0xFEE3, 0xFEE4),
-        'ن' => (0xFEE5, 0xFEE6, 0xFEE7, 0xFEE8),
-        'ه' => (0xFEE9, 0xFEEA, 0xFEEB, 0xFEEC),
-        'و' => (0xFEED, 0xFEEE, 0, 0),
-        'ى' => (0xFEEF, 0xFEF0, 0, 0),
-        'ي' => (0xFEF1, 0xFEF2, 0xFEF3, 0xFEF4),
-        _ => return None,
-    })
+/// Whether the letters join, so that they must be drawn together and not one by one.
+pub(crate) fn joins_letters(text: &str) -> bool {
+    text.chars().any(is_rtl_char)
 }
 
-fn lam_alef(alef: char) -> Option<(u32, u32)> {
-    Some(match alef {
-        'آ' => (0xFEF5, 0xFEF6),
-        'أ' => (0xFEF7, 0xFEF8),
-        'إ' => (0xFEF9, 0xFEFA),
-        'ا' => (0xFEFB, 0xFEFC),
-        _ => return None,
-    })
-}
-
-fn joins_left(c: char) -> bool {
-    arabic_forms(c).is_some_and(|(_, _, init, _)| init != 0)
-}
-
-fn joins_right(c: char) -> bool {
-    arabic_forms(c).is_some_and(|(_, fin, _, _)| fin != 0)
-}
-
-/// Applies contextual Arabic shaping (including Lam-Alef ligatures) and visual BiDi reordering
-/// for single-line rendering. Returns `Cow::Borrowed` untouched when no Arabic is present.
-pub fn shape_visual(text: &str) -> Cow<'_, str> {
+/// Measure and paint the same positioned glyphs. A Sindhi letter can have several
+/// contextual glyphs without having corresponding Unicode presentation forms.
+fn layout(
+    primary: &Font,
+    text: &str,
+    px: f32,
+    mut emit: impl FnMut(&Font, u16, f32, f32),
+) -> f32 {
+    let mut pen = 0.0;
+    let plain = |run: &str, pen: &mut f32, emit: &mut dyn FnMut(&Font, u16, f32, f32)| {
+        for ch in run.chars() {
+            let (face, fallback) = face_for(primary, ch);
+            let glyph = face.lookup_glyph_index(ch);
+            emit(face, glyph, *pen, 0.0);
+            let width = face.metrics_indexed(glyph, px).advance_width;
+            *pen += if fallback { width.max(0.) } else { advance(width, px) };
+        }
+    };
     if !text.chars().any(is_arabic_base) {
-        return Cow::Borrowed(text);
+        plain(text, &mut pen, &mut emit);
+        return pen;
     }
 
-    // 1. Strip combining tashkeel marks (fontdue advances every char instead of zero-width marks)
-    // and apply contextual joining + Lam-Alef ligatures.
-    let base: Vec<char> = text.chars().filter(|&c| !is_arabic_mark(c)).collect();
-    let mut shaped = Vec::with_capacity(base.len());
-    let mut i = 0;
-    while i < base.len() {
-        let ch = base[i];
-        let prev_joins = i > 0 && joins_left(base[i - 1]);
-        if ch == 'ل' && i + 1 < base.len() {
-            if let Some((iso, fin)) = lam_alef(base[i + 1]) {
-                let code = if prev_joins { fin } else { iso };
-                if let Some(lig) = char::from_u32(code) {
-                    shaped.push(lig);
-                    i += 2;
-                    continue;
+    static FACE: OnceLock<Option<rustybuzz::Face<'static>>> = OnceLock::new();
+    let face = FACE.get_or_init(|| rustybuzz::Face::from_slice(&arabic_font()?.1, 0));
+    let bidi = unicode_bidi::BidiInfo::new(text, None);
+    for para in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+        for range in runs {
+            let run = &text[range.clone()];
+            let Some(((font, _), face)) = arabic_font()
+                .zip(face.as_ref())
+                .filter(|_| levels[range.start].is_rtl())
+            else {
+                plain(run, &mut pen, &mut emit);
+                continue;
+            };
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(run);
+            // Keep missing symbols addressable even next to combining marks.
+            buffer.set_cluster_level(rustybuzz::BufferClusterLevel::MonotoneCharacters);
+            buffer.set_direction(rustybuzz::Direction::RightToLeft);
+            buffer.set_script(rustybuzz::script::ARABIC);
+            let shaped = rustybuzz::shape(face, &[], buffer);
+            let scale = px / face.units_per_em() as f32;
+            for (glyph, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+                if glyph.glyph_id == 0 {
+                    // Clusters are UTF-8 byte offsets. Keep the visual position
+                    // chosen by the shaper and advance by the fallback's width.
+                    let tail = &run[glyph.cluster as usize..];
+                    if let Some(ch) = tail.chars().next() {
+                        plain(&tail[..ch.len_utf8()], &mut pen, &mut emit);
+                        continue;
+                    }
                 }
+                emit(
+                    font,
+                    glyph.glyph_id as u16,
+                    pen + pos.x_offset as f32 * scale,
+                    pos.y_offset as f32 * scale,
+                );
+                pen += pos.x_advance as f32 * scale;
             }
         }
-        if let Some((iso, fin, init, med)) = arabic_forms(ch) {
-            let next_joins = i + 1 < base.len() && joins_right(base[i + 1]);
-            let code = match (prev_joins && fin != 0, next_joins && init != 0) {
-                (true, true) if med != 0 => med,
-                (true, _) => fin,
-                (false, true) => init,
-                (false, false) => iso,
-            };
-            shaped.push(char::from_u32(code).unwrap_or(ch));
-        } else {
-            shaped.push(ch);
-        }
-        i += 1;
     }
-
-    // 2. Visual BiDi reordering for mixed RTL/LTR lines.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Dir {
-        Rtl,
-        Ltr,
-        Neutral,
-    }
-    let char_dir = |c: char| -> Dir {
-        if is_rtl_char(c) {
-            Dir::Rtl
-        } else if c.is_alphanumeric() {
-            Dir::Ltr
-        } else {
-            Dir::Neutral
-        }
-    };
-    let base_rtl = shaped
-        .iter()
-        .copied()
-        .map(char_dir)
-        .find(|&d| d != Dir::Neutral)
-        .is_none_or(|d| d == Dir::Rtl);
-
-    let mut dirs: Vec<Dir> = shaped.iter().copied().map(char_dir).collect();
-    // Resolve neutral characters (spaces, punctuation) between identical directions, else base dir.
-    for idx in 0..dirs.len() {
-        if dirs[idx] != Dir::Neutral {
-            continue;
-        }
-        let left = dirs[..idx].iter().rev().copied().find(|&d| d != Dir::Neutral);
-        let right = dirs[idx + 1..].iter().copied().find(|&d| d != Dir::Neutral);
-        dirs[idx] = match (left, right) {
-            (Some(l), Some(r)) if l == r => l,
-            (Some(Dir::Ltr), None) if !base_rtl => Dir::Ltr,
-            _ if base_rtl => Dir::Rtl,
-            _ => Dir::Ltr,
-        };
-    }
-
-    let mirror = |c: char| match c {
-        '(' => ')',
-        ')' => '(',
-        '[' => ']',
-        ']' => '[',
-        '{' => '}',
-        '}' => '{',
-        '«' => '»',
-        '»' => '«',
-        _ => c,
-    };
-
-    let mut runs: Vec<(Dir, String)> = Vec::new();
-    let mut start = 0;
-    while start < shaped.len() {
-        let dir = dirs[start];
-        let mut end = start + 1;
-        while end < shaped.len() && dirs[end] == dir {
-            end += 1;
-        }
-        let s: String = if dir == Dir::Rtl {
-            shaped[start..end].iter().rev().map(|&c| mirror(c)).collect()
-        } else {
-            shaped[start..end].iter().collect()
-        };
-        runs.push((dir, s));
-        start = end;
-    }
-
-    if base_rtl {
-        runs.reverse();
-    }
-
-    let mut visual = String::with_capacity(text.len());
-    for (_, run) in runs {
-        visual.push_str(&run);
-    }
-    Cow::Owned(visual)
+    pen
 }
 
 fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
     if primary.lookup_glyph_index(ch) != 0 {
         return (primary, false);
     }
-    if let Some(fb) = arabic_fallback() {
-        if fb.lookup_glyph_index(ch) != 0 {
-            return (fb, true);
+    let semibold = inter(true).is_some_and(|b| std::ptr::eq(primary, b));
+    if is_rtl_char(ch) {
+        if let Some((fb, _)) = arabic_font() {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
+        }
+        if let Some(fb) = cjk_fallback(semibold) {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
+        }
+    } else {
+        if let Some(fb) = chinese_fallback(semibold) {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
+        }
+        if let Some(fb) = cjk_fallback(semibold) {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
+        }
+        if let Some((fb, _)) = arabic_font() {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
         }
     }
     (primary, false)
@@ -281,7 +372,7 @@ pub fn advance(width: f32, size: f32) -> f32 {
     (width + size * TRACKING).max(0.)
 }
 
-fn char_advance(primary: &Font, ch: char, px: f32) -> f32 {
+pub fn char_advance(primary: &Font, ch: char, px: f32) -> f32 {
     let (face, fallback) = face_for(primary, ch);
     let w = face.metrics(ch, px).advance_width;
     if fallback || is_rtl_char(ch) {
@@ -292,11 +383,10 @@ fn char_advance(primary: &Font, ch: char, px: f32) -> f32 {
 }
 
 pub fn measure_text(text: &str, px: f32, font: Option<&Font>) -> f32 {
-    let shaped = shape_visual(text);
     let Some(f) = font else {
-        return shaped.chars().count() as f32 * px * 0.55;
+        return text.chars().count() as f32 * px * 0.55;
     };
-    shaped.chars().map(|c| char_advance(f, c, px)).sum()
+    layout(f, text, px, |_, _, _, _| {})
 }
 
 pub fn fit(text: &str, px: f32, font: Option<&Font>, limit: f32) -> String {
@@ -335,17 +425,13 @@ pub fn draw_text_at(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, x: f3
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     let data = pixmap.data_mut();
-    let mut pen_x = x;
     // Light letters on a dark card look thinner than they are.
     let light = u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2) > 480;
-    let visual = shape_visual(text);
-
-    for ch in visual.chars() {
-        let (face, fallback) = face_for(font, ch);
-        let (metrics, thirds) = face.rasterize_subpixel(ch, px);
-        let place = (pen_x * 3.).round() as i32;
+    layout(font, text, px, |face, glyph, pen_x, pen_y| {
+        let (metrics, thirds) = face.rasterize_indexed_subpixel(glyph, px);
+        let place = ((x + pen_x) * 3.).round() as i32;
         let (gx0, shift) = (place.div_euclid(3) + metrics.xmin, place.rem_euclid(3));
-        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
+        let gy0 = baseline_y - pen_y.round() as i32 - metrics.height as i32 - metrics.ymin;
         let across = metrics.width as i32 * 3;
 
         for row in 0..metrics.height {
@@ -374,12 +460,7 @@ pub fn draw_text_at(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, x: f3
                 data[idx + 3] = (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
             }
         }
-        pen_x += if fallback || is_rtl_char(ch) {
-            metrics.advance_width.max(0.)
-        } else {
-            advance(metrics.advance_width, px)
-        };
-    }
+    });
 }
 
 #[cfg(test)]
@@ -399,16 +480,103 @@ mod tests {
 
     #[test]
     fn shapes_arabic_ligatures_and_preserves_inline_english() {
-        assert!(matches!(shape_visual("Open GitHub"), Cow::Borrowed(_)));
-        // "لا" joins into Lam-Alef isolated ligature U+FEFB
-        assert_eq!(shape_visual("لا").as_ref(), "\u{FEFB}");
-        // Mixed Arabic + English keeps English run intact left-to-right
-        let mixed = shape_visual("افتح GitHub الآن");
-        assert!(mixed.contains("GitHub"), "expected intact LTR run in {mixed:?}");
-        assert!(mixed.chars().any(is_arabic_presentation));
-        // On macOS/Windows system fallback font resolves Arabic glyphs instead of .notdef
-        if let Some(fb) = arabic_fallback() {
-            assert_ne!(fb.lookup_glyph_index('\u{FEFB}'), 0);
+        let Some((font, _)) = arabic_font() else { return };
+        let primary = inter(false).unwrap();
+        let glyphs = |text| {
+            let mut ids = Vec::new();
+            layout(primary, text, 22., |_, id, _, _| ids.push(id));
+            ids
+        };
+        // Some OpenType fonts use two contextual glyphs for lam-alef.
+        let joined = glyphs("لا");
+        assert!(!joined.is_empty() && !joined.contains(&0));
+        assert_ne!(joined, [glyphs("ا"), glyphs("ل")].concat());
+        let ltr = glyphs("GitHub 123");
+        assert!(glyphs("افتح GitHub 123 الآن").windows(ltr.len()).any(|w| w == ltr));
+        if "سنڌي ٻولي".chars().all(|ch| font.lookup_glyph_index(ch) != 0) {
+            assert!(!glyphs("سنڌي ٻولي").contains(&0));
+            let joined = glyphs("ٻٻٻ");
+            assert_eq!(joined.len(), 3);
+            assert!(!joined.contains(&0));
+            // Windows' Segoe UI has distinct initial and final forms. Other
+            // system faces may cover the character without both substitutions.
+            #[cfg(windows)]
+            assert_ne!(joined[0], joined[2]);
         }
+    }
+
+    #[test]
+    fn missing_rtl_symbol_uses_primary_face_and_advance() {
+        let Some((arabic, _)) = arabic_font() else { return };
+        let primary = inter(false).unwrap();
+        // Pick a neutral symbol so it stays inside the Arabic bidi run.
+        let Some(ch) = ('\u{2190}'..='\u{2bff}').find(|&ch| {
+            unicode_bidi::bidi_class(ch) == unicode_bidi::BidiClass::ON
+                && primary.lookup_glyph_index(ch) != 0
+                && arabic.lookup_glyph_index(ch) == 0
+        }) else { return };
+        let mut glyphs = Vec::new();
+        let width = layout(primary, &format!("ب{ch}ت"), 22., |face, id, x, _| {
+            glyphs.push((std::ptr::eq(face, primary), id, x));
+        });
+        assert_eq!(glyphs.len(), 3);
+        assert_eq!(glyphs[0].1, arabic.lookup_glyph_index('ت'));
+        assert!(glyphs[1].0);
+        assert_eq!(glyphs[1].1, primary.lookup_glyph_index(ch));
+        assert_eq!(glyphs[2].1, arabic.lookup_glyph_index('ب'));
+        assert!((glyphs[2].2 - glyphs[1].2 - char_advance(primary, ch, 22.)).abs() < 0.01);
+        assert_eq!(width, measure_text(&format!("ب{ch}ت"), 22., Some(primary)));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn renders_korean_hangul_via_system_fallback() {
+        for bold in [false, true] {
+            let primary = inter(bold).unwrap();
+            let (face, used_fb) = face_for(primary, '한');
+            assert!(used_fb, "Korean should resolve via system CJK fallback font");
+            assert_ne!(face.lookup_glyph_index('한'), 0);
+            let (metrics, bitmap) = face.rasterize('한', 24.0);
+            assert!(metrics.width > 0 && metrics.height > 0);
+            assert!(bitmap.iter().any(|&b| b > 128));
+        }
+        let mut pixmap = Pixmap::new(500, 60).unwrap();
+        draw_text(
+            &mut pixmap,
+            inter(false).unwrap(),
+            "계산기를 열어주세요. Open Calculator.",
+            20.0,
+            12,
+            38,
+            (240, 240, 245),
+        );
+        assert!(pixmap.pixels().iter().any(|p| p.alpha() > 200));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn renders_simplified_chinese_via_system_fallback() {
+        for bold in [false, true] {
+            let primary = inter(bold).unwrap();
+            for ch in ['中', '设', '置', '隐'] {
+                let (face, used_fb) = face_for(primary, ch);
+                assert!(used_fb, "Chinese '{ch}' should resolve via system fallback font");
+                assert_ne!(face.lookup_glyph_index(ch), 0, "missing glyph for '{ch}'");
+                let (metrics, bitmap) = face.rasterize(ch, 24.0);
+                assert!(metrics.width > 0 && metrics.height > 0);
+                assert!(bitmap.iter().any(|&b| b > 128));
+            }
+        }
+        let mut pixmap = Pixmap::new(500, 60).unwrap();
+        draw_text(
+            &mut pixmap,
+            inter(false).unwrap(),
+            "打开计算器并设置。Open Calculator.",
+            20.0,
+            12,
+            38,
+            (240, 240, 245),
+        );
+        assert!(pixmap.pixels().iter().any(|p| p.alpha() > 200));
     }
 }

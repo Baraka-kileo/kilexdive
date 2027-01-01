@@ -90,6 +90,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 ## Ready for people
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
 - [ ] [44. The whole experience in one go](tasks/44-the-whole-experience-in-one-go.md) (M, after 11, 15, 21, 25, 28, 32, 33)
+- [ ] [64. Everything from version 6, joined](tasks/64-join-version-6.md) (L)
 
 ## Behind the plan
 - [Working preview of the look](reference/feel-preview.html): download and open in a browser

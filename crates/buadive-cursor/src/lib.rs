@@ -1,5 +1,6 @@
 pub mod anchor;
 pub mod annotate;
+pub mod bubbles;
 pub mod apps;
 pub mod bubble;
 mod caption;
@@ -16,7 +17,7 @@ pub mod notes;
 pub mod overlay;
 #[cfg(windows)]
 mod panel;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod panel;
 mod placement;
 mod record;
@@ -35,14 +36,15 @@ pub use bubble::{
     bubble_answer, bubble_area, bubble_open, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,
     show_guarded_bubble, Bubble, Near,
 };
-pub use caption::{answer_closed, answer_waits, clear_caption, read_aloud, reading_time, show_again, show_caption, stream_caption};
+pub use caption::{answer_closed, answer_waits, clear_caption, read_aloud, reading_time, show_again, show_caption, stream_caption, user_speaks};
 pub use clipboard::{
     clipboard_count, clipboard_give_back, clipboard_keep, clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
     clipboard_write_text, ClipboardContent,
 };
 pub use cv_watch::{
     capture_cv_frame, capture_cv_region, wait_for_visual_transition,
-    wait_for_visual_transition_cancellable, CvTransitionReport, FrameDelta, LumaFrame,
+    wait_for_visual_transition_cancellable, CropFrameMeta, CvTransitionReport, FrameDelta,
+    LumaFrame,
 };
 pub use hands::{button_down, typed_keys, untouched_for, Hands};
 pub use input::{
@@ -52,8 +54,9 @@ pub use input::{
     generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point, ignores_our_input,
     is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,
     mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes,
-    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, subdivide_polyline,
-    type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
+    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, shell_covering,
+    subdivide_polyline, type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton,
+    WindowAction,
 };
 pub use lens::{
     classify_lens_stroke, DiveLensStore, LensGesture, LensMode, LensSelection, MonitorBinding,

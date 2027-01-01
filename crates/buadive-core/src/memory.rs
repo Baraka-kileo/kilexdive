@@ -1,9 +1,20 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+
+/// Notes written when a full conversation is replaced, oldest first.
+const SESSION_SUMMARIES: &str = "session-summaries.md";
+/// The saved session chain, continued after a relaunch.
+const SESSION_CHAIN: &str = "session.json";
+
+/// Okapi BM25 term saturation and length normalisation.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
 
 #[derive(Debug, Clone)]
 pub struct MemoryHit {
@@ -33,7 +44,9 @@ pub struct RecentVisit {
 /// - `scratchpad.md`: active working context, pending messages/drafts, multi-task state (deduplicated by heading)
 /// - `memory.md`: durable timestamped long-term facts, drafts, people, preferences (searchable across 1M+ tokens)
 /// - `session-log.md`: automatic rolling log of every completed turn so nothing is ever lost after diversions
+/// - `session-summaries.md`: the notes carried over each time a full conversation was replaced
 /// - `notes/<topic>.md`: optional topic-specific markdown files
+/// - `session.json`: the running session, continued after a relaunch
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     root: PathBuf,
@@ -90,7 +103,7 @@ impl MemoryStore {
     /// `recent-tabs.json`, and all topic notes in `notes/`) and re-initializes clean headers.
     pub fn clear_all(&self) -> Result<usize> {
         let mut cleared = 0usize;
-        for name in ["scratchpad.md", "memory.md", "session-log.md", "recent-tabs.json"] {
+        for name in ["scratchpad.md", "memory.md", "session-log.md", "recent-tabs.json", SESSION_SUMMARIES, SESSION_CHAIN] {
             let p = self.root.join(name);
             if p.is_file() && fs::remove_file(&p).is_ok() {
                 cleared += 1;
@@ -165,8 +178,12 @@ impl MemoryStore {
     pub fn read(&self, file: &str, max_chars: usize) -> Result<String> {
         self.ensure_initialized()?;
         let clean = file.trim().replace('\\', "/");
-        if clean.contains("..") || clean.starts_with('/') {
+        let absolute = clean.starts_with('/') || (clean.ends_with(".md") && clean.contains(':'));
+        if clean.contains("..") || absolute {
             return Err(anyhow!("invalid memory file path '{}'", file));
+        }
+        if ["index", "list", "files"].iter().any(|word| clean.eq_ignore_ascii_case(word)) {
+            return Ok(self.index(max_chars));
         }
         let rel = if clean.is_empty() || clean.eq_ignore_ascii_case("scratchpad") {
             "scratchpad.md".to_string()
@@ -195,80 +212,207 @@ impl MemoryStore {
         }
     }
 
-    /// Fast full-text keyword search across ALL `.md` files in `memory/` (including `notes/*.md`).
+    /// Ranks every Markdown section in memory against `query` with BM25. Part of a longer
+    /// word still matches, and a section containing the whole query ranks higher.
     pub fn search(&self, query: &str, max_hits: usize) -> Result<Vec<MemoryHit>> {
         self.ensure_initialized()?;
-        let q_low = query.trim().to_ascii_lowercase();
-        let terms: Vec<String> = q_low
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| {
-                w.len() >= 2
-                    && !matches!(
-                        *w,
-                        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "what" | "was" | "were" | "did"
-                    )
-            })
-            .map(|w| w.to_string())
-            .collect();
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
+        let mut hits: Vec<MemoryHit> = self.rank(query).into_iter().map(|(_, hit)| hit).collect();
+        hits.truncate(max_hits.max(1));
+        Ok(hits)
+    }
 
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for name in ["scratchpad.md", "memory.md", "session-log.md"] {
-            let p = self.root.join(name);
-            if p.is_file() {
-                files.push((name.to_string(), p));
-            }
+    /// Earlier notes that bear on a new request, for its first prompt. Two of the request's
+    /// words must match, so one common word cannot drag in unrelated history. Sections
+    /// already in `shown`, and the last half hour's turns (always shown), are left out.
+    pub fn recall_for(&self, goal: &str, shown: &str, max_hits: usize) -> String {
+        let needed = query_terms(goal).len().min(2);
+        let now = Local::now().timestamp();
+        let recent_turn = |hit: &MemoryHit| {
+            hit.file == "session-log.md"
+                && hit.snippet.lines().nth(1).and_then(|line| parse_session_log_age_secs(line, now)).is_some_and(|age| age <= 30 * 60)
+        };
+        let lines: Vec<String> = self
+            .rank(goal)
+            .into_iter()
+            .filter(|(matched, hit)| *matched >= needed && !recent_turn(hit))
+            .filter_map(|(_, hit)| {
+                let text = hit.snippet.replace('\n', " ");
+                let probe: String = text.chars().skip(hit.heading.chars().count() + 1).take(60).collect();
+                if !probe.trim().is_empty() && shown.contains(probe.trim()) {
+                    return None;
+                }
+                let short: String = text.chars().take(220).collect();
+                Some(format!("- ({}) {}", hit.file, short))
+            })
+            .take(max_hits)
+            .collect();
+        if lines.is_empty() {
+            return String::new();
         }
-        if let Ok(entries) = fs::read_dir(self.root.join("notes")) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("md") {
-                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        files.push((format!("notes/{}", fname), p));
-                    }
+        format!("[RELATED MEMORY from earlier work, reference only]:\n{}\n", lines.join("\n"))
+    }
+
+    /// Records a context checkpoint: the notes a task carried past a full conversation.
+    pub fn append_session_summary(&self, goal: &str, summary: &str) {
+        if summary.trim().is_empty() {
+            return;
+        }
+        let _ = self.ensure_initialized();
+        let path = self.root.join(SESSION_SUMMARIES);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let stamp = Local::now().format("%Y-%m-%d %H:%M");
+            let goal: String = goal.replace('\n', " ").chars().take(100).collect();
+            // Headings inside the notes would split them into unrelated sections.
+            let body = summary.trim().replace("\n#", "\n-");
+            let _ = writeln!(f, "\n## [{stamp}] Checkpoint: {goal}\n{body}\n");
+        }
+    }
+
+    /// Scratchpad sections written since `since_epoch`, in full: the notes of the task in hand.
+    pub fn scratchpad_since(&self, since_epoch: i64, max_chars: usize) -> String {
+        // Section stamps carry minutes only.
+        let since = since_epoch - since_epoch.rem_euclid(60);
+        let Ok(scratch) = fs::read_to_string(self.root.join("scratchpad.md")) else {
+            return String::new();
+        };
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for (heading, body) in split_markdown_blocks(&scratch, false).into_iter().rev() {
+            if !heading.starts_with("## ") || updated_epoch(&body).is_none_or(|at| at < since) {
+                continue;
+            }
+            let section = format!("{}\n{}", heading, body.trim());
+            used += section.chars().count();
+            if used > max_chars && !kept.is_empty() {
+                break;
+            }
+            kept.push(section.chars().take(max_chars).collect::<String>());
+        }
+        kept.reverse();
+        kept.join("\n")
+    }
+
+    /// Where the running session is saved.
+    pub fn session_chain_path(&self) -> PathBuf {
+        self.root.join(SESSION_CHAIN)
+    }
+
+    /// Every Markdown file in memory, as `(name, path)`.
+    fn markdown_files(&self) -> Vec<(String, PathBuf)> {
+        let mut files = Vec::new();
+        for (dir, prefix) in [(self.root.clone(), ""), (self.root.join("notes"), "notes/")] {
+            let Ok(entries) = fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("md") {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    files.push((format!("{prefix}{name}"), path));
                 }
             }
         }
+        files.sort();
+        files
+    }
 
-        let mut hits = Vec::new();
-        for (rel, path) in files {
+    /// The memory files with their size and newest heading.
+    fn index(&self, max_chars: usize) -> String {
+        let lines: Vec<String> = self
+            .markdown_files()
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let content = fs::read_to_string(path).ok()?;
+                let newest = content.lines().rev().find(|line| line.starts_with("## ")).unwrap_or("");
+                Some(format!("{name} ({} chars) {}", content.chars().count(), newest.trim_start_matches("## ")))
+            })
+            .collect();
+        lines.join("\n").chars().take(max_chars).collect()
+    }
+
+    /// Sections matching `query`, best first, each with how many of its words matched.
+    fn rank(&self, query: &str) -> Vec<(usize, MemoryHit)> {
+        let terms = query_terms(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let phrase = query.trim().to_lowercase();
+        let mut sections = Vec::new();
+        for (file, path) in self.markdown_files() {
             let Ok(content) = fs::read_to_string(&path) else {
                 continue;
             };
-            let blocks = split_markdown_blocks(&content);
-            let total_blocks = blocks.len().max(1);
+            let blocks = split_markdown_blocks(&content, file == "session-log.md");
+            let count = blocks.len().max(1) as f64;
             for (idx, (heading, body)) in blocks.into_iter().enumerate() {
-                let combined = format!("{}\n{}", heading, body);
-                let low = combined.to_ascii_lowercase();
-                let mut score = 0usize;
-                for term in &terms {
-                    if low.contains(term) {
-                        score += 10;
-                    }
+                let text = format!("{}\n{}", heading, body).trim().to_string();
+                let lower = text.to_lowercase();
+                let mut frequency: HashMap<String, f64> = HashMap::new();
+                let mut length = 0.0;
+                for token in tokens(&text) {
+                    *frequency.entry(token).or_default() += 1.0;
+                    length += 1.0;
                 }
-                if score == 0 {
-                    continue;
-                }
-                if !q_low.is_empty() && low.contains(&q_low) {
-                    score += 25;
-                }
-                // Slight recency preference for newer entries in append-only files
-                score += (idx * 3) / total_blocks;
-                let snippet: String = combined.trim().chars().take(360).collect();
-                hits.push(MemoryHit {
-                    file: rel.clone(),
+                sections.push(Section {
+                    file: file.clone(),
                     heading,
-                    snippet,
-                    score,
+                    text,
+                    lower,
+                    frequency,
+                    length,
+                    recency: idx as f64 / count,
                 });
             }
         }
-
-        hits.sort_by(|a, b| b.score.cmp(&a.score));
-        hits.truncate(max_hits.max(1));
-        Ok(hits)
+        let total = sections.len() as f64;
+        let average = (sections.iter().map(|s| s.length).sum::<f64>() / total.max(1.0)).max(1.0);
+        let partial = |s: &Section, term: &str| term.chars().count() >= 3 && s.lower.contains(term);
+        let weights: Vec<f64> = terms
+            .iter()
+            .map(|term| {
+                let found = sections
+                    .iter()
+                    .filter(|s| s.frequency.contains_key(term) || partial(s, term))
+                    .count() as f64;
+                (1.0 + (total - found + 0.5) / (found + 0.5)).ln()
+            })
+            .collect();
+        let rarest = weights.iter().copied().fold(0.0_f64, f64::max);
+        let mut ranked: Vec<(f64, usize, MemoryHit)> = sections
+            .iter()
+            .filter_map(|section| {
+                let mut score = 0.0;
+                let mut matched = 0;
+                for (term, weight) in terms.iter().zip(&weights) {
+                    if let Some(tf) = section.frequency.get(term) {
+                        let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * section.length / average);
+                        score += weight * tf * (BM25_K1 + 1.0) / (tf + norm);
+                    } else if partial(section, term) {
+                        score += weight * 0.5;
+                    } else {
+                        continue;
+                    }
+                    matched += 1;
+                }
+                if matched == 0 {
+                    return None;
+                }
+                if terms.len() > 1 && section.lower.contains(&phrase) {
+                    score += rarest;
+                }
+                // Among near equals, the later entry of an append-only file is the current one.
+                score *= 1.0 + 0.15 * section.recency;
+                let hit = MemoryHit {
+                    file: section.file.clone(),
+                    heading: section.heading.clone(),
+                    snippet: snippet(&section.text, &terms, 360),
+                    score: (score * 100.0).round() as usize,
+                };
+                Some((score, matched, hit))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.into_iter().map(|(_, matched, hit)| (matched, hit)).collect()
     }
 
     /// Records a visited browser tab, URL, or desktop window into `recent-tabs.json`
@@ -309,22 +453,40 @@ impl MemoryStore {
         // Prune stale visits older than 6 hours
         visits.retain(|v| now.saturating_sub(v.timestamp_epoch) <= 6 * 3600);
 
-        let eff_low = effective_tab.to_ascii_lowercase();
+        let eff_low = effective_tab.to_lowercase();
+        // Prevent cross-site pollution: never associate a URL/host from one known brand
+        // (e.g. youtube.com) with a tab title that explicitly belongs to another brand (e.g. GitHub)!
+        let url_brand = host
+            .as_deref()
+            .and_then(detect_known_site_brand)
+            .or_else(|| clean_url.as_deref().and_then(detect_known_site_brand));
+        let title_brand = detect_known_site_brand(&effective_tab)
+            .or_else(|| detect_known_site_brand(win_trim));
+        let (clean_url, host) = match (url_brand, title_brand) {
+            (Some(ub), Some(tb)) if ub != tb => (None, None),
+            _ => (clean_url, host),
+        };
+
         let mut preserved_url = clean_url.clone();
         let mut preserved_host = host.clone();
         if let Some(pos) = visits.iter().position(|v| {
             let same_host = host.is_some() && v.host == host && v.tab_title.eq_ignore_ascii_case(&effective_tab);
             let same_tab = !eff_low.is_empty()
-                && v.tab_title.to_ascii_lowercase() == eff_low
+                && v.tab_title.to_lowercase() == eff_low
                 && v.process_name.eq_ignore_ascii_case(process_name.trim());
             let same_url = clean_url.is_some() && v.url == clean_url;
             same_host || same_tab || same_url
         }) {
             let old = visits.remove(pos);
-            if preserved_url.is_none() {
+            let old_brand = old.host.as_deref().and_then(detect_known_site_brand);
+            let old_conflicts = match (old_brand, title_brand) {
+                (Some(ob), Some(tb)) if ob != tb => true,
+                _ => false,
+            };
+            if preserved_url.is_none() && !old_conflicts {
                 preserved_url = old.url;
             }
-            if preserved_host.is_none() {
+            if preserved_host.is_none() && !old_conflicts {
                 preserved_host = old.host;
             }
         }
@@ -366,11 +528,31 @@ impl MemoryStore {
             .collect()
     }
 
+    /// Returns the most recently recorded host for an exact live tab title (ignoring browser
+    /// space prefixes like `"Main: "` and unread prefixes like `"(3) "`), so `switch_tab` never
+    /// mistakenly switches a known `github.com` tab when looking for `"youtube"`.
+    pub fn host_for_tab_title(&self, tab_title: &str) -> Option<String> {
+        let target = normalize_tab_match_key(tab_title);
+        if target.len() < 2 {
+            return None;
+        }
+        for visit in self.recent_visits(6 * 3600, 30) {
+            let v_tab = normalize_tab_match_key(&visit.tab_title);
+            let v_win = normalize_tab_match_key(&visit.window_title);
+            if v_tab == target || v_win == target {
+                if let Some(h) = visit.host {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
     /// Looks up recently observed tab titles matching a site name, domain, or keyword
     /// (e.g. `"youtube"` -> `["(39) lofi music"]`, `"github"` -> `["AliSharjeell/BUADive..."]`),
     /// newest first, so `switch_tab` finds existing tabs even when the tab title omits the brand name!
     pub fn lookup_recent_tab_titles(&self, query: &str) -> Vec<String> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.len() < 2 {
             return Vec::new();
         }
@@ -384,19 +566,21 @@ impl MemoryStore {
                 visit.tab_title,
                 visit.window_title
             )
-            .to_ascii_lowercase();
+            .to_lowercase();
             let matched = expanded.iter().any(|term| haystack.contains(term));
             if !matched {
                 continue;
             }
             if !visit.tab_title.is_empty()
-                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&visit.tab_title))
+                && !is_generic_tab_title(&visit.tab_title)
+                && !titles.iter().any(|t: &String| t.to_lowercase() == visit.tab_title.to_lowercase())
             {
                 titles.push(visit.tab_title.clone());
             }
             let stripped = strip_browser_space_prefix(&visit.window_title);
             if !stripped.is_empty()
-                && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&stripped))
+                && !is_generic_tab_title(&stripped)
+                && !titles.iter().any(|t: &String| t.to_lowercase() == stripped.to_lowercase())
             {
                 titles.push(stripped);
             }
@@ -411,7 +595,7 @@ impl MemoryStore {
         let now = Local::now().timestamp();
 
         if let Ok(scratch) = fs::read_to_string(self.root.join("scratchpad.md")) {
-            let blocks = split_markdown_blocks(&scratch);
+            let blocks = split_markdown_blocks(&scratch, false);
             let mut active: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| !h.starts_with("# BUADive") && !b.trim().is_empty())
@@ -431,7 +615,7 @@ impl MemoryStore {
         }
 
         if let Ok(mem) = fs::read_to_string(self.root.join("memory.md")) {
-            let blocks = split_markdown_blocks(&mem);
+            let blocks = split_markdown_blocks(&mem, false);
             let mut saved: Vec<String> = blocks
                 .into_iter()
                 .filter(|(h, b)| h.starts_with("## ") && !b.trim().is_empty())
@@ -507,6 +691,77 @@ impl MemoryStore {
     }
 }
 
+struct Section {
+    file: String,
+    heading: String,
+    text: String,
+    lower: String,
+    frequency: HashMap<String, f64>,
+    length: f64,
+    recency: f64,
+}
+
+/// Lowercased words and numbers, with plural endings folded so "invoices" finds "invoice".
+fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric()).filter_map(|word| {
+        let word = word.to_lowercase();
+        let short = word.chars().count() < 2 && !word.chars().all(|c| c.is_ascii_digit());
+        if word.is_empty() || short || is_stopword(&word) {
+            return None;
+        }
+        Some(match word.strip_suffix('s') {
+            Some(stem) if word.len() > 3 && !stem.ends_with('s') => stem.to_string(),
+            _ => word,
+        })
+    })
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tokens(query).filter(|term| seen.insert(term.clone())).collect()
+}
+
+fn is_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "what" | "was" | "were" | "did"
+            | "an" | "of" | "to" | "in" | "on" | "is" | "it" | "my" | "me" | "you" | "your" | "we"
+            | "or" | "be" | "at" | "as" | "do" | "can" | "please" | "then" | "there" | "them"
+            | "they" | "have" | "has" | "had" | "so" | "if" | "about" | "just"
+    )
+}
+
+/// Up to `width` characters of `text` around the first matching term.
+fn snippet(text: &str, terms: &[String], width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= width {
+        return text.to_string();
+    }
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let first = terms
+        .iter()
+        .filter_map(|term| {
+            let needle: Vec<char> = term.chars().collect();
+            lower.windows(needle.len()).position(|window| window == needle.as_slice())
+        })
+        .min()
+        .unwrap_or(0);
+    let start = first.saturating_sub(width / 4).min(chars.len() - width);
+    let body: String = chars[start..start + width].iter().collect();
+    if start == 0 {
+        return body;
+    }
+    let heading = text.lines().next().unwrap_or("");
+    format!("{heading}\n…{body}")
+}
+
+/// The time in a section's `_Updated <stamp>_` line.
+fn updated_epoch(body: &str) -> Option<i64> {
+    let stamp = body.trim_start().strip_prefix("_Updated ")?.split('_').next()?;
+    let naive = NaiveDateTime::parse_from_str(stamp.trim(), "%Y-%m-%d %H:%M").ok()?;
+    Some(Local.from_local_datetime(&naive).single()?.timestamp())
+}
+
 fn extract_url_host(url: &str) -> Option<String> {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let host_port = after_scheme.split(['/', '?', '#']).next()?.trim();
@@ -534,6 +789,61 @@ fn strip_browser_space_prefix(title: &str) -> String {
         }
     }
     t.to_string()
+}
+
+pub fn normalize_tab_match_key(title: &str) -> String {
+    let stripped = strip_browser_space_prefix(title);
+    let mut s = stripped.trim();
+    // Strip leading unread counter like "(39) " or "(170) "
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some((digits, after)) = rest.split_once(')') {
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                s = after.trim();
+            }
+        }
+    }
+    s.to_lowercase()
+}
+
+pub fn detect_known_site_brand(text: &str) -> Option<&'static str> {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    const BRANDS: &[(&str, &[&str])] = &[
+        ("youtube", &["youtube.com", "youtu.be", "youtube"]),
+        ("github", &["github.com", "github"]),
+        ("whatsapp", &["web.whatsapp.com", "whatsapp"]),
+        ("docs", &["docs.google.com", "google docs"]),
+        ("sheets", &["sheets.google.com", "google sheets"]),
+        ("slides", &["slides.google.com", "google slides"]),
+        ("drive", &["drive.google.com", "google drive"]),
+        ("gmail", &["mail.google.com", "gmail"]),
+        ("excalidraw", &["excalidraw.com", "excalidraw"]),
+        ("chess", &["chess.com"]),
+        ("linkedin", &["linkedin.com", "linkedin"]),
+        ("huggingface", &["huggingface.co", "hugging face"]),
+        ("chatgpt", &["chatgpt.com", "chatgpt"]),
+        ("claude", &["claude.ai"]),
+        ("gemini", &["gemini.google.com"]),
+        ("reddit", &["reddit.com", "reddit"]),
+        ("figma", &["figma.com", "figma"]),
+        ("notion", &["notion.so", "notion"]),
+    ];
+    for (brand, needles) in BRANDS {
+        if needles.iter().any(|n| low.contains(n)) {
+            return Some(*brand);
+        }
+    }
+    None
+}
+
+fn is_generic_tab_title(title: &str) -> bool {
+    let k = normalize_tab_match_key(title);
+    matches!(
+        k.as_str(),
+        "" | "new tab" | "untitled" | "feed" | "home" | "settings" | "profile" | "dashboard" | "notifications"
+    )
 }
 
 fn expand_site_aliases(q: &str) -> Vec<String> {
@@ -590,13 +900,16 @@ fn parse_session_log_age_secs(line: &str, now_epoch: i64) -> Option<i64> {
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .nfc()
+        .map(|c| if c.is_alphanumeric() || is_combining_mark(c) { c } else { '-' })
         .collect();
     let trimmed = slug.trim_matches('-');
     if trimmed.is_empty() {
         "note".to_string()
     } else {
+        // At most 192 UTF-8 bytes, even with four-byte letters.
         trimmed.chars().take(48).collect()
     }
 }
@@ -639,7 +952,7 @@ fn upsert_markdown_section(existing: &str, key: &str, new_body: &str) -> String 
     out.join("\n")
 }
 
-fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
+fn split_markdown_blocks(content: &str, session_log: bool) -> Vec<(String, String)> {
     let mut blocks = Vec::new();
     let mut cur_heading = String::new();
     let mut cur_body = String::new();
@@ -651,7 +964,7 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
             }
             cur_heading = line.trim().to_string();
             cur_body.clear();
-        } else if line.starts_with("- [") {
+        } else if session_log && line.strip_prefix("- [").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit())) {
             // Session log lines are each their own searchable unit
             if !cur_heading.is_empty() || !cur_body.trim().is_empty() {
                 blocks.push((cur_heading.clone(), cur_body.clone()));
@@ -673,6 +986,92 @@ fn split_markdown_blocks(content: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_topic_notes_stay_separate_when_saved_and_read_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        store.save("note", "خوراک", "Buy groceries").unwrap();
+        store.save("note", "موسم", "Check the forecast").unwrap();
+        let food = store.read("خوراک", 1024).unwrap();
+        let weather = store.read("موسم", 1024).unwrap();
+        assert!(food.contains("Buy groceries"));
+        assert!(!food.contains("Check the forecast"));
+        assert!(weather.contains("Check the forecast"));
+        assert!(!weather.contains("Buy groceries"));
+    }
+
+    #[test]
+    fn topic_slugs_keep_equivalent_spellings_and_safe_filename_bounds() {
+        assert_eq!(sanitize_slug("CAFE\u{301}"), sanitize_slug("Café"));
+        assert_ne!(sanitize_slug("عِلْم"), sanitize_slug("عَلَم"));
+        assert_eq!(sanitize_slug("../A/B\\C..."), "a-b-c");
+        assert_eq!(sanitize_slug("Work  Notes"), "work--notes");
+        assert_eq!(sanitize_slug("..."), "note");
+        assert_eq!(sanitize_slug(&"𐐨".repeat(100)), "𐐨".repeat(48));
+    }
+
+    #[test]
+    fn saving_a_unicode_note_leaves_the_old_ascii_note_file_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_path_buf());
+        let legacy = "## [2026-12-01 09:00] خوراک\nOriginal entry\n";
+        fs::write(dir.path().join("notes/note.md"), legacy).unwrap();
+
+        store.save("note", "موسم", "New entry").unwrap();
+        assert_eq!(store.read("notes/note.md", 1024).unwrap(), legacy);
+    }
+
+    #[test]
+    fn search_keeps_link_bullets_with_their_note_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let idea = "Orbiting project cards";
+        let source = "- [2026 portfolio](https://ada.example/work)";
+        store.save("note", "Portfolio", &format!("{idea}\n{source}")).unwrap();
+        store.append_session_turn("First task", "Alpha result");
+        store.append_session_turn("Second task", "Beta result");
+
+        let reopened = MemoryStore::in_dir(dir.path().to_owned());
+        for query in ["orbiting", "ada.example"] {
+            let hits = reopened.search(query, 5).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].heading.contains("Portfolio"));
+            assert!(hits[0].snippet.contains(idea));
+            assert!(hits[0].snippet.contains(source));
+        }
+        let turns = reopened.search("result", 5).unwrap();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|hit| hit.heading == "session-log"));
+    }
+
+    #[test]
+    fn a_link_late_in_a_long_note_stays_visible_when_searching_its_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::in_dir(dir.path().to_owned());
+        let link = "- [2026 portfolio](https://ada.example/work)";
+        let body = format!("{}\n{link}", "案例".repeat(220));
+        store.save("note", "Long note", &body).unwrap();
+        let hit = store.search("ada.example", 1).unwrap().remove(0);
+        assert!(hit.heading.contains("Long note"));
+        assert!(hit.snippet.contains(link));
+    }
+
+    #[test]
+    fn unicode_memory_and_tab_search_preserve_display_case() {
+        let dir = std::env::temp_dir().join(format!("buadive-unicode-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::in_dir(dir.clone());
+        store.save("memory", "Встреча с Иваном", "José's café order").unwrap();
+        for query in ["встреча иваном", "JOSÉ CAFÉ"] {
+            let hits = store.search(query, 5).unwrap();
+            assert!(hits.iter().any(|h| h.snippet.contains("José's café order")));
+        }
+        let title = "Москва — Википедия";
+        store.record_visit(None, title, title, "firefox");
+        assert_eq!(store.lookup_recent_tab_titles("москва"), [title]);
+        assert_eq!(store.lookup_recent_tab_titles("ВИКИПЕДИЯ"), [title]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn saves_updates_scratchpad_and_recalls_across_long_memory() {
@@ -741,6 +1140,110 @@ mod tests {
         assert!(store.search("Ahmad", 5).unwrap().is_empty());
         assert!(store.recent_visits(3600, 10).is_empty());
         assert!(store.compact_prompt_context(1600).trim().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_ranks_by_bm25_and_recall_needs_two_words() {
+        let dir = std::env::temp_dir().join(format!("buadive-bm25-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::in_dir(dir.clone());
+        store.save("memory", "Invoices", "Acme invoice 4471 totals $920, due Friday.").unwrap();
+        store.save("memory", "Lunch", "Friday lunch with the design team.").unwrap();
+        store.save("note", "Acme", "Acme contact is Dana.").unwrap();
+        for i in 0..8 {
+            store.append_session_turn(&format!("Open tab {i}"), "Opened it.");
+        }
+
+        // The section with the rarer words wins, plural or not.
+        let hits = store.search("Acme invoices Friday", 3).unwrap();
+        assert_eq!(hits[0].heading.contains("Invoices"), true, "{hits:?}");
+        // Part of a longer word still finds it.
+        assert!(store.search("447", 3).unwrap().iter().any(|h| h.snippet.contains("4471")));
+
+        let recalled = store.recall_for("pay the Acme invoice", "", 3);
+        assert!(recalled.contains("4471"), "{recalled}");
+        // One shared word is not enough, and nothing already shown is repeated.
+        store.append_session_turn("Open the Acme invoice", "Opened.");
+        assert!(!store.recall_for("pay the Acme invoice", "", 5).contains("session-log"));
+        assert!(store.recall_for("book a Friday flight to Oslo", "", 3).is_empty());
+        assert!(!store.recall_for("pay the Acme invoice", &recalled, 3).contains("4471"));
+
+        store.append_session_summary("Pay invoices", "Paid 2 of 3.\n# Remaining\nAcme 4471 $920");
+        let summary = store.search("remaining 4471", 1).unwrap();
+        assert_eq!(summary[0].file, "session-summaries.md");
+
+        assert!(store.read("index", 2000).unwrap().contains("notes/acme.md"));
+        assert!(store.read("C:/Users/someone/secret.md", 100).is_err());
+        assert!(store.read("../secret.md", 100).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratchpad_since_returns_this_tasks_notes_in_full() {
+        let dir = std::env::temp_dir().join(format!("buadive-notes-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::in_dir(dir.clone());
+        fs::write(
+            dir.join("scratchpad.md"),
+            "# BUADive Working Scratchpad\n\n## Old\n_Updated 2020-01-01 09:00_\nstale\n",
+        )
+        .unwrap();
+        let started = Local::now().timestamp();
+        let long = format!("- [ ] pick a date\n- [ ] confirm 2:00 PM {}", "x".repeat(400));
+        store.save("scratchpad", "Booking", &long).unwrap();
+
+        let notes = store.scratchpad_since(started, 2000);
+        assert!(notes.contains("## Booking") && notes.contains("confirm 2:00 PM") && notes.contains(&"x".repeat(400)));
+        assert!(!notes.contains("stale"));
+        // A checklist is part of its section, not a list of log entries.
+        assert_eq!(store.search("confirm date", 5).unwrap()[0].heading, "## Booking");
+
+        assert!(store.clear_all().unwrap() >= 2);
+        assert!(store.scratchpad_since(0, 2000).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guards_against_cross_site_tab_pollution_and_tracks_exact_hosts() {
+        let dir = std::env::temp_dir().join(format!("buadive-tabguard-{}", uuid::Uuid::new_v4()));
+        let store = MemoryStore::in_dir(dir.clone());
+
+        store.record_visit(
+            Some("https://www.youtube.com/@alisharjeelofficial"),
+            "Ali Sharjeel",
+            "Main: Ali Sharjeel - YouTube",
+            "Dia.exe",
+        );
+        store.record_visit(
+            Some("https://github.com/AliSharjeell"),
+            "AliSharjeell (Ali Sharjeel)",
+            "Main: AliSharjeell (Ali Sharjeel)",
+            "Dia.exe",
+        );
+        // Attempted cross-site corruption: youtube URL paired with a GitHub title must NOT bind!
+        store.record_visit(
+            Some("https://www.youtube.com/"),
+            "Pull requests · GitHub",
+            "Main: Pull requests · GitHub",
+            "Dia.exe",
+        );
+
+        assert_eq!(
+            store.host_for_tab_title("AliSharjeell (Ali Sharjeel)").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(store.host_for_tab_title("Pull requests · GitHub"), None);
+        assert_eq!(
+            normalize_tab_match_key("Main: (169) WhatsApp"),
+            "whatsapp"
+        );
+        assert_ne!(
+            normalize_tab_match_key("Ali Sharjeel"),
+            normalize_tab_match_key("AliSharjeell (Ali Sharjeel)")
+        );
+        assert_eq!(detect_known_site_brand("github.com"), Some("github"));
+        assert_eq!(detect_known_site_brand("https://www.youtube.com/"), Some("youtube"));
 
         let _ = fs::remove_dir_all(&dir);
     }

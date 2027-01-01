@@ -245,7 +245,7 @@ fn clears_drawings(plain: &str) -> Option<Action> {
     let what = what.strip_prefix("all ").unwrap_or(what);
     matches!(what, "drawing" | "drawings" | "annotations" | "highlights" | "marks" | "your drawings" | "your notes" | "your writing"
         | "answer" | "your answer" | "card")
-        .then(|| ("clear_annotations", json!({})))
+        .then(|| ("clear_annotations", json!({"answer": true})))
 }
 
 fn settings_page(plain: &str) -> Option<Action> {

@@ -1,3 +1,5 @@
+mod ink;
+pub use ink::Ink;
 use anyhow::{anyhow, Result};
 use crate::panel::{monitor_at, pump_messages, Panel};
 use fontdue::Font;
@@ -77,6 +79,8 @@ enum AnnotateCmd {
         items: Vec<AnnotationItem>,
         duration_ms: u64,
         append: bool,
+        /// The way of the pointer that draws them.
+        ink: Vec<Ink>,
     },
     Remove(Vec<AnnotationItem>),
     Clear,
@@ -111,16 +115,28 @@ pub fn show_screen_annotations(
     duration_ms: u64,
     append: bool,
 ) -> Result<usize> {
+    show_with_pointer(items, duration_ms, append, None, 0)
+}
+
+/// The same, drawn by the pointer: it goes along each mark as the line appears. Numbers on controls and large
+/// groups appear at once.
+pub fn show_with_pointer(
+    items: Vec<AnnotationItem>, duration_ms: u64, append: bool,
+    cursor: Option<&crate::CursorAnimator>, glide_ms: u64,
+) -> Result<usize> {
     if items.is_empty() {
         return Err(anyhow!("annotate_screen requires at least one annotation item"));
     }
     let count = items.len();
-    overlay_tx()?
-        .send(AnnotateCmd::Show {
-            items,
-            duration_ms,
-            append,
-        })
+    let tx = overlay_tx()?;
+    let ink = cursor.map_or_else(Vec::new, |cursor| {
+        let strokes = Ink::sequence(&items, Instant::now(), glide_ms);
+        if !strokes.is_empty() {
+            cursor.trace(strokes.clone());
+        }
+        strokes
+    });
+    tx.send(AnnotateCmd::Show { items, duration_ms, append, ink })
         .map_err(|_| anyhow!("screen annotation overlay channel closed"))?;
     Ok(count)
 }
@@ -151,6 +167,23 @@ pub fn clear_screen_annotations() -> Result<()> {
     Ok(())
 }
 
+/// The marks while the last ones are drawn stroke by stroke. Finished ones stay whole.
+pub fn annotation_frame(items: &[AnnotationItem], strokes: &[Ink], now: Instant) -> Option<(i32, i32, Pixmap)> {
+    let font = inter(true);
+    let Some(i) = strokes.iter().position(|s| now < s.end()) else {
+        return render_annotations(items, font, 1., items.len());
+    };
+    let index = items.len().checked_sub(strokes.len())? + i;
+    let mut visible = items[..index].to_vec();
+    if strokes[i].progress(now) > 0. {
+        visible.push(strokes[i].partial(&items[index], now));
+    }
+    render_annotations(&visible, font, 1., visible.len())
+}
+
+/// Marks that cover more than this are not uploaded again for every frame of a stroke.
+const LARGE: i64 = 1_200_000;
+
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     let font = inter(true);
     let panel = Panel::new("BUADiveScreenAnnotateClass", "BUADive Screen Annotations")?;
@@ -159,10 +192,12 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     let mut visible = false;
     // When the newest items appeared, and how many older ones are already drawn.
     let mut drawing: Option<(Instant, usize)> = None;
+    // The strokes of the pointer that draws the newest items.
+    let mut strokes: Vec<Ink> = Vec::new();
 
     loop {
         pump_messages();
-        let wait = if drawing.is_some() {
+        let wait = if drawing.is_some() || !strokes.is_empty() {
             Duration::from_millis(8)
         } else if visible {
             Duration::from_millis(45)
@@ -176,16 +211,21 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 items,
                 duration_ms,
                 append,
+                ink,
             }) => {
                 if !append {
                     active_items.clear();
                 }
-                drawing = Some((Instant::now(), active_items.len()));
+                let before = active_items.len();
                 active_items.extend(items);
+                let small = compute_bounds(&active_items).is_some_and(|(_, _, w, h)| i64::from(w) * i64::from(h) <= LARGE);
+                strokes = if small { ink } else { Vec::new() };
+                drawing = strokes.is_empty().then(|| (Instant::now(), before));
+                let drawn_at = strokes.last().map_or_else(Instant::now, Ink::end);
                 expires_at = if duration_ms == 0 {
                     None
                 } else {
-                    Some(Instant::now() + Duration::from_millis(duration_ms.clamp(500, 120_000)))
+                    Some(drawn_at + Duration::from_millis(duration_ms.clamp(500, 120_000)))
                 };
                 dirty = true;
             }
@@ -195,6 +235,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 active_items.retain(|own| !items.contains(own));
                 if active_items.len() < before {
                     drawing = None;
+                    strokes.clear();
                     dirty = true;
                 }
                 if active_items.is_empty() && visible {
@@ -212,6 +253,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             Ok(AnnotateCmd::Clear) => {
                 active_items.clear();
                 drawing = None;
+                strokes.clear();
                 expires_at = None;
                 if visible {
                     panel.set_visible(false);
@@ -226,15 +268,32 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             // What stays until Esc goes at Esc.
             let escaped = expires_at.is_none() && !crate::input::is_synthetic_escape_active() && crate::panel::escape_down();
             // The user went on working.
-            let clicked = drawing.is_none() && crate::panel::left_pressed();
+            let pressed = crate::panel::left_pressed();
+            let clicked = pressed && drawing.is_none() && strokes.is_empty();
             if escaped || clicked || expires_at.is_some_and(|exp| Instant::now() >= exp) {
                 active_items.clear();
                 drawing = None;
+                strokes.clear();
                 expires_at = None;
                 panel.set_visible(false);
                 visible = false;
                 dirty = false;
             }
+        }
+
+        if !strokes.is_empty() {
+            let now = Instant::now();
+            let frame = annotation_frame(&active_items, &strokes, now);
+            if let Some((ox, oy, pixmap)) = &frame {
+                panel.present(*ox, *oy, pixmap, 1.0);
+                if !visible { panel.raise(); }
+            }
+            if visible != frame.is_some() {
+                visible = !visible;
+                panel.set_visible(visible);
+            }
+            if strokes.last().is_some_and(|s| now >= s.end()) { strokes.clear(); }
+            continue;
         }
 
         let (drawn, before) = drawing.map_or((1., 0), |(since, before)| {
@@ -308,7 +367,15 @@ fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
             (from_x - width / 2, if dy >= 0 { from_y - PILL_H - 8 } else { from_y + 8 })
         };
     }
-    if let Some((left, screen_top, right, screen_bottom)) = monitor_at(x, top) {
+    let screen = monitor_at(x, top);
+    // Beside a small control the row above it stays free.
+    if let AnnotationItem::Circle { cx, cy, rx, .. } = item && rx.abs() <= SMALL {
+        let fits = |x: i32| screen.is_none_or(|(l, _, r, _)| x >= l + 6 && x + width <= r - 6);
+        if let Some(side) = [cx - rx.abs() - width - 10, cx + rx.abs() + 10].into_iter().find(|x| fits(*x)) {
+            (pos.x, pos.y) = (side, cy - PILL_H / 2);
+        }
+    }
+    if let Some((left, screen_top, right, screen_bottom)) = screen {
         pos.x = pos.x.clamp(left + 6, (right - width - 6).max(left + 6));
         if !standalone && pos.y < screen_top + 6 { pos.y = bottom + 8; }
         pos.y = pos.y.clamp(screen_top + 6, (screen_bottom - PILL_H - 6).max(screen_top + 6));
@@ -316,9 +383,33 @@ fn callout(item: &AnnotationItem, font: Option<&Font>) -> Option<Callout> {
     Some(pos)
 }
 
+/// Circles up to this size are around a control.
+const SMALL: i32 = 40;
+
+/// The words of each item, moved up or down where they would lie on others. Words with a place of their own
+/// and numbers stay exactly there.
+fn callouts(items: &[AnnotationItem], font: Option<&Font>) -> Vec<(usize, Callout)> {
+    let mut placed: Vec<(usize, Callout)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(mut label) = callout(item, font) else { continue };
+        if !label.badge && !matches!(item, AnnotationItem::Label { .. }) {
+            let screen = monitor_at(label.x, label.y);
+            let row = PILL_H + 4;
+            let free = [0, -row, row, -2 * row, 2 * row].into_iter().map(|off| label.y + off).find(|y| {
+                screen.is_none_or(|(_, top, _, bottom)| *y >= top + 4 && y + PILL_H + 4 <= bottom)
+                    && !placed.iter().any(|(_, p)| *y < p.y + p.height() + 4 && p.y < y + PILL_H + 4
+                        && label.x < p.x + p.width + 4 && p.x < label.x + label.width + 4)
+            });
+            label.y = free.unwrap_or(label.y);
+        }
+        placed.push((i, label));
+    }
+    placed
+}
+
 pub fn compute_bounds(items: &[AnnotationItem]) -> Option<(i32, i32, i32, i32)> {
-    let labels = items.iter().filter_map(|item| callout(item, inter(true)))
-        .map(|l| (l.x, l.y, l.width, l.height())).collect::<Vec<_>>();
+    let labels = callouts(items, inter(true)).iter()
+        .map(|(_, l)| (l.x, l.y, l.width, l.height())).collect::<Vec<_>>();
     bounds(items, &labels)
 }
 
@@ -372,7 +463,7 @@ fn trace(pixmap: &mut Pixmap, path: &tiny_skia::Path, length: f32, rgb: (u8, u8,
 fn render_annotations(
     items: &[AnnotationItem], font: Option<&Font>, drawn: f32, before: usize,
 ) -> Option<(i32, i32, Pixmap)> {
-    let labels = items.iter().enumerate().filter_map(|(i, item)| Some((i, callout(item, font)?))).collect::<Vec<_>>();
+    let labels = callouts(items, font);
     let boxes = labels.iter().map(|(_, l)| (l.x, l.y, l.width, l.height())).collect::<Vec<_>>();
     let (ox, oy, w, h) = bounds(items, &boxes)?;
     let mut pixmap = Pixmap::new(w as u32, h as u32)?;
@@ -407,9 +498,7 @@ fn render_annotations(
                 let ((x0, y0), (x1, y1)) = (at(*from_x, *from_y), at(*to_x, *to_y));
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 let length = dx.hypot(dy).max(1.);
-                // Bends a little, like one drawn by hand.
-                let bend = (length * 0.12).min(18.) / length;
-                let (mx, my) = ((x0 + x1) * 0.5 - dy * bend, (y0 + y1) * 0.5 + dx * bend);
+                let (mx, my) = bend((x0, y0), (x1, y1));
                 let mut path = PathBuilder::new();
                 path.move_to(x0, y0);
                 path.quad_to(mx, my, x1, y1);
@@ -476,6 +565,14 @@ fn render_annotations(
         }
     }
     Some((ox, oy, pixmap))
+}
+
+/// What pulls an arrow to the side: it bends a little, like one drawn by hand.
+fn bend(from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length = dx.hypot(dy).max(1.);
+    let far = (length * 0.12).min(18.) / length;
+    ((from.0 + to.0) * 0.5 - dy * far, (from.1 + to.1) * 0.5 + dx * far)
 }
 
 fn is_number(label: &str) -> bool {
@@ -600,6 +697,25 @@ mod tests {
         assert_eq!(parse_color(Some("#FF6B6B")), (255, 107, 107));
         assert_eq!(parse_color(Some("green")), (34, 197, 94));
         assert_eq!((parse_color(None), parse_color(Some("pink"))), (PINK, PINK));
+    }
+
+    #[test]
+    fn words_stand_beside_small_circles_and_never_on_each_other() {
+        let circle = |cy: i32| AnnotationItem::Circle { cx: 450, cy, rx: 30, ry: None, label: Some("Save".into()), color: None };
+        let one = callout(&circle(360), None).unwrap();
+        assert!(one.y + PILL_H / 2 == 360 && one.x + one.width < 420);
+        let both = callouts(&[circle(360), circle(370)], None);
+        assert!((both[0].1.y - both[1].1.y).abs() >= PILL_H);
+    }
+
+    #[test]
+    fn numbers_are_never_traced_and_the_pen_ends_where_the_arrow_ends() {
+        let now = Instant::now();
+        let badge = AnnotationItem::Box { x: 10, y: 10, width: 60, height: 20, color: None, label: Some("#3".into()), fill_alpha: None };
+        assert!(Ink::sequence(&[badge], now, 100).is_empty());
+        let arrow = AnnotationItem::Arrow { from_x: 20, from_y: 30, to_x: 220, to_y: 90, color: None, label: None };
+        let ink = Ink::new(&arrow, now, 100).unwrap();
+        assert_eq!((ink.sample(0.).1, ink.sample(1.).1), ((20, 30), (220, 90)));
     }
 
     #[test]

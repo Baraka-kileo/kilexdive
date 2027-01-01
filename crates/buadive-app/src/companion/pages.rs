@@ -128,7 +128,8 @@ impl CompanionState {
         let new = now.as_ref().is_some_and(|t| self.p.now.as_ref().is_none_or(|old| old.id != t.id) && Utc::now() - t.at < chrono::Duration::minutes(1));
         self.p.now = now;
         self.p.watching |= running || new;
-        if !running {
+        // Previews and tests have no profile to keep anything in.
+        if !running && self.deps.is_some() {
             for run in &self.runs { activity::keep(run); }
             self.p.tasks = activity::list();
             self.p.shortcuts = shortcuts::list();
@@ -177,6 +178,7 @@ impl CompanionState {
             ProviderKind::OpenAiByok => !self.openai_key_edit.text.trim().is_empty() || !self.openai_url_edit.text.trim().is_empty(),
             ProviderKind::AnthropicByok => !self.anthropic_key_edit.text.trim().is_empty(),
             ProviderKind::GeminiByok => !self.gemini_key_edit.text.trim().is_empty(),
+            ProviderKind::FreebuffByok => !self.freebuff_key_edit.text.trim().is_empty(),
             _ => self.providers.is_empty() || self.providers.iter().any(|p| &p.kind == kind && p.installed && p.signed_in != Some(false)),
         }
     }
@@ -198,11 +200,12 @@ pub(super) fn menu(s: &CompanionState) -> El {
     let item = |name: &'static str, ic: &'static Icon, tone: Tone, tab: ActiveTab| {
         let on = s.tab == tab;
         let ink = if on { text_primary() } else { text_muted() };
-        row().key(format!("menu-{name}")).w_full().h(46.).px(10.).gap(12.).items_center().radius(12.).press_scale(0.98).role("button").label(name)
+        let words = i18n::say(name);
+        row().key(format!("menu-{name}")).w_full().h(46.).px(10.).gap(12.).items_center().radius(12.).press_scale(0.98).role("button").label(words)
             .fill(if on { bg_elevated() } else { Color::TRANSPARENT }).hover(if on { bg_elevated() } else { bg_surface() })
             .on_press(move |s: &mut CompanionState| { s.tab = tab; s.p.sure = None; })
             .child(badge(ic, tone, 27.))
-            .child(say(name, 14.5, if on { 600. } else { 480. }, ink))
+            .child(say(words, 14.5, if on { 600. } else { 480. }, ink))
     };
     let missing = if s.installing.is_some() { Some("Getting your voice ready") } else if !s.ai_ready() { Some("Connect your AI") }
         else if !s.speech_installed { Some("Turn on your voice") } else { None };
@@ -254,7 +257,20 @@ fn notices(s: &CompanionState) -> Vec<El> {
         .child(say(words, 13.5, 500., text_primary()).grow(1.).shrink().min_w(0.).wrap());
     let mut all = Vec::new();
     if let Some(text) = &s.live_status.network_prompt { all.push(line(text.clone())); }
-    if let Some(boot) = &s.cli_startup { all.push(line(format!("{boot} The first start takes a few seconds."))); }
+    if s.cli_starting() { all.push(line(format!("{}. The first start takes a few seconds.", i18n::starting_provider_cli(s.lang(), s.cfg_snapshot.provider.short_name())))); }
+    for task in &s.live_status.paused_tasks {
+        let id = task.id;
+        all.push(line(format!("Waiting: {}", task.goal)).child(button(Kind::Plain, None, "Drop it", format!("drop-{id}"), move |s| if let Some(deps) = &s.deps {
+            deps.harness.cancel_paused_task(id);
+            s.live_status = deps.harness.status();
+        })));
+    }
+    let better = if s.deps.is_some() { buadive_providers::discover_dive_vision().needs_update } else { s.preview_vision_update };
+    if better && !s.vision_update_dismissed && s.ultra_fast_installing.is_none() {
+        all.push(line("A better Dive-Vision is here. It finds buttons on your screen.".into()).key("vision-update")
+            .child(button(Kind::Plain, None, "Update", "vision-install", |s| s.install_ultra_fast_packs(false)))
+            .child(button(Kind::Bare, None, "Later", "vision-later", |s| s.vision_update_dismissed = true)));
+    }
     if let Some(spot) = &s.active_lens_label {
         all.push(line(spot.clone()).child(button(Kind::Plain, None, "Clear", "clear-spot", |s| s.clear_lens())));
     }
@@ -425,9 +441,49 @@ pub(super) fn activity_page(s: &CompanionState, k: &Kit) -> El {
         side
     });
     col().w_full().grow(1.).shrink().min_h(0.).px(34.).pt(30.)
-        .child(title("Activity", "Everything it did, and how it did it.", el()))
+        .child(title("Activity", "Everything it did, and how it did it.", button(Kind::Bare, None, "Every run", "all-runs", |s| s.tab = ActiveTab::Timeline)))
         .child(row().w_full().grow(1.).shrink().min_h(0.).gap(26.).items_stretch().child(left)
             .child(col().key(format!("open-{}", open.map_or("", |t| t.id.as_str()))).grow(1.).shrink().min_w(0.).min_h(0.).pb(30.).scroll(ScrollSpec::default()).children(right)))
+}
+
+/// Every run with all its events, and what the AI thought.
+pub(super) fn runs_page(s: &CompanionState, k: &Kit) -> El {
+    let back = button(Kind::Bare, None, "Back to Activity", "runs-back", |s| { s.pending_clear_recent.clear(); s.tab = ActiveTab::Activity; });
+    if s.runs.is_empty() {
+        return sheet("page-runs", 800., col().child(title("Every run", "Each task with all it saw and did.", back)).child(quiet("Nothing yet. Your tasks will be here.")));
+    }
+    let chosen = s.selected_run_id.as_ref().filter(|id| s.runs.iter().any(|r| r.run_id == **id)).or(s.runs.last().map(|r| &r.run_id));
+    let clear = if s.pending_clear_recent.is_empty() {
+        row().children(s.runs.iter().any(|r| r.success.is_some()).then(|| button(Kind::Bare, None, "Clear the list", "clear-recent", |s| {
+            s.pending_clear_recent = s.runs.iter().filter_map(RunTrace::completion).collect();
+        })))
+    } else {
+        row().gap(8.).child(button(Kind::Bare, None, "Keep", "cancel-clear-recent", |s| s.pending_clear_recent.clear()))
+            .child(button(Kind::Plain, None, "Yes, clear it", "confirm-clear-recent", |s| {
+                let entries = std::mem::take(&mut s.pending_clear_recent);
+                s.remove_recent(&entries);
+            }))
+    };
+    let live = s.live_status.last_run_id.clone().filter(|id| s.live_status.running && chosen != Some(id) && s.runs.iter().any(|r| r.run_id == *id))
+        .map(|id| button(Kind::Plain, None, "Back to running task", "runs-live", move |s| s.selected_run_id = Some(id.clone())));
+    let list = s.runs.iter().rev().map(|run| {
+        let (id, on) = (run.run_id.clone(), chosen == Some(&run.run_id));
+        let note = run.total_ms.map_or_else(|| i18n::run_status(s.lang(), run.success).to_owned(), took);
+        let gone = run.completion().map(|entry| IconButton::new(&ICON_WIN_CLOSE).control_size(ControlSize::Small).side(26.)
+            .skin(ButtonSkin::for_variant(k, ButtonVariant::GhostMuted)).label(format!("Remove from the list: {}", run.goal)).help("Remove from the list")
+            .on_press(move |s: &mut CompanionState| s.remove_recent(std::slice::from_ref(&entry))).build(k).key(format!("remove-run-{}", run.run_id)));
+        row().w_full().gap(4.).items_center().child(row().key(format!("run-{}", run.run_id)).grow(1.).shrink().min_w(0.).px(12.).py(9.).gap(10.).items_center().radius(12.)
+            .role("button").label(run.goal.clone()).fill(if on { bg_elevated() } else { Color::TRANSPARENT }).hover(if on { bg_elevated() } else { bg_surface() })
+            .on_press(move |s: &mut CompanionState| s.selected_run_id = Some(id.clone()))
+            .child(el().size(8., 8.).radius(4.).fill(run_color(run.success)))
+            .child(col().grow(1.).shrink().min_w(0.).child(say(run.goal.clone(), 13.5, 540., text_primary()).truncate()).child(quiet(note))))
+            .children(gone)
+    });
+    col().w_full().grow(1.).shrink().min_h(0.).px(34.).pt(30.)
+        .child(title("Every run", "Each task with all it saw and did.", row().gap(4.).items_center().children(live).child(clear).child(back)))
+        .child(row().w_full().grow(1.).shrink().min_h(0.).gap(16.).items_stretch()
+            .child(col().key("runs-list").w(290.).h_full().gap(3.).pb(24.).scroll(ScrollSpec::default()).children(list))
+            .child(timeline::build_timeline_pane(s, k, false)))
 }
 
 /// One note on its paper, with what can be done with it below.
@@ -631,6 +687,11 @@ pub(super) fn level(s: &CompanionState, high: f32) -> El {
     }))
 }
 
+/// The language of the app, at the start, for people who do not read English.
+fn speaks(s: &CompanionState) -> El {
+    chips(UiLanguage::ALL.map(|l| l.native_name()), UiLanguage::ALL.iter().position(|l| *l == s.lang()), "setup-language", |s, i| s.set_ui_language(UiLanguage::ALL[i]))
+}
+
 /// Two ways to be careful, as large choices.
 pub(super) fn careful(s: &CompanionState) -> El {
     let asks = s.cfg_snapshot.confirm_dialog_enabled;
@@ -655,7 +716,7 @@ pub(super) fn setup(s: &CompanionState, page: usize, k: &Kit) -> El {
     let (body, go, picture) = match page {
         0 => (col().gap(26.).child(face(88., Mood::Happy)).child(head(&format!("Welcome to {NAME}"), "It uses your computer for you. You say it, it does it, and you can watch every step.")),
             next("Get started"), Scene::App),
-        1 => (col().gap(20.).child(head("Which AI do you have?", "It thinks with that one. You sign in on its own page, and your password is never seen here.")).child(super::settings::which_ai(s, k, true)),
+        1 => (col().gap(20.).child(speaks(s)).child(head("Which AI do you have?", "It thinks with that one. You sign in on its own page, and your password is never seen here.")).child(super::settings::which_ai(s, k, true)),
             next(if s.ai_ready() { "Continue" } else { "Do this later" }), Scene::Chat),
         2 => {
             let ready = s.voice_ui.ready && s.speech_installed;

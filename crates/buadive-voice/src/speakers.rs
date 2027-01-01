@@ -36,6 +36,12 @@ impl Placer {
         self.at(since, now(), samples)
     }
 
+    /// The same for a stream that knows the time since its first piece.
+    #[cfg(windows)]
+    pub fn place_since(&mut self, since_first: Option<Duration>, samples: usize) -> i64 {
+        self.at(since_first, now(), samples)
+    }
+
     fn at(&mut self, since_first: Option<Duration>, now: i64, samples: usize) -> i64 {
         let arrived = now - samples as i64;
         if self.next == 0 {
@@ -128,6 +134,12 @@ mod live {
                 tracing::warn!("The computer's own sound can't be left out: {e}");
             }
             Self { recent, _stop: stop }
+        }
+
+        /// For tests: nothing plays and no device is opened.
+        #[cfg(test)]
+        pub fn silent() -> Self {
+            Self { recent: Arc::default(), _stop: mpsc::channel().0 }
         }
 
         pub fn device(&self) -> String {

@@ -1,7 +1,7 @@
 //! Does a saved shortcut again without the AI. Every item is looked for before it is used. What is not
 //! there, or is new every time, goes to the AI together with what was done already.
 use crate::executor::Look;
-use crate::harness::{next_user_intent, AgentHarness, Consent};
+use crate::harness::{next_words, AgentHarness, Consent};
 use buadive_core::shortcuts::{label, Item, Shortcut, Step};
 use buadive_core::{AppConfig, SteerEvent, TraceEvent, TraceEventKind};
 use buadive_providers::PlannedStep;
@@ -156,7 +156,7 @@ impl AgentHarness {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
-            let fresh = self.executor.uia.snapshot_foreground(90).await.ok();
+            let fresh = self.executor.uia.snapshot_foreground(crate::executor::VIEW_NODES).await.ok();
             if !snap.as_ref().zip(fresh.as_ref()).is_some_and(|(before, now)| crate::ahead::at_rest(before, now)) {
                 moved = Instant::now();
             }
@@ -224,7 +224,7 @@ impl AgentHarness {
             let result = tokio::select! {
                 biased;
                 _ = self.hub.cancelled() => None,
-                Some(ev) = next_user_intent(steer_rx) => {
+                Some(ev) = next_words(steer_rx) => {
                     let _ = buadive_cursor::emergency_release_all_inputs();
                     return (done.len(), End::Heard(ev));
                 }

@@ -142,6 +142,26 @@ fn same_process_hwnd(a: HWND, b: HWND) -> bool {
     pid_a != 0 && pid_a == pid_b
 }
 
+/// The taskbar or desktop that would take a click meant for `window` at (x, y), as
+/// (left, top, right, bottom). None when the window itself, or one of its popups, is hit.
+pub fn shell_covering(window: isize, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    if window == 0 {
+        return None;
+    }
+    unsafe {
+        if is_windows_shell_surface(GetAncestor(HWND(window as *mut core::ffi::c_void), GA_ROOT)) {
+            return None;
+        }
+        let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        if !is_windows_shell_surface(root) {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(root, &mut r).ok()?;
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+}
+
 impl PointerTarget {
     fn at(expected: isize, x: i32, y: i32) -> Result<Self> {
         Self::at_with_shell(expected, x, y, false)
@@ -765,6 +785,63 @@ pub fn mouse_drag_drop_tracked(
     Ok(())
 }
 
+/// Native Windows multi-item OLE drag-and-drop without touching the clipboard:
+/// clicks the first item, `Ctrl+Click`s each additional item to build a multi-selection
+/// in File Explorer / list views, then drags the full selection into `dst_hwnd` / `(tx, ty)`.
+pub fn mouse_multi_drag_drop_tracked(
+    src_hwnd: isize,
+    points: &[(i32, i32)],
+    dst_hwnd: Option<isize>,
+    tx: i32,
+    ty: i32,
+    cursor: Option<&crate::CursorAnimator>,
+) -> Result<()> {
+    let Some(&(first_x, first_y)) = points.first() else {
+        return Err(anyhow!("drag_drop requires at least one source item"));
+    };
+    if points.len() == 1 {
+        return mouse_drag_drop_tracked(src_hwnd, first_x, first_y, dst_hwnd, tx, ty, cursor);
+    }
+    if src_hwnd != 0 {
+        let _ = focus_window_by_hwnd(src_hwnd);
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    let _batch = BatchCursorScope::enter();
+    {
+        let _guard = SyntheticPointerGuard::enter();
+        // 1. Select first item cleanly
+        send_inputs(&[mouse_abs_input(first_x, first_y, Default::default())])?;
+        if let Some(c) = cursor { c.follow(first_x, first_y); }
+        std::thread::sleep(Duration::from_millis(16));
+        send_inputs(&[
+            mouse_abs_input(first_x, first_y, MOUSEEVENTF_LEFTDOWN),
+            mouse_abs_input(first_x, first_y, MOUSEEVENTF_LEFTUP),
+        ])?;
+        std::thread::sleep(Duration::from_millis(40));
+
+        // 2. Ctrl+Click remaining items with RAII release guard
+        let _ctrl_guard = ModifierReleaseGuard(vec![VK_CONTROL]);
+        track_key_down(VK_CONTROL.0);
+        send_inputs(&[vk_input(VK_CONTROL, false)])?;
+        std::thread::sleep(Duration::from_millis(20));
+        for &(px, py) in &points[1..] {
+            send_inputs(&[mouse_abs_input(px, py, Default::default())])?;
+            if let Some(c) = cursor { c.follow(px, py); }
+            std::thread::sleep(Duration::from_millis(16));
+            send_inputs(&[
+                mouse_abs_input(px, py, MOUSEEVENTF_LEFTDOWN),
+                mouse_abs_input(px, py, MOUSEEVENTF_LEFTUP),
+            ])?;
+            std::thread::sleep(Duration::from_millis(35));
+        }
+    }
+    std::thread::sleep(Duration::from_millis(55));
+    // Start the drag from the FIRST selected item (not the last Ctrl+Clicked item!),
+    // because clicking `points[1..]` in between resets Windows Explorer's 500ms double-click
+    // detector on `points[0]` so LEFTDOWN starts a clean multi-file OLE drag instead of opening!
+    mouse_drag_drop_tracked(src_hwnd, first_x, first_y, dst_hwnd, tx, ty, cursor)
+}
+
 pub fn draw_paced(
     window: isize,
     strokes: &[Vec<(i32, i32)>],
@@ -816,9 +893,12 @@ pub fn draw_paced(
         // Browser canvases coalesce pointer moves into animation frames. Preserve
         // corners and endpoints instead of delivering a whole path in one frame.
         let sent = if browser {
-            packet.chunks(1).try_for_each(|sample| {
+            packet.chunks(1).enumerate().try_for_each(|(i, sample)| {
                 if cancelled() {return Err(anyhow!("Drawing cancelled"));}
                 send_inputs(sample)?;
+                if let (Some(c), Some(&(x, y))) = (cursor, dense.get(i + 1)) {
+                    c.follow(x, y);
+                }
                 std::thread::sleep(Duration::from_millis(12));
                 Ok::<(),anyhow::Error>(())
             })
@@ -858,14 +938,15 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     let mut saved = POINT::default();
     let have_saved = !in_batch && unsafe { GetCursorPos(&mut saved).is_ok() };
 
-    let delta = (sign * ticks.clamp(1, 100) * 120) as u32;
+    let notch_count = ticks.clamp(1, 12);
+    let single_delta = (sign * 120) as u32;
     let wheel_input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
-                mouseData: delta,
+                mouseData: single_delta,
                 dwFlags: wheel_flag,
                 time: 0,
                 dwExtraInfo: super::OUR_CLICK,
@@ -873,12 +954,17 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
         },
     };
     // Move to `(x, y)` and give Chromium/Edge/YouTube's compositor a brief 12ms hit-test
-    // settle before dispatching the wheel event so scrollable popups/dropdowns (e.g. YouTube
-    // Accounts menu, tax-site year pickers) receive the wheel instead of the background page,
+    // settle before dispatching gentle per-notch wheel ticks (8ms apart) so scrollable
+    // popups/pages scroll smoothly without Chromium amplifying one huge WHEEL_DELTA jump,
     // then restore the user's physical cursor immediately!
     send_inputs(&[mouse_abs_input(x, y, Default::default())])?;
     std::thread::sleep(Duration::from_millis(12));
-    send_inputs(&[wheel_input])?;
+    for i in 0..notch_count {
+        send_inputs(&[wheel_input])?;
+        if i + 1 < notch_count {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
     if have_saved {
         std::thread::sleep(Duration::from_millis(10));
         let _ = send_inputs(&[mouse_abs_input(saved.x, saved.y, Default::default())]);

@@ -158,15 +158,9 @@ impl ToolExecutor {
             (self.record(args, last_snap, cfg, hub.clone()).await?, None)
         };
         Ok(ExecutedAction {
-            tool: tool.to_owned(),
-            summary: action_label(tool).to_owned(),
-            output,
-            duration_ms: started.elapsed().as_millis() as u64,
-            new_snapshot: None,
             attached_image,
             aborted_by_user: hub.is_cancelled(),
-            proven: false,
-            still_opening: false,
+            ..ExecutedAction::plain(tool, action_label(tool), output, started.elapsed().as_millis() as u64)
         })
     }
 

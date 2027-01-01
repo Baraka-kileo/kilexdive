@@ -628,6 +628,11 @@ fn inside((x, y): (i32, i32), (l, t, r, b): Bounds) -> bool {
     x >= l && x < r && y >= t && y < b
 }
 
+/// Whether the button goes down now. `was_down` always follows the button, so that the next press is seen too.
+fn begins(was_down: &mut bool, down: bool) -> bool {
+    !std::mem::replace(was_down, down) && down
+}
+
 struct Desk {
     top: Top,
     slips: Vec<Slip>,
@@ -737,8 +742,12 @@ impl Desk {
     fn mouse(&mut self, scale: f32, was_down: &mut bool, seen: bool) -> bool {
         let Some(mouse) = crate::input::cursor_pos() else { return false };
         let ours = crate::input::is_synthetic_pointer_active() || ASIDE.lock().is_some_and(|until| Instant::now() < until);
-        let down = !ours && left_down();
-        let pressed = down && !std::mem::replace(was_down, down);
+        self.point(mouse, !ours && left_down(), ours, scale, was_down, seen)
+    }
+
+    /// The same for a mouse at this place, with its button down or not.
+    fn point(&mut self, mouse: (i32, i32), down: bool, ours: bool, scale: f32, was_down: &mut bool, seen: bool) -> bool {
+        let pressed = begins(was_down, down);
         let over = |b: Bounds| !ours && inside(mouse, b);
         let through = !(self.top.shown && self.top.mode != Mode::Gone && over(self.top.bounds()));
         if through != self.top.through { self.top.through = through; self.top.panel.set_through(through); }
@@ -748,16 +757,14 @@ impl Desk {
         }
         if pressed {
             self.drag = None;
+            // A click anywhere else closes the open notes.
+            if self.top.mode == Mode::Open && !inside(mouse, self.top.bounds()) { self.rest(seen, scale); }
             if let Some(slip) = self.slips.iter().rev().find(|s| s.leaving.is_none() && inside(mouse, s.bounds(scale))) {
                 if slip.act_at(mouse, scale).is_none() || matches!(slip.act_at(mouse, scale), Some(Act::Tick(..))) {
                     self.drag = Some(Drag { id: slip.id.clone(), down: mouse, at: slip.at, moved: false });
                 }
-            } else if self.top.mode == Mode::Open {
-                if !inside(mouse, self.top.bounds()) {
-                    self.rest(seen, scale);
-                } else if let Some((Act::Note(id), area)) = self.top.act_at(mouse, scale) {
-                    self.drag = Some(Drag { id: id.clone(), down: mouse, at: [self.top.at[0] + area.0 * scale, self.top.at[1] + area.1 * scale], moved: false });
-                }
+            } else if self.top.mode == Mode::Open && let Some((Act::Note(id), area)) = self.top.act_at(mouse, scale) {
+                self.drag = Some(Drag { id: id.clone(), down: mouse, at: [self.top.at[0] + area.0 * scale, self.top.at[1] + area.1 * scale], moved: false });
             }
         }
         if down && let Some(mut drag) = self.drag.take() {
@@ -962,6 +969,49 @@ mod tests {
         if let Some(top) = top(Mode::Remind(due.id), Some(sheet), 5, scale) {
             on_page(&draw_top(&top, (100, 6, 164, 38), scale, 9.).unwrap().0, "reminder");
         }
+    }
+
+    #[test]
+    fn every_press_is_seen_once() {
+        let mut was_down = false;
+        let seen: Vec<bool> = [false, true, true, false, true, false, false, true].into_iter().map(|down| begins(&mut was_down, down)).collect();
+        assert_eq!(seen, [false, true, false, false, true, false, false, true]);
+    }
+
+    fn open_desk() -> Option<Desk> {
+        let notes = samples();
+        let sheet = sheet_of(&notes, TALLEST, 1.)?;
+        let mut top = top(Mode::Open, Some(sheet), notes.len(), 1.)?;
+        top.shown = true;
+        Some(Desk { top, slips: Vec::new(), drag: None, toast: None, notes })
+    }
+
+    #[test]
+    fn a_click_outside_closes_the_open_notes_and_one_inside_does_not() {
+        let Some(mut desk) = open_desk() else { return };
+        let (l, t, r, b) = desk.top.bounds();
+        let mut was_down = false;
+        for down in [true, false] { desk.point(((l + r) / 2, t + 4), down, false, 1., &mut was_down, true); }
+        assert_eq!(desk.top.mode, Mode::Open, "a click inside");
+        // Our own clicks are not the user's.
+        desk.point((r + 300, b + 300), false, true, 1., &mut was_down, true);
+        assert_eq!(desk.top.mode, Mode::Open);
+        desk.point((r + 300, b + 300), true, false, 1., &mut was_down, true);
+        assert_eq!(desk.top.mode, Mode::Drop, "the second press, outside");
+    }
+
+    #[test]
+    fn a_note_can_be_dragged_out_of_the_open_notes() {
+        let Some(mut desk) = open_desk() else { return };
+        let (area, id) = desk.top.sheet.as_ref().unwrap().acts.iter().rev()
+            .find_map(|(a, act)| match act { Act::Note(id) => Some((*a, id.clone())), _ => None }).unwrap();
+        let from = ((desk.top.at[0] + area.0) as i32 + 3, (desk.top.at[1] + area.1) as i32 + 3);
+        let mut was_down = false;
+        for step in 0..=10 { desk.point((from.0 + step * 300, from.1 + step * 300), true, false, 1., &mut was_down, true); }
+        let Some(slip) = desk.slips.iter().find(|s| s.id == id) else { panic!("it is out") };
+        assert!(slip.free && (slip.at[0] - (desk.drag.as_ref().unwrap().at[0] + 3000.)).abs() < 1.);
+        assert!(desk.point((from.0 + 3000, from.1 + 3000), false, false, 1., &mut was_down, true));
+        assert!(desk.drag.is_none() && desk.slips.iter().all(|s| s.leaving.is_none()), "it stays where it was let go");
     }
 
     #[test]

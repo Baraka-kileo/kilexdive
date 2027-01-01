@@ -317,15 +317,8 @@ impl ToolExecutor {
             other => bail!("unknown tool '{other}'"),
         };
         Ok(ExecutedAction {
-            tool: tool.to_owned(),
-            summary: crate::executor::action_label(tool).to_owned(),
-            output,
-            duration_ms: started.elapsed().as_millis() as u64,
-            new_snapshot: None,
-            attached_image: None,
-            aborted_by_user: false,
             proven: true,
-            still_opening: false,
+            ..ExecutedAction::plain(tool, crate::executor::action_label(tool), output, started.elapsed().as_millis() as u64)
         })
     }
 

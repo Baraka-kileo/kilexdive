@@ -26,6 +26,27 @@ pub(crate) async fn look(uia: &UiaEngine) -> Option<UiSnapshot> {
 }
 
 impl Ask {
+    /// The question for a step that was stopped because of `label`: the button on the screen, or what the step
+    /// does when it has no button, such as "launch 'cmd'".
+    pub(crate) fn about(tool: &str, args: &Value, label: &str, planned_on: Option<&UiSnapshot>, now: Option<&UiSnapshot>, full_control: bool) -> Self {
+        let named = matches!(tool, "click" | "click_number" | "select" | "toggle" | "expand");
+        let mut args = args.clone();
+        if named && args.is_object() && args.get("name").and_then(Value::as_str).is_none_or(|n| n.trim().is_empty()) {
+            args["name"] = label.into();
+        }
+        let says_enough = named || matches!(tool, "type_text" | "hotkey" | "recycle_files" | "repeat");
+        let mut ask = Self::new(tool, &args, planned_on, now);
+        ask.always |= full_control;
+        if label == crate::consent::UNLABELED {
+            ask.question = "Press this button? It has no name, so I can't tell what it does.".into();
+            ask.yes = "Press".into();
+        } else if !says_enough {
+            ask.question = format!("{}?", capital(&plain(label)));
+            ask.yes = "Yes".into();
+        }
+        ask
+    }
+
     /// `planned_on` is the screen the step was planned on, and `now` the newest one.
     pub fn new(tool: &str, args: &Value, planned_on: Option<&UiSnapshot>, now: Option<&UiSnapshot>) -> Self {
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("").trim();
@@ -269,5 +290,16 @@ mod tests {
         assert_eq!(Ask::new("click", &json!({"name": "Comment"}), Some(&video), None).question, "Comment this in YouTube?\n“So good”");
         assert_eq!(Ask::new("hotkey", &json!({"keys": "shift+delete"}), None, None).question, "Delete this for good?");
         assert!(first_words(&"many words ".repeat(20)).chars().count() <= 81);
+    }
+
+    #[test]
+    fn the_question_names_the_button_that_will_really_be_pressed() {
+        let shop = screen("Basket - Shop - Mozilla Firefox", vec![node("btn", "Pay now", "", (10, 10))]);
+        let pay = Ask::about("click", &json!({"x": 10, "y": 10}), "Pay now", Some(&shop), None, true);
+        assert!(pay.question.contains("**Pay now**") && pay.always, "{}", pay.question);
+        let odd = Ask::about("click", &json!({"x": 1, "y": 1}), crate::consent::UNLABELED, Some(&shop), None, false);
+        assert_eq!(odd.yes, "Press");
+        let read = Ask::about("clipboard_read", &json!({}), "read the clipboard", None, None, false);
+        assert_eq!((read.question.as_str(), read.yes.as_str()), ("Read the clipboard?", "Yes"));
     }
 }

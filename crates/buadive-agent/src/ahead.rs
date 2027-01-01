@@ -143,7 +143,7 @@ impl ToolExecutor {
         let started = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(90)).await;
-            let Ok(now) = self.uia.snapshot_foreground(90).await else { return };
+            let Ok(now) = self.uia.snapshot_foreground(crate::executor::VIEW_NODES).await else { return };
             let rests = shown.as_ref().is_some_and(|before| at_rest(before, &now));
             *shown = Some(now);
             if rests || started.elapsed() >= MOST {
@@ -199,7 +199,7 @@ impl ToolExecutor {
             tokio::time::sleep(Duration::from_millis(90)).await;
             let fresh = match pinned {
                 Some(hwnd) => self.uia.snapshot_window(hwnd, 90).await,
-                None => self.uia.snapshot_foreground(90).await,
+                None => self.uia.snapshot_foreground(crate::executor::VIEW_NODES).await,
             };
             if let Ok(fresh) = fresh {
                 // A page without content yet is still loading.

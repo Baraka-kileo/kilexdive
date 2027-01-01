@@ -1,7 +1,7 @@
 //! Answers on the screen: a card of glass on an empty part of it, beside what it is about. The fact that was
 //! asked for is large. A dot writes the words, then goes to the corner and becomes a clock that shows how
 //! long the answer stays. Clicks go through to the app below. Pointing at the card turns the clock into an X
-//! that takes it away.
+//! that takes it away. "Keep" and "Pin" have their own row at its lower edge.
 use crate::bubble::Near;
 use crate::panel::{active_monitor, animations_on, density_at, escape_down, left_down, pump_messages, take_click, unit_at, Panel};
 use crate::placement::{block, Bounds, CELL, ScreenMap};
@@ -168,6 +168,14 @@ const AWAY: Duration = Duration::from_secs(600);
 /// mouse or key.
 pub fn answer_waits(on: bool) {
     WAITS.store(on, Ordering::Relaxed);
+}
+
+static SPEAKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the user, or somebody near, is talking. Talking is not work on something else: an answer stays for
+/// its whole time, also while the key for talking is held.
+pub fn user_speaks(on: bool) {
+    SPEAKING.store(on, Ordering::Relaxed);
 }
 
 static ALOUD: AtomicBool = AtomicBool::new(false);
@@ -656,6 +664,22 @@ fn ease(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
+/// Whether answers have "Keep" and "Pin". Only Windows panels can be clicked yet.
+const SAVES: bool = cfg!(windows);
+/// The row of "Keep" and "Pin" below the words.
+const FOOT: f32 = if SAVES { 30. } else { 0. };
+
+/// A whole card: the words, and the row below them.
+fn card_height(lines: &[Line]) -> f32 {
+    height_for(lines) + FOOT
+}
+
+/// At least as wide as that row.
+fn card_width(lines: &[Line]) -> f32 {
+    let row = if SAVES { SAVER.0 + SAVER.1 + SAVER.3 * 2. } else { 0. };
+    width_for(lines).max(row)
+}
+
 fn height_for(lines: &[Line]) -> f32 {
     lines.last().map_or(LINE, |l| l.top + l.tall) + PAD.1 * 2.
 }
@@ -750,18 +774,18 @@ impl Work {
 
 impl Shown {
     fn new(text: &str, stay: Option<Duration>, near: Near) -> Option<Self> {
-        // The answer before this one makes room for it.
-        *AREA.lock() = None;
         let ((left, top, right, bottom), unit, limit) = room();
         let grow = crate::style::text_scale();
         let lines = compose(text, WIDTH, limit, stay.is_some());
         if lines.is_empty() {
             return None;
         }
+        // The answer before this one makes room for it.
+        *AREA.lock() = None;
         // A card that is still filling up keeps its full width, so that it does not jump.
-        let width = if stay.is_some() { width_for(&lines) } else { WIDTH + PAD.0 + CLOCK.0 + CROSS + 7. };
-        let height = height_for(&lines);
-        let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2.) };
+        let width = if stay.is_some() { card_width(&lines) } else { WIDTH + PAD.0 + CLOCK.0 + CROSS + 7. };
+        let height = card_height(&lines);
+        let expected = if stay.is_some() { height } else { height.max(ROOM as f32 * LINE + PAD.1 * 2. + FOOT) };
         let size = ((width * unit) as i32, (expected * unit) as i32);
         let ((x, y), covering) = match near {
             Near::Thing(..) => crate::bubble::place_near(near, size),
@@ -817,7 +841,7 @@ impl Shown {
             // Whoever works on after having had time to read it is done with it.
             let front = crate::input::foreground_window_rect().map(|w| w.0);
             let works = self.work.begun(now, idle, crate::input::cursor_pos(), front, crate::hands::holds_command());
-            if last && (down || works) && !inside && !self.on_button && !aloud && self.read * 3 >= stay && !crate::input::is_synthetic_pointer_active() {
+            if last && (down || works && !SPEAKING.load(Ordering::Relaxed)) && !inside && !self.on_button && !aloud && self.read * 3 >= stay && !crate::input::is_synthetic_pointer_active() {
                 self.go();
                 return;
             }
@@ -832,7 +856,8 @@ impl Shown {
             (self.x, self.y, self.covering, self.came) = (x, y, covering, now);
             self.looked = now - LOOK;
         }
-        if self.looked.elapsed() >= LOOK {
+        // On Linux every look asks the desktop for a picture.
+        if !cfg!(target_os = "linux") && self.looked.elapsed() >= LOOK {
             self.looked = now;
             let glass = Glass::behind(self.rect());
             let differs = match (&self.glass, &glass) { (Some(old), Some(new)) => old.differs(new), (old, new) => old.is_some() != new.is_some() };
@@ -866,12 +891,18 @@ impl Shown {
         self.landing.map_or(0., |at| at.elapsed().as_secs_f32() / LANDS)
     }
 
-    /// Whether the pointer is on it or close to it, and so on its buttons.
+    /// Whether the pointer is on it or close to it, and so on its X.
     fn is_near(&self) -> bool {
         let (l, t, r, b) = self.rect();
         let far = (CLOSE_BY * self.unit) as i32;
-        let low = far + (8. * self.unit) as i32;
-        crate::input::cursor_pos().is_some_and(|(x, y)| x >= l - far && x < r + far && y >= t - far && y < b + low)
+        crate::input::cursor_pos().is_some_and(|(x, y)| x >= l - far && x < r + far && y >= t - far && y < b + far)
+    }
+
+    /// Whether it is written out and stands still at its place, so that "Keep" and "Pin" can be on it.
+    fn is_settled(&self) -> bool {
+        let enter = Duration::from_secs_f32(ENTER);
+        !self.going && (self.open - self.height).abs() < 0.6 && self.came.elapsed() >= enter
+            && self.end.is_some_and(|end| end.saturating_duration_since(Instant::now()) > Duration::from_secs_f32(LEAVE))
     }
 
     /// The middle of the clock on the screen.
@@ -911,7 +942,7 @@ impl Shown {
         }
         let scale = self.ink.scale;
         self.changed = false;
-        self.height = height_for(&self.ink.lines);
+        self.height = card_height(&self.ink.lines);
         self.ink.on(self.is_light());
         // While it is written, the card opens line by line.
         let (low, tall, end) = self.ink.reach();
@@ -996,7 +1027,7 @@ fn room() -> (Bounds, f32, usize) {
 }
 
 fn lines_in(height: f32) -> usize {
-    (((height - (MARGIN + PAD.1) * 2.) / (LINE + GAPS.0)) as usize).clamp(6, MAX_LINES)
+    (((height - FOOT - (MARGIN + PAD.1) * 2.) / (LINE + GAPS.0)) as usize).clamp(6, MAX_LINES)
 }
 
 /// How many usual lines an answer needs.
@@ -1149,7 +1180,8 @@ fn run(rx: mpsc::Receiver<Message>) {
             } else {
                 match &mut shown {
                     Some(s) if s.stay.is_none() && s.end.is_none() => s.update(&text, stay),
-                    _ => shown = Shown::new(&text, stay, beside),
+                    // Without words yet, the answer before it stays.
+                    _ => if let Some(new) = Shown::new(&text, stay, beside) { shown = Some(new); },
                 }
             }
         }
@@ -1248,7 +1280,7 @@ impl Cross {
     }
 }
 
-/// "Keep" and "Pin" at the lower edge of an answer, while the pointer is near it.
+/// "Keep" and "Pin" in their row at the lower edge of an answer. They can always be seen once it is written.
 #[derive(Default)]
 struct Saver {
     panel: Option<Panel>,
@@ -1256,8 +1288,15 @@ struct Saver {
     light: bool,
 }
 
-/// How wide "Keep" and "Pin" are, how high, and how far below the card they reach.
-const SAVER: (f32, f32, f32, f32) = (62., 50., 30., 18.);
+/// How wide "Keep" and "Pin" are, how high, and how far from the edges of the card.
+const SAVER: (f32, f32, f32, f32) = (62., 50., 28., 11.);
+
+/// Where they are on a card with this place.
+fn saver_at((_, _, r, b): Bounds, unit: f32) -> Bounds {
+    let far = |v: f32| (v * unit) as i32;
+    let (right, low) = (r - far(SAVER.3), b - far(SAVER.3));
+    (right - far(SAVER.0 + SAVER.1), low - far(SAVER.2), right, low)
+}
 
 fn draw_saver(scale: f32, light: bool) -> Option<Pixmap> {
     let (keep, pin, tall, _) = SAVER;
@@ -1281,13 +1320,7 @@ fn draw_saver(scale: f32, light: bool) -> Option<Pixmap> {
 impl Saver {
     /// `Some(true)` once "Pin" was pressed, `Some(false)` for "Keep".
     fn tick(&mut self, answer: Option<&Shown>, click: Option<((i32, i32), (i32, i32))>) -> Option<bool> {
-        // macOS panels cannot be clicked yet.
-        let place = answer.filter(|s| cfg!(windows) && s.end.is_some() && s.is_near()).map(|s| {
-            let (_, _, r, b) = s.rect();
-            let far = |v: f32| (v * s.unit) as i32;
-            let (right, low) = (r - far(14.), b + far(SAVER.3));
-            (right - far(SAVER.0 + SAVER.1), low - far(SAVER.2), right, low)
-        });
+        let place = answer.filter(|s| SAVES && s.is_settled()).map(|s| saver_at(s.rect(), s.unit));
         let pressed = click.zip(self.at).and_then(|((down, up), (l, t, r, b))| {
             let middle = l + ((r - l) as f32 * SAVER.0 / (SAVER.0 + SAVER.1)) as i32;
             let half = |(x, y): (i32, i32)| (x >= l && x < r && y >= t && y < b).then_some(x >= middle);
@@ -1438,10 +1471,23 @@ mod tests {
     fn keep_and_pin_can_be_read() {
         for light in [false, true] {
             let picture = draw_saver(2., light).unwrap();
-            assert_eq!((picture.width(), picture.height()), (224, 60));
+            assert_eq!((picture.width(), picture.height()), (224, 56));
             if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
                 picture.save_png(std::path::Path::new(&dir).join(format!("slips-saver-{}.png", if light { "light" } else { "dark" }))).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn keep_and_pin_are_on_the_card_and_never_on_its_words() {
+        for (text, unit) in [("42", 1.), ("Short.", 1.5), (ANSWER, 2.), (LIST, 1.25)] {
+            let lines = compose(text, WIDTH, MAX_LINES, true);
+            let (w, h) = (card_width(&lines), height_for(&lines) + 30.);
+            let card = (100, 50, 100 + (w.max(134.) * unit) as i32, 50 + (h * unit) as i32);
+            let (l, t, r, b) = saver_at(card, unit);
+            assert!(l >= card.0 && r <= card.2 && b <= card.3, "{text}");
+            let words = card.1 + ((PAD.1 + lines.last().map_or(0., |l| l.top + l.tall)) * unit) as i32;
+            assert!(t >= words, "{text}: {t} {words}");
         }
     }
 

@@ -26,6 +26,8 @@ pub struct FrameDelta {
     pub global_mad: f32,
     pub edge_mad: f32,
     pub changed_tiles: usize,
+    /// 48-bit spatial mask over the 8x6 tile grid (bit `row * 8 + col` is 1 iff that tile changed).
+    pub dirty_mask: u64,
     pub max_tile_mad: f32,
     pub window_switched: bool,
 }
@@ -40,12 +42,124 @@ impl FrameDelta {
             || self.max_tile_mad >= 14.0
     }
 
+    /// True when change spans too much of the window (>=40% of tiles or window switched) to crop.
+    pub fn is_widespread(&self) -> bool {
+        self.window_switched || self.changed_tiles >= 20
+    }
+
+    /// Returns true if the specific tile `(col, row)` in `0..8 x 0..6` is marked dirty.
+    pub fn tile_dirty(&self, col: usize, row: usize) -> bool {
+        if col >= TILE_COLS || row >= TILE_ROWS {
+            return false;
+        }
+        (self.dirty_mask & (1u64 << (row * TILE_COLS + col))) != 0
+    }
+
+    /// Computes a padded screen-space bounding box `(left, top, width, height)` covering the
+    /// dirty tiles in `dirty_mask`, optionally intersected with `clip_region` (e.g. a popup/panel)
+    /// so unrelated background animations outside `clip_region` are ignored (D4.4 §5).
+    pub fn dirty_bbox_screen(
+        &self,
+        frame_bounds: (i32, i32, i32, i32),
+        pad_px: i32,
+        clip_region: Option<(i32, i32, i32, i32)>,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if self.dirty_mask == 0 || frame_bounds.2 <= 0 || frame_bounds.3 <= 0 {
+            return None;
+        }
+        let (fl, ft, fw, fh) = frame_bounds;
+        let fr = fl + fw;
+        let fb = ft + fh;
+
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        for row in 0..TILE_ROWS {
+            for col in 0..TILE_COLS {
+                if !self.tile_dirty(col, row) {
+                    continue;
+                }
+                let tl = fl + ((col as i64 * fw as i64) / TILE_COLS as i64) as i32;
+                let tr = fl + (((col + 1) as i64 * fw as i64) / TILE_COLS as i64) as i32;
+                let tt = ft + ((row as i64 * fh as i64) / TILE_ROWS as i64) as i32;
+                let tb = ft + (((row + 1) as i64 * fh as i64) / TILE_ROWS as i64) as i32;
+
+                if let Some((cl, ct, cw, ch)) = clip_region {
+                    let cr = cl + cw;
+                    let cb = ct + ch;
+                    let il = tl.max(cl);
+                    let it = tt.max(ct);
+                    let ir = tr.min(cr);
+                    let ib = tb.min(cb);
+                    if ir <= il || ib <= it {
+                        continue;
+                    }
+                    min_x = min_x.min(il);
+                    min_y = min_y.min(it);
+                    max_x = max_x.max(ir);
+                    max_y = max_y.max(ib);
+                } else {
+                    min_x = min_x.min(tl);
+                    min_y = min_y.min(tt);
+                    max_x = max_x.max(tr);
+                    max_y = max_y.max(tb);
+                }
+            }
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return None;
+        }
+        let pad = pad_px.max(0);
+        let l = (min_x - pad).max(fl);
+        let t = (min_y - pad).max(ft);
+        let r = (max_x + pad).min(fr);
+        let b = (max_y + pad).min(fb);
+        ((r - l) >= 16 && (b - t) >= 16).then_some((l, t, r - l, b - t))
+    }
+
     /// Whether two consecutive frames during settling have stabilized (animation/render finished).
     pub fn is_settled(&self) -> bool {
         !self.window_switched
             && self.changed_tiles == 0
             && self.global_mad < 1.8
             && self.edge_mad < 2.2
+    }
+}
+
+/// Metadata attached to every dirty-region or target crop frame (D4.4 §5).
+/// Guarantees image coordinates transform strictly through this frame's origin & scale and
+/// prevents cross-account crop reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CropFrameMeta {
+    pub frame_id: u64,
+    pub account_scope: String,
+    pub orig_left: i32,
+    pub orig_top: i32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub dpi_scale_pct: u32,
+    pub monotonic_ms: u64,
+    pub image_hash: u64,
+}
+
+impl CropFrameMeta {
+    /// Converts a pixel coordinate `(ix, iy)` inside the cropped image back into desktop screen coords.
+    pub fn image_to_screen(&self, ix: i32, iy: i32) -> (i32, i32) {
+        let iw = self.img_width.max(1) as i64;
+        let ih = self.img_height.max(1) as i64;
+        let cx = ix.clamp(0, iw as i32) as i64;
+        let cy = iy.clamp(0, ih as i32) as i64;
+        let sx = self.orig_left + ((cx * self.orig_width as i64) / iw) as i32;
+        let sy = self.orig_top + ((cy * self.orig_height as i64) / ih) as i32;
+        (sx, sy)
+    }
+
+    pub fn is_valid_for_account(&self, account_scope: &str) -> bool {
+        self.account_scope == account_scope
     }
 }
 
@@ -56,6 +170,7 @@ pub struct CvTransitionReport {
     pub onset_ms: Option<u64>,
     pub total_ms: u64,
     pub changed_tiles: usize,
+    pub dirty_mask: u64,
     pub global_mad: f32,
     pub window_switched: bool,
     pub frames_sampled: usize,
@@ -132,6 +247,7 @@ impl LumaFrame {
         let mut total_luma_diff = 0u64;
         let mut total_edge_diff = 0u64;
         let mut changed_tiles = 0usize;
+        let mut dirty_mask = 0u64;
         let mut max_tile_mad = 0.0f32;
 
         for tr in 0..TILE_ROWS {
@@ -158,6 +274,7 @@ impl LumaFrame {
                 }
                 if tile_luma_mad >= 7.0 || tile_edge_mad >= 9.0 {
                     changed_tiles += 1;
+                    dirty_mask |= 1u64 << (tr * TILE_COLS + tc);
                 }
             }
         }
@@ -167,6 +284,7 @@ impl LumaFrame {
             global_mad: total_luma_diff as f32 / total_px,
             edge_mad: total_edge_diff as f32 / total_px,
             changed_tiles,
+            dirty_mask,
             max_tile_mad,
             window_switched,
         }
@@ -262,6 +380,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
     let mut prev = baseline.clone();
     let mut onset_ms: Option<u64> = None;
     let mut best_tiles = 0usize;
+    let mut combined_dirty_mask = 0u64;
     let mut best_mad = 0.0f32;
     let mut window_switched = false;
     let mut frames_sampled = 0usize;
@@ -288,6 +407,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
         if vs_base.changed_tiles > best_tiles {
             best_tiles = vs_base.changed_tiles;
         }
+        combined_dirty_mask |= vs_base.dirty_mask;
         if vs_base.global_mad > best_mad {
             best_mad = vs_base.global_mad;
         }
@@ -303,6 +423,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
                 onset_ms: changed.then_some(elapsed.as_millis() as u64),
                 total_ms: elapsed.as_millis() as u64,
                 changed_tiles: best_tiles,
+                dirty_mask: combined_dirty_mask,
                 global_mad: best_mad,
                 window_switched,
                 frames_sampled,
@@ -320,6 +441,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
                     onset_ms: None,
                     total_ms: elapsed.as_millis() as u64,
                     changed_tiles: best_tiles,
+                    dirty_mask: combined_dirty_mask,
                     global_mad: best_mad,
                     window_switched,
                     frames_sampled,
@@ -336,6 +458,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
                         onset_ms,
                         total_ms: elapsed.as_millis() as u64,
                         changed_tiles: best_tiles,
+                        dirty_mask: combined_dirty_mask,
                         global_mad: best_mad,
                         window_switched,
                         frames_sampled,
@@ -351,6 +474,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
                     onset_ms,
                     total_ms: elapsed.as_millis() as u64,
                     changed_tiles: best_tiles,
+                    dirty_mask: combined_dirty_mask,
                     global_mad: best_mad,
                     window_switched,
                     frames_sampled,
@@ -367,6 +491,7 @@ pub fn wait_for_visual_transition_cancellable<F: Fn() -> bool>(
         onset_ms,
         total_ms: started.elapsed().as_millis() as u64,
         changed_tiles: best_tiles,
+        dirty_mask: combined_dirty_mask,
         global_mad: best_mad,
         window_switched,
         frames_sampled,
@@ -399,5 +524,36 @@ mod tests {
         // Once popup stops animating, consecutive frames immediately report settled!
         let settled = changed.diff(&changed);
         assert!(settled.is_settled());
+        assert_eq!(settled.dirty_mask, 0);
+
+        // 48-bit dirty mask maps localized popup to exact screen bbox and ignores outside regions!
+        assert_ne!(d1.dirty_mask, 0);
+        assert!(!d1.is_widespread());
+        let bbox = d1.dirty_bbox_screen((0, 0, 1920, 1080), 20, None).unwrap();
+        assert!(bbox.0 >= 400 && bbox.0 <= 520, "unexpected crop left: {bbox:?}");
+        assert!(bbox.2 <= 600 && bbox.3 <= 600, "crop should stay tight around popup: {bbox:?}");
+
+        // Clipping to an unrelated region on the far right yields None (ignores unrelated motion!)
+        assert!(d1
+            .dirty_bbox_screen((0, 0, 1920, 1080), 16, Some((1500, 600, 350, 400)))
+            .is_none());
+
+        // CropFrameMeta maps image pixels strictly back into desktop coordinates & enforces account scope
+        let meta = CropFrameMeta {
+            frame_id: 7,
+            account_scope: "acct-a".into(),
+            orig_left: -1920,
+            orig_top: 200,
+            orig_width: 400,
+            orig_height: 300,
+            img_width: 200,
+            img_height: 150,
+            dpi_scale_pct: 150,
+            monotonic_ms: 420,
+            image_hash: 0x1234,
+        };
+        assert_eq!(meta.image_to_screen(100, 75), (-1720, 350));
+        assert!(meta.is_valid_for_account("acct-a"));
+        assert!(!meta.is_valid_for_account("acct-b"));
     }
 }

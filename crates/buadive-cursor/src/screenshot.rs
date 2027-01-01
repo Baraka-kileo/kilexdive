@@ -4,16 +4,21 @@ use image::{ImageBuffer, Rgb, Rgba};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::time::Instant;
 #[cfg(windows)]
 #[path = "screenshot/windows.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
 #[path = "screenshot/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "screenshot/linux.rs"]
+mod platform;
 
 pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, window_rect};
 #[cfg(target_os = "macos")]
 pub use platform::{can_record_screen, request_screen_recording};
+#[cfg(not(target_os = "linux"))]
 pub(crate) use platform::capture_without;
 #[cfg(target_os = "macos")]
 pub(crate) use platform::{display_at, display_with_id_at, usable_screen_at};
@@ -115,6 +120,10 @@ pub struct SnippetResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenshotResult {
+    /// Ephemeral, unannotated pixels for comparing successive input batches.
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub progress_frame: Option<crate::LumaFrame>,
     pub mime_type: String,
     pub base64_data: String,
     pub resolution: String,
@@ -125,6 +134,23 @@ pub struct ScreenshotResult {
     pub orig_width: i32,
     pub orig_height: i32,
     pub size_bytes: usize,
+}
+
+fn progress_frame(
+    bgra: &[u8], width: u32, height: u32, hwnd: Option<isize>, bounds: (i32, i32, i32, i32),
+) -> crate::LumaFrame {
+    use crate::cv_watch::{CV_H, CV_W};
+    let (w, h) = (width as usize, height as usize);
+    let mut luma = Vec::with_capacity(CV_W * CV_H);
+    for row in 0..CV_H {
+        let y = (2 * row + 1) * h / (2 * CV_H);
+        for col in 0..CV_W {
+            let x = (2 * col + 1) * w / (2 * CV_W);
+            let p = &bgra[4 * (y * w + x)..];
+            luma.push(((77 * p[2] as u32 + 150 * p[1] as u32 + 29 * p[0] as u32) >> 8) as u8);
+        }
+    }
+    crate::LumaFrame::from_luma(hwnd.unwrap_or(0), bounds, luma)
 }
 
 fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
@@ -141,6 +167,16 @@ fn fit_dimensions(orig_w: u32, orig_h: u32, max_w: u32, max_h: u32) -> (u32, u32
 }
 
 fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32, i32) {
+    // On Linux both foreground_hwnd() and window_rect() enumerate the entire
+    // accessibility tree's top-level windows. Bind identity and bounds to one
+    // live observation so a focus change cannot mix two different windows.
+    #[cfg(target_os = "linux")]
+    if scope == ScreenshotScope::Window {
+        let win = buadive_uia::foreground_window();
+        let bounds = win.as_ref().map(|w| w.rect).filter(|r| !r.is_empty())
+            .map(|r| (r.left, r.top, r.width(), r.height())).unwrap_or_else(primary_screen);
+        return (win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3);
+    }
     let fg = foreground_hwnd();
     let (target, (left, top, width, height)) = match scope {
         ScreenshotScope::Window => match fg.and_then(|h| Some((h, window_rect(h)?))) {
@@ -152,6 +188,10 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
             (None, (left, top, width.max(1), height.max(1)))
         }
     };
+    // Linux captures by screen coordinates, but progress comparisons also need
+    // the foreground identity for explicit crops and entire displays.
+    #[cfg(target_os = "linux")]
+    let target = target.or(fg);
     (target, left, top, width, height)
 }
 
@@ -180,6 +220,14 @@ pub fn capture_raw_bgra_frame(
     resolution: ScreenResolution,
     scope: ScreenshotScope,
 ) -> Result<RawBgraFrame> {
+    // A raw Linux crop has no progress identity or HWND-based capture.
+    // Avoid re-enumerating all AT-SPI windows after the game's focus check.
+    #[cfg(target_os = "linux")]
+    let (target_hwnd, left, top, width, height) = match scope {
+        ScreenshotScope::Region { left, top, width, height } => (None, left, top, width, height),
+        _ => resolve_scope_bounds(scope),
+    };
+    #[cfg(not(target_os = "linux"))]
     let (target_hwnd, left, top, width, height) = resolve_scope_bounds(scope);
     if width <= 0 || height <= 0 {
         return Err(anyhow!("invalid capture dimensions {}x{}", width, height));
@@ -216,6 +264,85 @@ pub fn capture_screenshot(
     Ok(shot)
 }
 
+/// A foreground crop whose window was checked around pixel acquisition.
+type Bounds = (i32, i32, i32, i32);
+
+pub struct ObservedScreenshot {
+    pub image: ScreenshotResult,
+    pub window: buadive_uia::WindowInfo,
+    pub captured_at: Instant,
+    pub source: Option<crate::LumaFrame>,
+}
+
+pub fn capture_observed_window(
+    resolution: ScreenResolution,
+    expected_hwnd: Option<isize>,
+) -> Result<ObservedScreenshot> {
+    capture_observed(resolution, expected_hwnd, None, None)
+}
+
+pub fn capture_observed_crop(
+    resolution: ScreenResolution,
+    (hwnd, bounds): (isize, Bounds),
+    region: Option<Bounds>,
+) -> Result<ObservedScreenshot> {
+    capture_observed(resolution, Some(hwnd), Some(bounds), region)
+}
+
+fn capture_observed(
+    resolution: ScreenResolution,
+    expected_hwnd: Option<isize>,
+    expected_bounds: Option<Bounds>,
+    region: Option<Bounds>,
+) -> Result<ObservedScreenshot> {
+    #[cfg(target_os = "linux")]
+    let capture = platform::capture_scaled_bgra_timed;
+    #[cfg(not(target_os = "linux"))]
+    let capture = |hwnd, x, y, w, h, ow, oh| {
+        capture_scaled_bgra(hwnd, x, y, w, h, ow, oh).map(|pixels| (pixels, None))
+    };
+    capture_checked_window(resolution, expected_hwnd, expected_bounds, region, buadive_uia::foreground_window, capture)
+}
+
+fn capture_checked_window(
+    resolution: ScreenResolution,
+    expected_hwnd: Option<isize>,
+    expected_bounds: Option<Bounds>,
+    region: Option<Bounds>,
+    mut foreground: impl FnMut() -> Option<buadive_uia::WindowInfo>,
+    capture: impl FnOnce(Option<isize>, i32, i32, i32, i32, i32, i32) -> Result<(Vec<u8>, Option<Instant>)>,
+) -> Result<ObservedScreenshot> {
+    let window = foreground()
+        .filter(|w| w.hwnd != 0 && !w.rect.is_empty() && !w.is_minimized && !buadive_uia::is_self_window(w))
+        .filter(|w| expected_hwnd.is_none_or(|hwnd| hwnd == w.hwnd))
+        .context("no matching foreground window for observation")?;
+    let r = window.rect;
+    let bounds = (r.left, r.top, r.width(), r.height());
+    anyhow::ensure!(expected_bounds.is_none_or(|expected| expected == bounds), "window moved before observation capture");
+    let crop @ (left, top, width, height) = region.unwrap_or(bounds);
+    anyhow::ensure!(width > 0 && height > 0 && left >= r.left && top >= r.top
+        && left.saturating_add(width) <= r.right && top.saturating_add(height) <= r.bottom,
+        "observation crop is outside its window");
+    let (max_w, max_h) = resolution.max_dims();
+    let (out_w, out_h) = fit_dimensions(width as u32, height as u32, max_w, max_h);
+    let target = region.is_none().then_some(window.hwnd);
+
+    // A conservative timestamp for backends that do not return the compositor's frame time.
+    let captured_at = Instant::now();
+    let (bgra, frame_time) = capture(
+        target, left, top, width, height, out_w as i32, out_h as i32,
+    )?;
+    let captured_at = frame_time.unwrap_or(captured_at);
+    let still_current = foreground().is_some_and(|live| {
+        live.hwnd == window.hwnd && live.rect == r && live.process_name == window.process_name
+            && live.title == window.title && !live.is_minimized
+    });
+    anyhow::ensure!(still_current, "foreground changed during observation capture");
+    let source = region.is_none().then(|| progress_frame(&bgra, out_w, out_h, target, crop));
+    let (image, _) = encode_screenshot(bgra, resolution, target, crop, (out_w, out_h), &[], &[])?;
+    Ok(ObservedScreenshot { image, window, captured_at, source })
+}
+
 /// Single-pass ultra-fast screenshot with optional in-memory Set-of-Mark `#1..#48` stamping.
 /// Stamps badges directly onto the raw frame BEFORE JPEG encoding ONCE (eliminating redundant
 /// JPEG encode -> base64 -> decode -> JPEG decode -> re-encode for a 4-6x speedup!).
@@ -244,6 +371,18 @@ pub fn capture_screenshot_with_som(
         out_h as i32,
     )?;
 
+    encode_screenshot(bgra, resolution, target_hwnd, (left, top, width, height), (out_w, out_h), annotate_rects, som_candidates)
+}
+
+fn encode_screenshot(
+    bgra: Vec<u8>,
+    resolution: ScreenResolution,
+    _target_hwnd: Option<isize>,
+    (left, top, width, height): (i32, i32, i32, i32),
+    (out_w, out_h): (u32, u32),
+    annotate_rects: &[(i32, i32, i32, i32)],
+    som_candidates: &[crate::som::SomCandidate],
+) -> Result<(ScreenshotResult, Vec<crate::som::SomCandidate>)> {
     let (mut rgb, kept_som) = if !som_candidates.is_empty() {
         let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h)
             .ok_or_else(|| anyhow!("failed to allocate Set-of-Mark pixmap"))?;
@@ -313,6 +452,8 @@ pub fn capture_screenshot_with_som(
 
     Ok((
         ScreenshotResult {
+            #[cfg(target_os = "linux")]
+            progress_frame: Some(progress_frame(&bgra, out_w, out_h, _target_hwnd, (left, top, width, height))),
             mime_type: "image/jpeg".to_string(),
             base64_data,
             resolution: resolution.label().to_string(),
@@ -526,5 +667,85 @@ impl ScreenshotResult {
         let sx = |v: u32| self.orig_left + v as i32 * self.orig_width / w as i32;
         let sy = |v: u32| self.orig_top + v as i32 * self.orig_height / h as i32;
         Some([sx(min_x + 2), sy(min_y + 2), sx(max_x.saturating_sub(2)), sy(max_y.saturating_sub(2))])
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::{DESKTOP, display_at};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_without(
+    _title: Option<&str>,
+    (x, y, w, h): (i32, i32, i32, i32),
+    ow: i32,
+    oh: i32,
+) -> Result<Vec<u8>> {
+    capture_scaled_bgra(None, x, y, w, h, ow, oh)
+}
+
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use buadive_uia::{Rect, WindowInfo};
+
+    fn window(hwnd: isize) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            title: format!("Window {hwnd}"),
+            process_name: "example-browser".into(),
+            rect: Rect { left: 0, top: 0, right: 16, bottom: 16 },
+            ..WindowInfo::default()
+        }
+    }
+
+    fn pixels(_: Option<isize>, _: i32, _: i32, _: i32, _: i32, w: i32, h: i32) -> Result<(Vec<u8>, Option<Instant>)> {
+        Ok((vec![0; (w * h * 4) as usize], None))
+    }
+
+    #[test]
+    fn reused_stream_frame_keeps_its_original_capture_time() {
+        let original = Instant::now() - std::time::Duration::from_secs(4);
+        let capture = || {
+            capture_checked_window(ScreenResolution::P480, Some(7), None, None, || Some(window(7)),
+                |hwnd, x, y, w, h, ow, oh| {
+                    let (bgra, _) = pixels(hwnd, x, y, w, h, ow, oh)?;
+                    Ok((bgra, Some(original)))
+                },
+            ).unwrap()
+        };
+        assert_eq!(capture().captured_at, original);
+        assert_eq!(capture().captured_at, original);
+    }
+
+    #[test]
+    fn rejects_the_new_foreground_when_the_luma_frame_belonged_to_another_window() {
+        let result = capture_checked_window(
+            ScreenResolution::P480, Some(1), None, None, || Some(window(2)),
+            |_, _, _, _, _, _, _| panic!("must not capture a different target"),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_a_foreground_switch_during_pixel_capture() {
+        let mut windows = [window(1), window(2)].into_iter();
+        let result = capture_checked_window(ScreenResolution::P480, None, None, None, || windows.next(), pixels);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn image_identity_and_timestamp_come_from_its_capture() {
+        let mut acquisition = None;
+        let frame = capture_checked_window(
+            ScreenResolution::P480, Some(7), None, None, || Some(window(7)),
+            |hwnd, x, y, w, h, ow, oh| {
+                assert_eq!(hwnd, Some(7));
+                acquisition = Some(Instant::now());
+                pixels(hwnd, x, y, w, h, ow, oh)
+            },
+        ).unwrap();
+        assert_eq!(frame.window.title, "Window 7");
+        assert!(frame.captured_at <= acquisition.unwrap());
     }
 }

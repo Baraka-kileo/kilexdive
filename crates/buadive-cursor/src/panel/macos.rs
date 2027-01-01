@@ -211,11 +211,14 @@ pub(crate) fn animations_on() -> bool {
     true
 }
 
-/// Pixels per point on the main display.
-pub(crate) fn density_at(_x: i32, _y: i32) -> f32 {
-    // Only reads a number, as in `usable_screen_at`.
-    let mtm = unsafe { MainThreadMarker::new_unchecked() };
-    objc2_app_kit::NSScreen::screens(mtm).firstObject().map_or(1., |s| s.backingScaleFactor() as f32).max(1.)
+/// Pixels per point of the display at a place.
+pub(crate) fn density_at(x: i32, y: i32) -> f32 {
+    use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
+    let Some((id, _)) = crate::screenshot::display_with_id_at(x, y) else { return 1. };
+    CGDisplayCopyDisplayMode(id).map_or(1., |mode| {
+        let points = CGDisplayMode::width(Some(&mode)).max(1);
+        CGDisplayMode::pixel_width(Some(&mode)) as f32 / points as f32
+    }).max(1.)
 }
 
 /// The user's own clicks are not followed on macOS yet.

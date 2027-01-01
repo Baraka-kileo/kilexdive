@@ -383,7 +383,7 @@ impl QuickClient {
                 return Ok(picked_by_claude(&reply.raw_text, ask));
             }
         };
-        let resp = crate::byok::ensure_success(request.send().await?, key).await?;
+        let resp = crate::byok::client::ensure_success(request.send().await?, key).await?;
         let body: Value = resp.json().await?;
         Ok(body.get("answers").and_then(|a| picked(a, ask)))
     }
@@ -420,7 +420,7 @@ impl QuickClient {
                 return Ok(yes_or_no(&client.send_turn(&req, None).await?.raw_text));
             }
         };
-        let resp = crate::byok::ensure_success(request.send().await?, key).await?;
+        let resp = crate::byok::client::ensure_success(request.send().await?, key).await?;
         let body: Value = resp.json().await?;
         Ok(body["answers"]["ours"]["noul"].as_f64().map(|sure| sure >= 0.5))
     }

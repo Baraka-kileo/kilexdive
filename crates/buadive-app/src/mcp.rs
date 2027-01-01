@@ -1,7 +1,7 @@
 //! Dive 3 built-in MCP server (`buadive mcp` stdio AND `buadive mcp --http 127.0.0.1:8787`
 //! Streamable HTTP transport — implements GitHub Issue #5!).
 //!
-//! Exposes BUA Dive's pure-Rust Windows UIA observation, execution, Dive Lens, status,
+//! Exposes Doable's pure-Rust Windows UIA observation, execution, Dive Lens, status,
 //! and emergency-stop controls to Claude Code, Codex, Antigravity, Cursor, OpenCode,
 //! and T3 Code over standard JSON-RPC 2.0 `stdio` or localhost Streamable HTTP —
 //! enforcing `excluded_apps`, `stale_target` re-verification, `confirm_dialog_enabled`,
@@ -12,11 +12,15 @@ use buadive_agent::ToolExecutor;
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_cursor::{emergency_release_all_inputs, AppCatalog, DiveLensStore};
 use buadive_uia::UiaEngine;
+use parking_lot::Mutex;
 use serde_json::{json, Value};
+use std::future::Future;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -34,7 +38,7 @@ pub fn mcp_tool_catalog() -> Value {
         },
         {
             "name": "desktop_act",
-            "description": "Execute a single BUA Dive desktop tool (click, type_text, open_url, open_app, switch_tab, hotkey, scroll, screenshot, show_numbers, click_number, etc.) with live UIA stale_target and privacy guards.",
+            "description": "Execute a single Doable desktop tool (click, type_text, open_url, open_app, switch_tab, hotkey, scroll, screenshot, show_numbers, click_number, etc.) with live UIA stale_target and privacy guards.",
             "inputSchema": {
                 "type": "object",
                 "required": ["tool"],
@@ -51,7 +55,7 @@ pub fn mcp_tool_catalog() -> Value {
         },
         {
             "name": "desktop_status",
-            "description": "Return BUA Dive version, foreground window metadata, and active privacy/safety settings.",
+            "description": "Return Doable version, foreground window metadata, and active privacy/safety settings.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -129,17 +133,59 @@ pub fn handle_protocol_message(msg: &Value) -> Result<Option<Value>, (Value, Str
     }
 }
 
+/// The tool calls in flight, which `desktop_stop` and `notifications/cancelled` can end.
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<Vec<Call>>>);
+
+struct Call {
+    key: u64,
+    id: Value,
+    stop: SteeringHub,
+    /// The client cancelled this request, so it expects no reply.
+    silent: bool,
+}
+
+impl Calls {
+    /// Registers a request and returns its key and its own cancel signal.
+    fn begin(&self, id: Value) -> (u64, SteeringHub) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let key = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stop = SteeringHub::new();
+        self.0.lock().push(Call { key, id, stop: stop.clone(), silent: false });
+        (key, stop)
+    }
+
+    /// Forgets a finished request and says whether it should still be answered.
+    fn finish(&self, key: u64) -> bool {
+        let mut calls = self.0.lock();
+        let Some(at) = calls.iter().position(|c| c.key == key) else { return false };
+        !calls.remove(at).silent
+    }
+
+    fn stop_all(&self) {
+        self.0.lock().iter().for_each(|c| c.stop.request_cancel());
+    }
+
+    fn cancel(&self, id: &Value) {
+        for call in self.0.lock().iter_mut().filter(|c| c.id == *id) {
+            call.silent = true;
+            call.stop.request_cancel();
+        }
+    }
+}
+
 async fn dispatch_tool_call(
     executor: &ToolExecutor,
-    hub: &SteeringHub,
+    calls: &Calls,
     lens: &DiveLensStore,
     cfg: &AppConfig,
     name: &str,
     args: &Value,
+    stop: SteeringHub,
 ) -> Value {
     match name {
         "desktop_stop" => {
-            hub.request_cancel();
+            calls.stop_all();
             let (keys, buttons) = emergency_release_all_inputs();
             tool_text_result(
                 format!(
@@ -215,11 +261,14 @@ async fn dispatch_tool_call(
                     );
                 }
             }
-            if buadive_providers::needs_a_yes(tool, &tool_args, !cfg.confirm_dialog_enabled) {
+            // Either check may ask. What it can be, is said in our own words.
+            let named = cfg.confirm_dialog_enabled.then(|| executor.approval_label(tool, &tool_args, snap.as_ref())).flatten();
+            if named.is_some() || buadive_providers::needs_a_yes(tool, &tool_args, !cfg.confirm_dialog_enabled) {
                 let mut ask = buadive_agent::ask::Ask::new(tool, &tool_args, snap.as_ref(), None);
                 ask.question = format!("Another app asks:\n{}", ask.question);
+                let hub = stop.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
-                    crate::confirm::request_human_confirmation(&ask)
+                    crate::confirm::request_human_confirmation_live(&ask, None, Some(hub))
                 })
                 .await
                 .unwrap_or(crate::confirm::ConfirmOutcome::Denied);
@@ -230,8 +279,12 @@ async fn dispatch_tool_call(
                     );
                 }
             }
+            // The macOS dialog cannot be closed from here, so check again before acting.
+            if stop.is_cancelled() {
+                return tool_text_result("Stopped before the action ran.", true);
+            }
             match executor
-                .execute(tool, &tool_args, snap.as_ref(), cfg)
+                .execute_observed(tool, &tool_args, snap.as_ref(), cfg, true, Some(stop))
                 .await
             {
                 Ok(exec) => tool_text_result(
@@ -247,16 +300,72 @@ async fn dispatch_tool_call(
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub async fn run_stdio_server() -> Result<()> {
-    let cfg = AppConfig::load();
-    let hub = SteeringHub::new();
-    let lens = DiveLensStore::new();
+    let cfg = Arc::new(AppConfig::load());
+    let lens = Arc::new(DiveLensStore::new());
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
-    let executor = ToolExecutor::new(uia, None, apps);
+    let executor = Arc::new(ToolExecutor::new(uia, None, apps));
+    let calls = Calls::default();
 
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
+    let (line_tx, lines) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // A client that stops reading its replies must not stall the requests.
+    let (replies, outgoing) = std::sync::mpsc::channel::<Value>();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let mut stdout = std::io::stdout();
+        for reply in outgoing {
+            writeln!(stdout, "{}", serde_json::to_string(&reply)?)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    });
+
+    let shared = calls.clone();
+    let run = move |name: String, args: Value, stop: SteeringHub| {
+        let (executor, calls, lens, cfg) = (executor.clone(), shared.clone(), lens.clone(), cfg.clone());
+        async move { dispatch_tool_call(&executor, &calls, &lens, &cfg, &name, &args, stop).await }
+    };
+    serve_stdio(lines, replies, calls, run).await?;
+    writer.join().map_err(|_| anyhow::anyhow!("MCP writer stopped"))?
+}
+
+/// Reads requests while a tool call runs, so `desktop_stop` and `notifications/cancelled` can
+/// reach it. Tool calls still run one at a time, in the order they arrive.
+async fn serve_stdio<F, Fut>(
+    mut lines: mpsc::UnboundedReceiver<std::io::Result<String>>,
+    replies: std::sync::mpsc::Sender<Value>,
+    calls: Calls,
+    run: F,
+) -> Result<()>
+where
+    F: Fn(String, Value, SteeringHub) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send,
+{
+    let run = Arc::new(run);
+    let (queue, mut queued) = mpsc::unbounded_channel::<(u64, Value, String, Value, SteeringHub)>();
+    let worker = tokio::spawn({
+        let (run, calls, replies) = (run.clone(), calls.clone(), replies.clone());
+        async move {
+            while let Some((key, id, name, args, stop)) = queued.recv().await {
+                let result = if stop.is_cancelled() {
+                    tool_text_result("Stopped before it ran.", true)
+                } else {
+                    run(name, args, stop).await
+                };
+                if calls.finish(key) {
+                    let _ = replies.send(jsonrpc_ok(id, result));
+                }
+            }
+        }
+    });
+
+    while let Some(line) = lines.recv().await {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -265,30 +374,53 @@ pub async fn run_stdio_server() -> Result<()> {
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
-                let err = jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}"));
-                writeln!(stdout, "{}", serde_json::to_string(&err)?)?;
-                stdout.flush()?;
+                let _ = replies.send(jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")));
                 continue;
             }
         };
-        let reply = match handle_protocol_message(&msg) {
-            Ok(Some(v)) => Some(v),
-            Ok(None) => None,
-            Err((id, name, args)) => {
-                let result = dispatch_tool_call(&executor, &hub, &lens, &cfg, &name, &args).await;
-                Some(jsonrpc_ok(id, result))
+        if msg["method"] == "notifications/cancelled" {
+            calls.cancel(&msg["params"]["requestId"]);
+            continue;
+        }
+        match handle_protocol_message(&msg) {
+            Ok(Some(reply)) => {
+                let _ = replies.send(reply);
             }
-        };
-        if let Some(resp) = reply {
-            writeln!(stdout, "{}", serde_json::to_string(&resp)?)?;
-            stdout.flush()?;
+            Ok(None) => {}
+            Err((id, name, args)) if name == "desktop_stop" => {
+                let result = run(name, args, SteeringHub::new()).await;
+                let _ = replies.send(jsonrpc_ok(id, result));
+            }
+            Err((id, name, args)) => {
+                let (key, stop) = calls.begin(id.clone());
+                let _ = queue.send((key, id, name, args, stop));
+            }
         }
     }
+    drop(queue);
+    worker.await?;
     Ok(())
 }
 
+/// Parsed HTTP/1.1 request including security-relevant headers (`Host`, `Origin`, `Authorization`).
+#[derive(Debug, Clone)]
+pub struct ParsedHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub host: Option<String>,
+    pub origin: Option<String>,
+    pub authorization: Option<String>,
+    pub body: Vec<u8>,
+}
+
 /// Parses a single HTTP/1.1 request buffer into `(method, path, body_bytes)`.
+#[allow(dead_code)]
 pub fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    let req = parse_http_request_full(raw)?;
+    Some((req.method, req.path, req.body))
+}
+
+pub fn parse_http_request_full(raw: &[u8]) -> Option<ParsedHttpRequest> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&raw[..split]).ok()?;
     let mut lines = head.lines();
@@ -297,10 +429,21 @@ pub fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut content_len = 0usize;
+    let mut host = None;
+    let mut origin = None;
+    let mut authorization = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("host") {
+                host = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.to_string());
             }
         }
     }
@@ -312,14 +455,141 @@ pub fn parse_http_request(raw: &[u8]) -> Option<(String, String, Vec<u8>)> {
     } else {
         Vec::new()
     };
-    Some((method, path, body))
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        authorization,
+        body,
+    })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if let Some(bracketed) = h.strip_prefix('[') {
+        let ip = bracketed.split(']').next().unwrap_or("");
+        return ip == "::1";
+    }
+    let without_port = h.split(':').next().unwrap_or("");
+    matches!(without_port, "localhost" | "127.0.0.1")
+        || without_port.starts_with("127.")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    !host_port.is_empty() && is_loopback_host(host_port)
+}
+
+/// Rejects non-loopback bind addresses unless `allow_non_loopback` is explicitly set AND a
+/// caller-provided `BUADIVE_MCP_TOKEN` is configured (#61).
+pub fn validate_http_bind_addr(
+    bind_addr: &str,
+    allow_non_loopback: bool,
+    has_explicit_token: bool,
+) -> Result<()> {
+    let addr: std::net::SocketAddr = bind_addr
+        .parse()
+        .or_else(|_| {
+            // Allow "localhost:PORT" shorthand
+            if let Some(port) = bind_addr.strip_prefix("localhost:") {
+                format!("127.0.0.1:{port}").parse()
+            } else {
+                Err(bind_addr.parse::<std::net::SocketAddr>().unwrap_err())
+            }
+        })
+        .with_context(|| format!("Invalid MCP HTTP bind address '{bind_addr}'"))?;
+    if !addr.ip().is_loopback() {
+        anyhow::ensure!(
+            allow_non_loopback && has_explicit_token,
+            "Refusing to bind MCP HTTP server on non-loopback address '{bind_addr}'. Set BUADIVE_MCP_ALLOW_NON_LOOPBACK=1 and BUADIVE_MCP_TOKEN to explicitly expose it."
+        );
+    }
+    Ok(())
+}
+
+/// Validates Host (DNS-rebinding defense), Origin (browser CSRF defense), and Bearer token
+/// authentication for an incoming MCP HTTP request (#61).
+pub fn authorize_http_request(
+    req: &ParsedHttpRequest,
+    expected_token: &str,
+    allow_non_loopback_host: bool,
+) -> Result<(), (&'static str, String)> {
+    if !allow_non_loopback_host {
+        let host_ok = req.host.as_deref().is_some_and(is_loopback_host);
+        if !host_ok {
+            return Err((
+                "403 Forbidden",
+                r#"{"error":"Forbidden Host header (loopback required)"}"#.into(),
+            ));
+        }
+    }
+    if let Some(ref origin) = req.origin {
+        if !is_loopback_origin(origin) {
+            return Err((
+                "403 Forbidden",
+                r#"{"error":"Forbidden cross-origin request"}"#.into(),
+            ));
+        }
+    }
+    // `/health` stays readable locally without leaking sensitive data; `/mcp` ALWAYS requires Bearer token!
+    if req.method == "GET" && req.path == "/health" {
+        return Ok(());
+    }
+    let provided = req
+        .authorization
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if expected_token.is_empty() || !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+        return Err((
+            "401 Unauthorized",
+            r#"{"error":"Missing or invalid Authorization: Bearer token"}"#.into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Runs the Streamable HTTP MCP transport (`POST /mcp`, `GET /health`) bound to `bind_addr`
-/// (defaults to loopback `127.0.0.1:8787` for local safety).
+/// (defaults to loopback `127.0.0.1:8787` for local safety, with mandatory Bearer token, Host,
+/// and Origin verification per #61).
 pub async fn run_http_server(bind_addr: &str) -> Result<()> {
+    let allow_non_loopback = std::env::var("BUADIVE_MCP_ALLOW_NON_LOOPBACK")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let env_token = std::env::var("BUADIVE_MCP_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    validate_http_bind_addr(bind_addr, allow_non_loopback, env_token.is_some())?;
+    let generated = env_token.is_none();
+    let token = Arc::new(env_token.unwrap_or_else(|| {
+        format!(
+            "{}{}",
+            buadive_core::Uuid::new_v4().simple(),
+            buadive_core::Uuid::new_v4().simple()
+        )
+    }));
+
     let cfg = Arc::new(AppConfig::load());
-    let hub = Arc::new(SteeringHub::new());
+    let calls = Calls::default();
     let lens = Arc::new(DiveLensStore::new());
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -328,15 +598,19 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("Failed to bind MCP Streamable HTTP server on {bind_addr}"))?;
-    tracing::info!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp");
-    eprintln!("BUA Dive MCP Streamable HTTP listening on http://{bind_addr}/mcp");
+    tracing::info!("Doable MCP Streamable HTTP listening on http://{bind_addr}/mcp (Bearer auth enabled)");
+    eprintln!("Doable MCP Streamable HTTP listening on http://{bind_addr}/mcp");
+    if generated {
+        eprintln!("Doable MCP Bearer Token (pass as Authorization: Bearer <token>): {token}");
+    }
 
     loop {
         let (mut stream, _) = listener.accept().await?;
         let executor = Arc::clone(&executor);
-        let hub = Arc::clone(&hub);
+        let calls = calls.clone();
         let lens = Arc::clone(&lens);
         let cfg = Arc::clone(&cfg);
+        let token = Arc::clone(&token);
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(4096);
             let mut tmp = [0u8; 4096];
@@ -378,35 +652,41 @@ pub async fn run_http_server(bind_addr: &str) -> Result<()> {
                 }
             }
 
-            let (status, body) = match parse_http_request(&buf) {
-                Some((method, path, _)) if method == "GET" && (path == "/health" || path == "/") => (
-                    "200 OK",
-                    json!({"ok": true, "server": "buadive", "version": env!("CARGO_PKG_VERSION"), "endpoint": "/mcp"}).to_string(),
-                ),
-                Some((method, path, raw_body)) if method == "POST" && (path == "/mcp" || path == "/") => {
-                    match serde_json::from_slice::<Value>(&raw_body) {
-                        Ok(msg) => {
-                            let reply = match handle_protocol_message(&msg) {
-                                Ok(Some(v)) => Some(v),
-                                Ok(None) => None,
-                                Err((id, name, args)) => {
-                                    let res = dispatch_tool_call(&executor, &hub, &lens, &cfg, &name, &args).await;
-                                    Some(jsonrpc_ok(id, res))
+            let (status, body) = match parse_http_request_full(&buf) {
+                Some(req) => match authorize_http_request(&req, &token, allow_non_loopback) {
+                    Err((code, err_body)) => (code, err_body),
+                    Ok(()) if req.method == "GET" && (req.path == "/health" || req.path == "/") => (
+                        "200 OK",
+                        json!({"ok": true, "server": "buadive", "version": env!("CARGO_PKG_VERSION"), "endpoint": "/mcp"}).to_string(),
+                    ),
+                    Ok(()) if req.method == "POST" && (req.path == "/mcp" || req.path == "/") => {
+                        match serde_json::from_slice::<Value>(&req.body) {
+                            Ok(msg) => {
+                                let reply = match handle_protocol_message(&msg) {
+                                    Ok(Some(v)) => Some(v),
+                                    Ok(None) => None,
+                                    Err((id, name, args)) => {
+                                        let (key, stop) = calls.begin(id.clone());
+                                        let res = dispatch_tool_call(&executor, &calls, &lens, &cfg, &name, &args, stop).await;
+                                        calls.finish(key);
+                                        Some(jsonrpc_ok(id, res))
+                                    }
+                                };
+                                match reply {
+                                    Some(v) => ("200 OK", serde_json::to_string(&v).unwrap_or_default()),
+                                    None => ("202 Accepted", String::new()),
                                 }
-                            };
-                            match reply {
-                                Some(v) => ("200 OK", serde_json::to_string(&v).unwrap_or_default()),
-                                None => ("202 Accepted", String::new()),
                             }
+                            Err(e) => (
+                                "400 Bad Request",
+                                serde_json::to_string(&jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")))
+                                    .unwrap_or_default(),
+                            ),
                         }
-                        Err(e) => (
-                            "400 Bad Request",
-                            serde_json::to_string(&jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}")))
-                                .unwrap_or_default(),
-                        ),
                     }
-                }
-                _ => ("404 Not Found", r#"{"error":"Use POST /mcp or GET /health"}"#.into()),
+                    Ok(()) => ("404 Not Found", r#"{"error":"Use POST /mcp or GET /health"}"#.into()),
+                },
+                None => ("400 Bad Request", r#"{"error":"Malformed HTTP request"}"#.into()),
             };
 
             let resp = format!(
@@ -466,5 +746,96 @@ mod tests {
         assert_eq!(path, "/mcp");
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["method"], "ping");
+    }
+
+    /// Stands in for a desktop action: `wait` runs until it is stopped.
+    async fn fake_call(calls: Calls, name: String, args: Value, stop: SteeringHub) -> Value {
+        if name == "desktop_stop" {
+            calls.stop_all();
+            return tool_text_result("Stopped.", false);
+        }
+        if args["tool"] == "wait" {
+            tokio::select! {
+                _ = stop.cancelled() => return tool_text_result("Action failed: Cancelled by user", true),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+            }
+        }
+        tool_text_result("Done.", false)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_and_cancel_reach_the_call_in_progress() {
+        let (line_tx, lines) = mpsc::unbounded_channel();
+        let (replies, received) = std::sync::mpsc::channel::<Value>();
+        let calls = Calls::default();
+        let shared = calls.clone();
+        let server = tokio::spawn(serve_stdio(lines, replies, calls, move |name, args, stop| {
+            fake_call(shared.clone(), name, args, stop)
+        }));
+        let send = |line: Value| line_tx.send(Ok(line.to_string())).unwrap();
+        let act = |id: u64, tool: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"desktop_act","arguments":{"tool":tool}}});
+        let next = || received.recv_timeout(std::time::Duration::from_secs(5)).expect("reply in time");
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // A stop ends the running call and the one queued behind it.
+        send(act(10, "wait"));
+        send(act(11, "click"));
+        settle();
+        send(json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"desktop_stop","arguments":{}}}));
+        let mut got = [next(), next(), next()];
+        got.sort_by_key(|reply| reply["id"].as_u64());
+        assert!(got[0]["result"]["isError"].as_bool().unwrap(), "{got:?}");
+        assert_eq!(got[1]["result"]["content"][0]["text"], "Stopped before it ran.");
+        assert_eq!(got[2]["result"]["content"][0]["text"], "Stopped.");
+
+        // A cancelled request gets no reply; the next call runs normally.
+        send(act(13, "wait"));
+        settle();
+        send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":13}}));
+        send(act(14, "click"));
+        let reply = next();
+        assert_eq!((reply["id"].as_u64(), reply["result"]["content"][0]["text"].as_str()), (Some(14), Some("Done.")));
+
+        drop(line_tx);
+        server.await.unwrap().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn mcp_http_hardening_rejects_non_loopback_missing_token_rebinding_host_and_foreign_origin() {
+        // 1. Bind validation
+        assert!(validate_http_bind_addr("127.0.0.1:8787", false, false).is_ok());
+        assert!(validate_http_bind_addr("[::1]:8787", false, false).is_ok());
+        assert!(validate_http_bind_addr("0.0.0.0:8787", false, false).is_err());
+        assert!(validate_http_bind_addr("0.0.0.0:8787", true, false).is_err());
+        assert!(validate_http_bind_addr("0.0.0.0:8787", true, true).is_ok());
+
+        // 2. Missing token -> 401
+        let no_tok = parse_http_request_full(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(authorize_http_request(&no_tok, "secret123", false).unwrap_err().0, "401 Unauthorized");
+
+        // 3. DNS-rebinding Host -> 403
+        let rebind = parse_http_request_full(
+            b"POST /mcp HTTP/1.1\r\nHost: evil.example:8787\r\nAuthorization: Bearer secret123\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(authorize_http_request(&rebind, "secret123", false).unwrap_err().0, "403 Forbidden");
+
+        // 4. Foreign Origin -> 403
+        let foreign_origin = parse_http_request_full(
+            b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://attacker.site\r\nAuthorization: Bearer secret123\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(authorize_http_request(&foreign_origin, "secret123", false).unwrap_err().0, "403 Forbidden");
+
+        // 5. Valid loopback Host + Bearer token (+ optional loopback Origin) -> Ok
+        let good = parse_http_request_full(
+            b"POST /mcp HTTP/1.1\r\nHost: localhost:8787\r\nOrigin: http://127.0.0.1:3000\r\nAuthorization: Bearer secret123\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert!(authorize_http_request(&good, "secret123", false).is_ok());
     }
 }

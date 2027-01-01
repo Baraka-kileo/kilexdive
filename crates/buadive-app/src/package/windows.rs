@@ -28,15 +28,35 @@ pub fn updates_dir() -> Result<PathBuf> {
     Ok(installed_path()?.parent().context("Missing installation folder")?.join("Updates"))
 }
 
+/// Retries brief Windows Defender / sharing locks when moving freshly written executables.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..15 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                if !retryable || attempt == 14 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
     fs::create_dir_all(folder).context("Could not create the installation directory")?;
     fs::create_dir_all(shortcut.parent().context("Missing Start menu")?).context("Could not create the Start menu directory")?;
     let temp = target.with_extension(format!("{}.tmp", std::process::id()));
     fs::copy(source, &temp).context("Could not copy the application into the installation directory")?;
-    if let Err(err) = fs::rename(&temp, target) {
+    if let Err(err) = rename_with_retry(&temp, target) {
         let _ = fs::remove_file(&temp);
-        return Err(err).context("Close BUA Dive and try setup again");
+        return Err(err).context("Close Doable and try setup again");
     }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().context("Could not initialize Windows shortcuts")?;
@@ -90,7 +110,7 @@ pub fn report_error(error: &anyhow::Error) {
         MessageBoxW(
             None,
             &HSTRING::from(format!("{error:#}")),
-            windows::core::w!("BUA Dive setup"),
+            windows::core::w!("Doable setup"),
             MB_ICONERROR,
         );
     }

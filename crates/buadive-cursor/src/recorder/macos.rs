@@ -8,5 +8,5 @@ pub(super) fn record(
     _to: &Path,
     _stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
-    bail!("Recording the screen is not available on Mac yet")
+    bail!("Recording the screen is not available on this system yet")
 }

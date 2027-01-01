@@ -12,13 +12,21 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "engine/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "engine/linux.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 
 use platform::Backend;
 pub use platform::enumerate_visible_windows;
 #[cfg(windows)]
-pub use platform::window_info_from_hwnd;
+pub use platform::{foreground_window, window_info_from_hwnd};
 #[cfg(target_os = "macos")]
-pub use platform::{foreground_window, window_at, window_element, window_info, window_pid};
+pub use platform::{
+    foreground_window, is_system_hud_at, is_system_hud_owner, is_verified_system_hud_owner,
+    window_at, window_element, window_hit_at, window_info, window_pid, WindowHit,
+};
 
 #[derive(Debug, Clone)]
 pub struct UiaActionResult {
@@ -31,6 +39,11 @@ enum UiaCommand {
     ReadTextRows {
         element_id: String,
         reply: oneshot::Sender<Result<Vec<String>>>,
+    },
+    ReadPage {
+        hwnd: isize,
+        max_chars: usize,
+        reply: oneshot::Sender<Result<String>>,
     },
     QueryFocused {
         reply: oneshot::Sender<Result<Option<UiNode>>>,
@@ -184,6 +197,9 @@ impl UiaEngine {
                         UiaCommand::ReadTextRows { element_id, reply } => {
                             let _ = reply.send(backend.read_text_rows(&element_id));
                         }
+                        UiaCommand::ReadPage { hwnd, max_chars, reply } => {
+                            let _ = reply.send(backend.read_page(hwnd, max_chars));
+                        }
                         UiaCommand::QueryFocused { reply } => {
                             let _ = reply.send(backend.query_focused());
                         }
@@ -221,11 +237,21 @@ impl UiaEngine {
                         UiaCommand::SnapshotForeground { observe_only, max_nodes, reply } => {
                             // The watcher compares snapshots, so new words must not look like a change.
                             let words = if observe_only { Vec::new() } else { wanted_now.lock().clone() };
-                            let _ = reply.send(backend.snapshot(None, max_nodes, observe_only, &words));
+                            let captured_at = std::time::Instant::now();
+                            let snapshot = backend.snapshot(None, max_nodes, observe_only, &words).map(|mut snapshot| {
+                                snapshot.captured_at = Some(captured_at);
+                                snapshot
+                            });
+                            let _ = reply.send(snapshot);
                         }
                         UiaCommand::SnapshotWindow { hwnd, max_nodes, reply } => {
                             let words = wanted_now.lock().clone();
-                            let _ = reply.send(backend.snapshot(Some(hwnd), max_nodes, false, &words));
+                            let captured_at = std::time::Instant::now();
+                            let snapshot = backend.snapshot(Some(hwnd), max_nodes, false, &words).map(|mut snapshot| {
+                                snapshot.captured_at = Some(captured_at);
+                                snapshot
+                            });
+                            let _ = reply.send(snapshot);
                         }
                         UiaCommand::ListWindows { reply } => {
                             let _ = reply.send(Ok(enumerate_visible_windows()));
@@ -309,6 +335,14 @@ impl UiaEngine {
         self.tx.send(UiaCommand::ReadTextRows { element_id, reply })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "read_text_rows", Duration::from_millis(2500)).await
+    }
+
+    /// The whole text of window `hwnd` (`0` = foreground), including what is scrolled out of view.
+    pub async fn read_page(&self, hwnd: isize, max_chars: usize) -> Result<String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(UiaCommand::ReadPage { hwnd, max_chars, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "read_page", Duration::from_millis(4000)).await
     }
 
     /// Instant O(1) query for the currently keyboard-focused control across Windows.
@@ -437,6 +471,11 @@ impl UiaEngine {
 
     /// Only looks: the ids of the last snapshot stay valid, and those of this one cannot be used.
     pub async fn look_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
+        self.capture_foreground(max_nodes, true).await
+    }
+
+    /// Read-only foreground snapshot for background observation rings (never overwrites live `eN` element bindings).
+    pub async fn observe_foreground(&self, max_nodes: usize) -> Result<UiSnapshot> {
         self.capture_foreground(max_nodes, true).await
     }
 
@@ -735,7 +774,10 @@ impl NodeFilter {
             || matches!(node.role.as_str(), "edit" | "combo" | "doc")
             || (node.role == "btn" && is_primary_action_name(&node.name));
         let is_high_priority = is_compose_or_primary
-            || matches!(node.role.as_str(), "btn" | "link" | "chk" | "rad" | "slider");
+            || matches!(
+                node.role.as_str(),
+                "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "slider"
+            );
 
         // Drop completely unnamed non-focused chrome buttons (e.g. YouTube `btn ""`) unless
         // they carry an automation_id or value!
@@ -1001,12 +1043,45 @@ pub fn is_browser_process(process_name: &str) -> bool {
         return [
             "dia", "google chrome", "google chrome canary", "chromium", "microsoft edge", "arc",
             "brave browser", "firefox", "opera", "vivaldi", "zen", "safari", "orion",
+            "yandex", "Яндекс Браузер",
         ]
         .contains(&p.as_str());
+    }
+    if cfg!(target_os = "linux") {
+        return matches!(p.trim_end_matches(".exe"),
+            "dia" | "chrome" | "google chrome" | "google-chrome" | "google-chrome-stable"
+            | "com.google.chrome" | "chromium" | "chromium-browser" | "org.chromium.chromium"
+            | "msedge" | "microsoft-edge" | "microsoft-edge-stable" | "arc"
+            | "brave" | "brave-browser" | "brave-browser-stable" | "com.brave.browser"
+            | "firefox" | "firefox-bin" | "firefox-esr" | "org.mozilla.firefox"
+            | "opera" | "vivaldi" | "vivaldi-bin" | "vivaldi-stable"
+            | "zen" | "zen-bin" | "zen-browser" | "app.zen_browser.zen");
     }
     ["dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen"]
         .iter()
         .any(|k| p.contains(k))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mac_browser_app_names() {
+    for name in ["Yandex", "Яндекс Браузер", "Google Chrome", "Safari"] {
+        assert!(is_browser_process(name), "{name}");
+    }
+    for name in ["Yandex Disk", "Obsidian"] {
+        assert!(!is_browser_process(name), "{name}");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn desktop_browser_executable_and_app_ids() {
+    for name in ["chromium-browser", "org.chromium.Chromium", "Zen", "app.zen_browser.zen", "google-chrome"] {
+        assert!(is_browser_process(name), "{name}");
+    }
+    for name in ["Obsidian", "Archive Manager", "Chromium WebView", "frozen"] {
+        assert!(!is_browser_process(name), "{name}");
+    }
 }
 
 pub fn score_browser_tab_match(tab_title: &str, queries: &[String]) -> usize {
@@ -1183,4 +1258,19 @@ mod tests {
         assert_eq!(wanted_from("Please open the Budget, budget of ÉMILE's in 2027!"), ["2027", "émile", "budget"]);
         assert!(wanted_from("").is_empty());
     }
+
+    #[test]
+    fn node_filter_preserves_tabs_and_menus_past_general_cap() {
+        let mut input = rows("text", 58);
+        input.push(node("tab", "Popular", 60));
+        input.push(node("menu", "Sort", 61));
+        let (nodes, _) = filtered(input, "");
+        assert!(has(&nodes, "Popular"), "tab 'Popular' must survive past general_cap!");
+        assert!(has(&nodes, "Sort"), "menu item must survive past general_cap!");
+    }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) use platform::SCRIPT;
+#[cfg(target_os = "linux")]
+pub use platform::{desktop_action, foreground_window, manage_window, window_at, window_info};

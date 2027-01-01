@@ -103,16 +103,19 @@ pub(super) fn click_look(shape: usize, effect: usize) -> El {
 }
 
 pub(super) fn say(words: impl Into<String>, size: f32, weight: f32, color: Color) -> El {
-    text(words.into()).font(inter_style(size, weight).lh((size * 1.42).round())).color(color)
+    let words = words.into();
+    let style = style_for_text(&words, size, weight);
+    text(words).font(style.lh((size * 1.42).round())).color(color)
 }
-pub(super) fn h1(words: &str) -> El { say(words, 27., 620., text_primary()) }
-pub(super) fn h2(words: &str) -> El { say(words, 17., 600., text_primary()) }
+pub(super) fn h1(words: &str) -> El { say(i18n::say(words), 27., 620., text_primary()) }
+pub(super) fn h2(words: &str) -> El { say(i18n::say(words), 17., 600., text_primary()) }
 pub(super) fn quiet(words: impl Into<String>) -> El { say(words, 13.5, 430., text_muted()) }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind { Main, Plain, Bare }
 
 pub(super) fn button(kind: Kind, ic: Option<&'static Icon>, words: &str, key: impl Into<String>, act: impl Fn(&mut CompanionState) + 'static) -> El {
+    let words = i18n::say(words);
     let (fill, over, ink) = match kind {
         Kind::Main => (accent(), accent().mix(text_primary(), 0.14), on_accent()),
         Kind::Plain => (bg_elevated(), bg_hover(), text_primary()),
@@ -128,7 +131,7 @@ pub(super) fn button(kind: Kind, ic: Option<&'static Icon>, words: &str, key: im
 pub(super) fn chips<const N: usize>(names: [&str; N], chosen: Option<usize>, key: &str, act: impl Fn(&mut CompanionState, usize) + Clone + 'static) -> El {
     row().flex_wrap().gap(3.).px(3.).py(3.).radius(11.).fill(bg_elevated()).self_start()
         .children(names.into_iter().enumerate().map(|(i, name)| {
-            let (on, act) = (chosen == Some(i), act.clone());
+            let (on, act, name) = (chosen == Some(i), act.clone(), i18n::say(name));
             row().key(format!("{key}-{i}")).h(34.).px(14.).center().radius(8.).role("button").label(name.to_owned())
                 .fill(if on { bg_chosen() } else { Color::TRANSPARENT }).hover(if on { bg_chosen() } else { bg_hover() })
                 .on_press(move |s: &mut CompanionState| act(s, i))
@@ -147,8 +150,8 @@ pub(super) fn group(rows: impl IntoIterator<Item = El>) -> El {
 
 /// A setting with its own choices right below it.
 pub(super) fn setting(title: &str, note: &str, choices: El) -> El {
-    let mut one = col().w_full().py(16.).gap(4.).child(say(title, 14.5, 580., text_primary()));
-    if !note.is_empty() { one = one.child(quiet(note).wrap()); }
+    let mut one = col().w_full().py(16.).gap(4.).child(say(i18n::say(title), 14.5, 580., text_primary()));
+    if !note.is_empty() { one = one.child(quiet(i18n::say(note)).wrap()); }
     one.child(el().h(6.)).child(choices)
 }
 
@@ -156,8 +159,8 @@ pub(super) fn setting(title: &str, note: &str, choices: El) -> El {
 pub(super) fn beside(title: &str, note: &str, right: El) -> El {
     row().w_full().py(15.).gap(18.).items_center()
         .child(col().grow(1.).shrink().min_w(0.).gap(2.)
-            .child(say(title, 14.5, 580., text_primary()))
-            .children((!note.is_empty()).then(|| quiet(note).wrap())))
+            .child(say(i18n::say(title), 14.5, 580., text_primary()))
+            .children((!note.is_empty()).then(|| quiet(i18n::say(note)).wrap())))
         .child(right)
 }
 
@@ -168,7 +171,7 @@ pub(super) fn switch(title: &str, note: &str, on: bool, key: &'static str, act: 
 /// Choices that show what they look like.
 pub(super) fn tiles(key: &str, chosen: usize, high: f32, all: impl IntoIterator<Item = (&'static str, El)>, act: impl Fn(&mut CompanionState, usize) + Clone + 'static) -> El {
     row().w_full().gap(10.).children(all.into_iter().enumerate().map(|(i, (name, look))| {
-        let (on, act) = (i == chosen, act.clone());
+        let (on, act, name) = (i == chosen, act.clone(), i18n::say(name));
         col().key(format!("{key}-{i}")).grow(1.).flex_basis(0.).min_w(0.).max_w(190.).gap(8.).px(7.).pt(7.).pb(10.).items_center().radius(13.)
             .role("button").label(name)
             .fill(if on { accent().alpha(0.12) } else { bg_elevated().alpha(0.55) })
