@@ -130,16 +130,20 @@ impl NoteInk {
     pub(crate) const WIDEST: f32 = WIDTH;
 
     pub(crate) fn new(text: &str, width: f32, limit: usize, scale: f32, done: &[usize]) -> Option<Self> {
-        let mut lines = compose(text, width.min(WIDTH), limit, false);
+        // A box is wider than the dot that usually stands there.
+        const ASIDE: f32 = 6.;
+        let mut lines = compose(text, width.min(WIDTH) - ASIDE, limit, false);
         let height = lines.last().map(|l| l.top + l.tall)?;
         let mut items: Vec<(f32, f32)> = Vec::new();
         let mut inside = false;
         for line in &mut lines {
+            if line.row && let Some(value) = line.words.last_mut() { value.x += ASIDE; }
             let begins = matches!(line.mark, Some(Mark::Dot | Mark::Number(_)));
             inside = begins || inside && line.mark.is_none() && line.words.first().is_some_and(|w| w.x >= INDENT);
             if begins { items.push((line.top, line.top + line.tall)); }
             if !inside { continue }
             line.mark = None;
+            line.words.iter_mut().for_each(|w| w.x += ASIDE);
             if let Some(item) = items.last_mut() { item.1 = line.top + line.tall; }
             if done.contains(&(items.len() - 1)) { line.words.iter_mut().for_each(|w| w.soft = true); }
         }
@@ -1429,6 +1433,27 @@ fn layout_in(text: &str, width: f32, limit: usize, size: f32, soft: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_and_pin_can_be_read() {
+        for light in [false, true] {
+            let picture = draw_saver(2., light).unwrap();
+            assert_eq!((picture.width(), picture.height()), (224, 60));
+            if let Ok(dir) = std::env::var("BUADIVE_PREVIEW_DIR") {
+                picture.save_png(std::path::Path::new(&dir).join(format!("slips-saver-{}.png", if light { "light" } else { "dark" }))).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticked_line_of_a_note_is_quiet_and_only_list_lines_have_boxes() {
+        let note = NoteInk::new("**Get the permit**\n- Fill in the form\n- Pay the fee", 250., 12, 1., &[1]).unwrap();
+        assert_eq!(note.items.len(), 2);
+        let soft = |text: &str| note.ink.lines.iter().flat_map(|l| &l.words).any(|w| w.soft && w.text.contains(text));
+        assert!(soft("fee") && !soft("form") && !soft("permit"));
+        assert!(note.ink.lines.iter().all(|l| l.right() <= 250.));
+        assert!(NoteInk::new("Mango: $4.20\nOrange: $3.50", 250., 12, 1., &[]).unwrap().items.is_empty());
+    }
 
     fn wrap(text: &str, width: f32) -> Vec<Line> {
         layout(text, width, MAX_LINES)
