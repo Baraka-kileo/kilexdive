@@ -41,7 +41,8 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
         assert!(!output.status.success());
         assert!(
             trace.contains("Model unavailable"),
-            "expected a failed preflight"
+            "expected a failed preflight, got {trace}\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(
             trace.contains(expected),

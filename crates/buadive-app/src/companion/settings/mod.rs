@@ -99,7 +99,7 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
     let layout = s.cfg_snapshot.settings_layout.min(2);
     let wanted = s.p.settings_find.text.trim().to_lowercase();
     let find = TextInput::new(&s.p.settings_find).width(None).height(40.).placeholder("Search settings").on_edit(|s: &mut CompanionState| &mut s.p.settings_find)
-        .build(k).label("Search settings");
+        .label("Search settings").build(k);
     let at = s.settings_page.min(ABOUT);
     let links: Vec<El> = SECTIONS.iter().enumerate().map(|(i, &(name, ic))| {
         let on = at == i && wanted.is_empty();
@@ -390,7 +390,7 @@ fn call_keys(s: &CompanionState, k: &Kit) -> Vec<El> {
     let mut all = vec![beside("Keys to call it", &note, row().gap(12.).items_center().children((!s.recording_hotkey).then(|| keys(&s.cfg_snapshot.hotkeys.toggle_notch))).child(change))];
     if cfg!(target_os = "macos") {
         let typed = TextInput::new(&s.hotkey_edit).width(None).height(40.).on_edit(|s: &mut CompanionState| &mut s.hotkey_edit)
-            .on_submit(|s: &mut CompanionState, _| s.apply_typed_hotkey()).build(k).label("Write your keys");
+            .on_submit(|s: &mut CompanionState, _| s.apply_typed_hotkey()).label("Write your keys").build(k);
         all.push(setting("Or write them", "Like Cmd+Shift+K.", row().w_full().gap(9.).items_center().child(el().grow(1.).shrink().min_w(0.).child(typed)).child(button(Kind::Plain, None, "Use these", "keys-typed", |s| s.apply_typed_hotkey()))));
     }
     if cfg!(any(windows, target_os = "macos")) {
@@ -635,9 +635,9 @@ fn ai_box(s: &CompanionState, k: &Kit) -> El {
             .child(el().size(18., 18.).radius(9.).border(if on { 5.5 } else { 1.5 }, if on { accent() } else { text_dim() }))
             .child(say(m.name.clone(), 14., if on { 580. } else { 460. }, text_primary()).truncate().shrink().min_w(0.))
     }));
-    let exact = TextInput::new(&s.model_edit).width(None).height(40.).on_edit(|s: &mut CompanionState| &mut s.model_edit)
+    let exact = TextInput::new(&s.model_edit).label("Exact model name").width(None).height(40.).on_edit(|s: &mut CompanionState| &mut s.model_edit)
         .on_change(|s: &mut CompanionState, _| s.reset_byok_test())
-        .on_blur(|s: &mut CompanionState, _| { s.commit_config(true); s.prewarm_selected_provider(); }).build(k).label("Exact model name");
+        .on_blur(|s: &mut CompanionState, _| { s.commit_config(true); s.prewarm_selected_provider(); }).build(k);
     let right = col().grow(1.).shrink().min_w(0.).px(16.).py(14.).gap(10.).radius(14.).fill(bg_void())
         .child(row().w_full().gap(10.).items_center().child(say(known_as(&c.provider), 16., 620., text_primary()).grow(1.))
             .child(button(Kind::Plain, Some(&I_AGAIN), if s.discovering_providers { "Looking…" } else { "New models" }, "ai-look", |s| if !s.discovering_providers { s.trigger_provider_discovery(true) }).h(34.)))
@@ -770,9 +770,9 @@ fn quick_helper(s: &CompanionState, k: &Kit) -> El {
     }));
     let key = match brain {
         QuickBrain::Google => Some(TextInput::new(&s.quick_google_edit).secure().width(None).placeholder("Your Google AI Studio key")
-            .on_edit(|s: &mut CompanionState| &mut s.quick_google_edit).on_blur(|s: &mut CompanionState, _| s.commit_config(true)).build(k).label("Google key")),
+            .on_edit(|s: &mut CompanionState| &mut s.quick_google_edit).on_blur(|s: &mut CompanionState, _| s.commit_config(true)).label("Google key").build(k)),
         QuickBrain::Jev => Some(TextInput::new(&s.quick_jev_edit).secure().width(None).placeholder("Your TypeSafe key")
-            .on_edit(|s: &mut CompanionState| &mut s.quick_jev_edit).on_blur(|s: &mut CompanionState, _| s.commit_config(true)).build(k).label("Jev key")),
+            .on_edit(|s: &mut CompanionState| &mut s.quick_jev_edit).on_blur(|s: &mut CompanionState, _| s.commit_config(true)).label("Jev key").build(k)),
         _ => None,
     };
     inside = inside.children(key);
@@ -858,7 +858,7 @@ fn privacy(s: &CompanionState, k: &Kit) -> El {
         s.p.private = TextEdit::new("");
     };
     let name = TextInput::new(&s.p.private).width(None).height(40.).placeholder("Name of an app or website").on_edit(|s: &mut CompanionState| &mut s.p.private)
-        .on_submit(move |s: &mut CompanionState, _| add(s)).build(k).label("Name of an app or website");
+        .on_submit(move |s: &mut CompanionState, _| add(s)).label("Name of an app or website").build(k);
     let sure = s.p.sure.as_deref() == Some("everything");
     let forget = button(if sure { Kind::Main } else { Kind::Plain }, None, if sure { "Yes, forget it all" } else { "Forget everything" }, "forget", |s| {
         if s.p.sure.take().as_deref() == Some("everything") {

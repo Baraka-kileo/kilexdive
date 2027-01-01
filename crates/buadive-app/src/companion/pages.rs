@@ -412,7 +412,7 @@ pub(super) fn notes_page(s: &CompanionState, k: &Kit) -> El {
         s.p.notes = kept::list();
     };
     let new = row().w_full().gap(9.).items_center().child(el().grow(1.).shrink().min_w(0.).child(TextInput::new(&s.p.note_new).width(None).height(42.).placeholder("Write a note")
-        .on_edit(|s: &mut CompanionState| &mut s.p.note_new).on_submit(move |s: &mut CompanionState, _| keep(s)).build(k).label("Write a note"))).child(button(Kind::Main, None, "Keep", "note-keep", keep));
+        .on_edit(|s: &mut CompanionState| &mut s.p.note_new).on_submit(move |s: &mut CompanionState, _| keep(s)).label("Write a note").build(k))).child(button(Kind::Main, None, "Keep", "note-keep", keep));
     if s.p.notes.is_empty() {
         return sheet("page-notes", 800., col().child(title("Notes", ABOUT, el())).child(new)
             .child(col().w_full().py(60.).items_center().gap(14.).child(scene(Scene::Notes, 250., 20.))
@@ -429,7 +429,7 @@ pub(super) fn notes_page(s: &CompanionState, k: &Kit) -> El {
         sides[side].0 += 4 + n.text.lines().map(|l| 1 + l.chars().count() / 38).sum::<usize>();
         sides[side].1.push(note_card(s, n));
     }
-    let find = TextInput::new(&s.p.note_find).width(None).height(40.).placeholder("Search").on_edit(|s: &mut CompanionState| &mut s.p.note_find).build(k).label("Search notes");
+    let find = TextInput::new(&s.p.note_find).width(None).height(40.).placeholder("Search").on_edit(|s: &mut CompanionState| &mut s.p.note_find).label("Search notes").build(k);
     let mut page = col().w_full().gap(16.).child(title("Notes", ABOUT, el())).child(new).children((s.p.notes.len() > 4).then_some(find));
     if found.is_empty() { page = page.child(quiet("Nothing found. Try another word.")); }
     sheet("page-notes", 900., page.child(row().w_full().gap(14.).items_start()
@@ -525,7 +525,7 @@ fn new_shortcut(s: &CompanionState, k: &Kit) -> El {
         })));
     if chosen.is_none() { return card; }
     let name = TextInput::new(&s.p.name).width(None).height(42.).placeholder("A short name, like “morning pages”")
-        .on_edit(|s: &mut CompanionState| &mut s.p.name).on_submit(|s: &mut CompanionState, _| s.save_shortcut()).build(k).label("Name");
+        .on_edit(|s: &mut CompanionState| &mut s.p.name).on_submit(|s: &mut CompanionState, _| s.save_shortcut()).label("Name").build(k);
     card = card.child(col().w_full().gap(7.).child(say("What will you say?", 13.5, 580., text_primary())).child(name));
     let mut when = col().w_full().gap(9.).child(say("When should it start?", 13.5, 580., text_primary()))
         .child(chips(["When I say it", "Every day", "Workdays", "One day a week"], Some(s.p.when), "when", |s, i| s.p.when = i));

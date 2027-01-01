@@ -17,6 +17,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "speak/macos.rs"]
 mod platform;
+#[cfg(not(any(windows, target_os = "macos")))]
+#[path = "speak/none.rs"]
+mod platform;
 
 mod flow;
 mod line;

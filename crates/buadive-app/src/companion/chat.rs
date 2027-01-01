@@ -168,7 +168,7 @@ fn words_field(s: &CompanionState, k: &Kit, hint: &str, high: f32) -> El {
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())
         .on_submit(|s: &mut CompanionState, _| s.submit_goal())
-        .build(k).label("Tell it what to do")
+        .label("Tell it what to do").build(k)
 }
 
 fn talk_button(s: &CompanionState) -> El {
@@ -287,7 +287,7 @@ fn speed_list(s: &CompanionState, card: El) -> El {
 
 fn model_list(s: &CompanionState, k: &Kit, card: El) -> El {
     let wanted = s.p.model_find.text.trim().to_lowercase();
-    let find = TextInput::new(&s.p.model_find).width(None).height(44.).plain().placeholder("Find a model").on_edit(|s: &mut CompanionState| &mut s.p.model_find).build(k).label("Find a model");
+    let find = TextInput::new(&s.p.model_find).label("Find a model").width(None).height(44.).plain().placeholder("Find a model").on_edit(|s: &mut CompanionState| &mut s.p.model_find).build(k);
     let mut list = col().key("pick-models").w_full().px(6.).py(6.).shrink().min_h(0.).max_h(290.).scroll(ScrollSpec::default());
     let mut ais = s.ready_ais();
     ais.sort_by_key(|kind| *kind != s.cfg_snapshot.provider);
@@ -459,7 +459,7 @@ pub(super) fn past(s: &CompanionState, k: &Kit) -> El {
         return sheet("page-search", 760., col().child(title("Search", "", all)).child(quiet("Your tasks will be here, so you can look back or do them again.")));
     }
     let wanted = s.p.find.text.trim().to_lowercase();
-    let find = TextInput::new(&s.p.find).width(None).height(44.).placeholder("Search your tasks and answers").on_edit(|s: &mut CompanionState| &mut s.p.find).build(k).label("Search your tasks");
+    let find = TextInput::new(&s.p.find).width(None).height(44.).placeholder("Search your tasks and answers").on_edit(|s: &mut CompanionState| &mut s.p.find).label("Search your tasks").build(k);
     let (mut list, mut last) = (col().w_full().gap(1.), String::new());
     for t in s.p.tasks.iter().filter(|t| match s.p.show { 1 => t.ok == Some(true), 2 => t.ok != Some(true), _ => true })
         .filter(|t| wanted.is_empty() || t.goal.to_lowercase().contains(&wanted) || t.answer.to_lowercase().contains(&wanted)) {

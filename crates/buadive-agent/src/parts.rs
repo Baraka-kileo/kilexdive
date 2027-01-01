@@ -257,6 +257,8 @@ pub(crate) enum Next {
     /// The usual report to the AI is enough.
     Report,
     Note(String),
+    /// This part is set aside. Go on with the others.
+    Leave(String),
     /// No part is left that could still be done.
     End,
 }
@@ -277,7 +279,7 @@ impl Tries {
         }
         if self.warned.contains(&part) {
             if let Some(note) = task.go_on_without(&part, why, false) {
-                return Next::Note(note);
+                return Next::Leave(note);
             }
             task.give_up(i, why, false);
             return Next::End;
@@ -450,7 +452,7 @@ mod tests {
         assert_eq!(fail(&mut task), Next::Report);
         assert!(matches!(fail(&mut task), Next::Note(n) if n.contains("another way")));
         assert_eq!(fail(&mut task), Next::Report);
-        assert!(matches!(fail(&mut task), Next::Note(n) if n.contains("Go on with: 3. Put it in the calendar, 4. Tell Ana.")));
+        assert!(matches!(fail(&mut task), Next::Leave(n) if n.contains("Go on with: 3. Put it in the calendar, 4. Tell Ana.")));
         assert_eq!(task.open_items().len(), 2);
         assert!(task.facts_block().contains("[COULD NOT, leave it]: 2. Find a hotel"));
         task.apply_checklist(None, &[3, 4]);

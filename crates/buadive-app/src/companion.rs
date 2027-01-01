@@ -2707,6 +2707,9 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
         Err(_) => (w_pt, h_pt, scale),
     };
     let mut rt = preview_runtime(state, (w_pt, h_pt), scale);
+    // The example in Look moves, also on a computer that has movement turned off.
+    rt.set_system_reduced_motion(false);
+    rt.set_live_visible(true);
     rt.frame(0.0);
     rt.frame(0.1);
     // The moving example in Look shows its click and its answer a little later.
@@ -3550,7 +3553,8 @@ mod tests {
         let id = fallback_models(&other)[0].id.clone();
         rt.update(|s, _| s.choose_model(&other, &id));
         assert_eq!((&rt.state.cfg_snapshot.provider, &rt.state.cfg_snapshot.model), (&other, &id));
-        rt.key(Key::Escape.into());
+        // The test window has no key handler of its own.
+        rt.update(|s, tx| assert!(handle_key_capture(s, &Key::Escape.into(), tx)));
         rt.frame(0.8);
         assert!(rt.state.p.picker.is_none());
     }

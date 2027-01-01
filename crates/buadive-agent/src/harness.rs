@@ -2269,6 +2269,7 @@ impl AgentHarness {
                 let has_more = if queued.is_some() { !chain.is_empty() } else { prefix.is_some() };
                 // A command that is complete in itself does not wait for the AI to be reachable.
                 let mut without_ai = queued.is_some() || prefix.is_none();
+                let said_before = input.text.clone();
                 let playback = || {
                     let (tool, args) = crate::local::playback(&input.text, last_snap.as_ref()?)?;
                     Some(crate::local::LocalLaunch { tool, args, has_trailing_clause: false })
@@ -2803,7 +2804,11 @@ impl AgentHarness {
                             }
                             // Motion has already happened. Wait for the rest of this utterance
                             // locally rather than asking the planner to perform it again.
-                            let wait_for_end = verified_scroll;
+                            // All that was asked is done, also when the page was already at its end and nothing moved.
+                            // The AI could only try the same again, and that takes seconds.
+                            let complete = |now: &str| without_ai && !has_more && now == said_before
+                                && !args["require_panel"].as_bool().unwrap_or(false);
+                            let wait_for_end = verified_scroll || tool == "scroll" && complete(&input.text);
                             let timeout = Duration::from_millis(1600);
                             #[cfg(target_os = "linux")]
                             let (wait_for_end, timeout) = if early_navigation {
@@ -2832,7 +2837,7 @@ impl AgentHarness {
                                 }
                             }
                             #[cfg(not(target_os = "linux"))]
-                            let mut redirected = if verified_scroll {
+                            let mut redirected = (local_steered_in_flight || !complete(&input.text)) && if verified_scroll {
                                 !crate::local::is_scroll_command(&input.text)
                             } else { has_trailing || local_steered_in_flight || tool == "scroll" };
                             #[cfg(target_os = "linux")]
@@ -2861,7 +2866,7 @@ impl AgentHarness {
                                     && !local_steered_in_flight && !redirected
                                     && crate::local::early_launch(&input, Some(&self.executor.apps))
                                         .is_some_and(|a| !a.has_trailing_clause && a.tool == tool && a.args == args);
-                                redirected |= if verified_scroll {
+                                redirected |= (local_steered_in_flight || !complete(&input.text)) && if verified_scroll {
                                     !jev_route && !crate::local::is_scroll_command(&input.text)
                                 } else {
                                     (has_trailing && !confirmed_launch) || local_steered_in_flight || tool == "scroll"
@@ -5208,6 +5213,14 @@ impl AgentHarness {
             if let Some(note) = repeated_route {
                 last_action_report = streamed_batch_reports.join("\n");
                 if routes.should_abort() {
+                    // Another part may still work.
+                    if let Some(note) = task_record.go_on_without("", "I kept trying the same there", false) {
+                        routes = Default::default();
+                        progress = Progress::default();
+                        recovery_note = note;
+                        task_record.reopen(&ticked);
+                        continue 'planning;
+                    }
                     final_success = false;
                     final_summary = crate::parts::closing(GOES_IN_CIRCLES, &task_record);
                     self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
@@ -5866,6 +5879,8 @@ impl AgentHarness {
                             match tries.failed(&mut task_record, &what_failed(&step), &why, &step.args.to_string()) {
                                 Next::Report => {}
                                 Next::Note(note) => recovery_note = note,
+                                // The next part starts with all its tries.
+                                Next::Leave(note) => { recovery_note = note; progress = Progress::default(); }
                                 Next::End => {
                                     final_summary = crate::parts::closing("", &task_record);
                                     break;
@@ -7312,6 +7327,12 @@ impl AgentHarness {
                                 }
                                 if let Some(note) = route_note {
                                     if routes.should_abort() {
+                                        if let Some(note) = task_record.go_on_without("", "I kept trying the same there", false) {
+                                            routes = Default::default();
+                                            progress = Progress::default();
+                                            recovery_note = note;
+                                            break;
+                                        }
                                         aborted = true;
                                         final_success = false;
                                         final_summary = crate::parts::closing(GOES_IN_CIRCLES, &task_record);
@@ -7401,6 +7422,7 @@ impl AgentHarness {
                                 match tries.failed(&mut task_record, &what_failed(&planned), &format!("{err:#}"), &planned.args.to_string()) {
                                     Next::Report => {}
                                     Next::Note(note) => recovery_note = note,
+                                    Next::Leave(note) => { recovery_note = note; progress = Progress::default(); }
                                     Next::End => {
                                         final_summary = crate::parts::closing("", &task_record);
                                         aborted = true;
