@@ -45,7 +45,7 @@ impl CompanionState {
         if let Some(rule) = found { self.edit_rule(Some(&rule)); }
     }
 
-    fn edit_rule(&mut self, rule: Option<&Rule>) {
+    pub(super) fn edit_rule(&mut self, rule: Option<&Rule>) {
         let empty = Rule::default();
         let r = rule.unwrap_or(&empty);
         self.mem.open = Some(r.id.clone());
