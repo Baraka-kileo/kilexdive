@@ -8,8 +8,7 @@
 //! - Speculative first-press candidate scoring & risk prefetch while the planner streams.
 
 use buadive_providers::{is_consequential_label, is_consequential_step, PlannedStep};
-use buadive_uia::{Rect, UiLayer, UiNode, UiSnapshot};
-use std::collections::HashSet;
+use buadive_uia::{UiLayer, UiSnapshot};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepExpectation {

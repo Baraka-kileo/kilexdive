@@ -2353,12 +2353,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
                 }
             });
-            let vision_mig = ready_handle.clone();
-            ready_deps.runtime.spawn(async move {
-                if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
-                    vision_mig.update(|_, _| {});
-                }
-            });
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
             let auth_handle = ready_handle.clone();
             let auth_deps = Arc::clone(&ready_deps);
