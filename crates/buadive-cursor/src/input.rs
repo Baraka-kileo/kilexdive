@@ -226,6 +226,7 @@ struct SyntheticPointerGuard;
 impl SyntheticPointerGuard {
     fn enter() -> Self {
         SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
+        crate::slips::let_clicks_through();
         Self
     }
 }

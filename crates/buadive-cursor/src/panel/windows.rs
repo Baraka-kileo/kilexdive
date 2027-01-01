@@ -3,17 +3,19 @@ use anyhow::{anyhow, Result};
 use std::cell::Cell;
 use tiny_skia::Pixmap;
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
     MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageExtraInfo,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, SetWindowLongPtrW, GWL_EXSTYLE,
     GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW, PeekMessageW, SetCursor, IDC_HAND, MA_NOACTIVATE, WINDOW_EX_STYLE,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR,
     RegisterClassW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -149,6 +151,15 @@ impl Panel {
         self.present(x, y, pixmap, opacity);
     }
 
+    /// Lets every click through to what is below, or takes them again.
+    pub fn set_through(&self, through: bool) {
+        unsafe {
+            let old = GetWindowLongPtrW(self.0, GWL_EXSTYLE);
+            let bit = WS_EX_TRANSPARENT.0 as isize;
+            let _ = SetWindowLongPtrW(self.0, GWL_EXSTYLE, if through { old | bit } else { old & !bit });
+        }
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(
@@ -188,6 +199,64 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         let r = info.rcMonitor;
         (r.left, r.top, r.right, r.bottom)
     })
+}
+
+/// The part of that monitor without the taskbar.
+pub(crate) fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
+        let r = info.rcWork;
+        (r.left, r.top, r.right, r.bottom)
+    })
+}
+
+/// The name of the window the user works in, without the name of its program. Empty if there is none.
+pub(crate) fn front_title() -> String {
+    let mut name = [0u16; 300];
+    let count = unsafe { GetWindowTextW(GetForegroundWindow(), &mut name) };
+    let name = String::from_utf16_lossy(&name[..count.max(0) as usize]);
+    name.rsplit_once(" - ").map_or(name.as_str(), |(page, _)| page).trim().to_owned()
+}
+
+/// Whether a window is a message of Windows at the bottom right of this work area.
+fn is_toast(r: RECT, work: (i32, i32, i32, i32)) -> bool {
+    let (wide, tall) = (r.right - r.left, r.bottom - r.top);
+    // The calendar and the list of messages are higher, and cover the notes only while they are open.
+    wide > 60 && tall > 30 && tall < (work.3 - work.1) * 6 / 10 && wide < (work.2 - work.0) / 2
+        && (work.2 - r.right).abs() < 48 && r.bottom > work.3 - 90 && r.bottom <= work.3 + 30
+}
+
+/// The top of a message that Windows shows at the bottom right, in any language.
+pub(crate) fn toast_top(work: (i32, i32, i32, i32)) -> Option<i32> {
+    struct Look { work: (i32, i32, i32, i32), top: Option<i32> }
+    unsafe extern "system" fn each(hwnd: HWND, to: LPARAM) -> BOOL {
+        let look = unsafe { &mut *(to.0 as *mut Look) };
+        unsafe {
+            let mut class = [0u16; 64];
+            let count = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            if !IsWindowVisible(hwnd).as_bool() || String::from_utf16_lossy(&class[..count]) != "Windows.UI.Core.CoreWindow" { return true.into(); }
+            let mut hidden = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut hidden as *mut u32 as *mut core::ffi::c_void, 4);
+            let mut r = RECT::default();
+            if hidden == 0 && GetWindowRect(hwnd, &mut r).is_ok() && is_toast(r, look.work) {
+                look.top = Some(look.top.map_or(r.top, |top| top.min(r.top)));
+            }
+        }
+        true.into()
+    }
+    let mut look = Look { work, top: None };
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut look as *mut Look as isize)) };
+    look.top
+}
+
+#[test]
+fn only_a_message_of_windows_moves_the_notes() {
+    let work = (0, 0, 1920, 1032);
+    let at = |left, top, right, bottom| RECT { left, top, right, bottom };
+    assert!(is_toast(at(1536, 880, 1904, 1016), work));
+    assert!(!is_toast(at(1536, 12, 1904, 1020), work), "the list of messages");
+    assert!(!is_toast(at(0, 0, 1920, 1032), work) && !is_toast(at(600, 400, 1300, 1020), work));
 }
 
 /// Pixels per unit of size at a point, from the user's screen scaling.

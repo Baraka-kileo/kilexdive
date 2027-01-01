@@ -10,6 +10,8 @@ pub enum Later {
     /// Start the first one.
     Next,
     Clear,
+    /// About the notes the user keeps, which have a place of their own.
+    Kept(crate::kept::Ask),
 }
 
 const LEADS: &[&str] = &["hey", "ok", "okay", "oh", "so", "and", "also", "please", "wait", "uh", "um", "yes", "by the way"];
@@ -17,8 +19,7 @@ const LEADS: &[&str] = &["hey", "ok", "okay", "oh", "so", "and", "also", "please
 /// the AI keeps in its own memory.
 const OPENERS: &[&str] = &[
     "remember this", "remember to", "remember we need to", "remember we have to", "remember we should",
-    "dont forget to", "do not forget to", "dont let me forget to", "note this", "note this down", "make a note to",
-    "take a note", "take note", "add to my list", "add this to my list", "for later", "save this for later",
+    "dont forget to", "do not forget to", "dont let me forget to", "add to my list", "add this to my list", "for later", "save this for later",
 ];
 const SHOW: &[&str] = &[
     "what did i ask you to remember", "what did i tell you to remember", "what do you have for later",
@@ -28,8 +29,10 @@ const NEXT: &[&str] = &["do the next one", "do the next thing on my list", "star
 const CLEAR: &[&str] = &["clear my list", "empty my list", "forget my list"];
 
 /// Lowercase words without punctuation, and where each starts and ends in the text.
-fn words(raw: &str) -> Vec<(String, usize, usize)> {
-    let mut out: Vec<(String, usize, usize)> = Vec::new();
+pub(crate) type Said = (String, usize, usize);
+
+pub(crate) fn words(raw: &str) -> Vec<Said> {
+    let mut out: Vec<Said> = Vec::new();
     let mut start = None;
     for (i, c) in raw.char_indices().chain([(raw.len(), ' ')]) {
         if c.is_alphanumeric() || (matches!(c, '\'' | '’') && start.is_some()) {
@@ -42,7 +45,7 @@ fn words(raw: &str) -> Vec<(String, usize, usize)> {
 }
 
 /// The words after any "okay, please".
-fn after_leads(all: &[(String, usize, usize)]) -> usize {
+pub(crate) fn after_leads(all: &[Said]) -> usize {
     let mut at = 0;
     while let Some(lead) = LEADS.iter().find(|l| starts(&all[at..], l)) {
         at += lead.split(' ').count();
@@ -50,13 +53,14 @@ fn after_leads(all: &[(String, usize, usize)]) -> usize {
     at
 }
 
-fn starts(words: &[(String, usize, usize)], phrase: &str) -> bool {
+fn starts(words: &[Said], phrase: &str) -> bool {
     let count = phrase.split(' ').count();
     words.len() >= count && phrase.split(' ').zip(words).all(|(p, w)| p == w.0)
 }
 
 /// What a finished sentence asks for, or `None` if it is not about the list.
 pub fn parse(raw: &str) -> Option<Later> {
+    if let Some(ask) = crate::kept::parse(raw) { return Some(Later::Kept(ask)); }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
     let whole = said.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
@@ -73,6 +77,7 @@ pub fn parse(raw: &str) -> Option<Later> {
 
 /// Whether unfinished speech could still become one of these. Until that is settled it starts nothing.
 pub fn may_become(raw: &str) -> bool {
+    if crate::kept::may_become(raw) { return true; }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
     if said.is_empty() {
@@ -139,6 +144,8 @@ pub fn carry_out(what: Later) -> (String, Option<String>) {
     let _guard = LOCK.lock();
     let path = file();
     match what {
+        // These are carried out where they are shown.
+        Later::Kept(_) => (String::new(), None),
         Later::Add(item) => match add_to(&path, &item) {
             Ok(()) => (format!("Noted for later: {item}"), None),
             Err(e) => (format!("I could not note that: {e}"), None),
@@ -179,11 +186,11 @@ mod tests {
             ("Hey, remember this: the Save button is too small.", "the Save button is too small"),
             ("Okay, don't forget to call the Library", "call the Library"),
             ("Remember to fix the header, then the footer", "fix the header, then the footer"),
-            ("note this down, blue is nicer", "blue is nicer"),
         ] {
             assert_eq!(parse(said), Some(Later::Add(kept.into())), "{said}");
             assert!(may_become(said));
         }
+        assert_eq!(parse("note this down, blue is nicer"), Some(Later::Kept(crate::kept::Ask::Add("blue is nicer".into()))));
         assert_eq!(parse("What's on my list?"), Some(Later::Show));
         assert_eq!(parse("Okay, do the next one please"), Some(Later::Next));
         assert_eq!(parse("Clear my list."), Some(Later::Clear));

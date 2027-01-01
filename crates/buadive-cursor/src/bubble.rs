@@ -286,6 +286,7 @@ impl Scene {
         let screen = monitor_at(point.0, point.1).unwrap_or(main);
         let unit = unit_at(point.0, point.1);
         let mut taken = crate::notes::areas();
+        taken.extend(crate::slips::areas());
         taken.extend(crate::caption::area());
         // The notch, which is left out of captures.
         let (centre, half) = ((screen.0 + screen.2) / 2, (208. * unit) as i32);

@@ -16,6 +16,7 @@ macro_rules! line_icon {
 line_icon!(I_HOME, "home", r#"<path d="M3.5 10.5 12 3.5l8.5 7V20a.8.8 0 0 1-.8.8H14.5v-6.3h-5v6.3H4.3a.8.8 0 0 1-.8-.8z"/>"#);
 line_icon!(I_CLOCK, "clock", r#"<circle cx="12" cy="12" r="8.7"/><path d="M12 7.2V12l3.2 2"/>"#);
 line_icon!(I_BOLT, "bolt", r#"<path d="M13 2.8 4.5 13.7H11l-1 7.5 8.5-10.9H12z"/>"#);
+line_icon!(I_NOTE, "note", r#"<path d="M5.500 4h13A1.500 1.500 0 0 1 20 5.500V14l-6 6H5.500A1.500 1.500 0 0 1 4 18.500v-13A1.500 1.500 0 0 1 5.500 4zM20 14h-4.500a1.500 1.500 0 0 0-1.500 1.500V20M8 9h8M8 13h3.500"/>"#);
 line_icon!(I_BOOK, "book", r#"<path d="M12 6.5C10 4.8 7 4.3 3.3 4.5v14c3.7-.2 6.7.3 8.7 2 2-1.7 5-2.2 8.7-2v-14C17 4.3 14 4.8 12 6.5zM12 6.5v14"/>"#);
 line_icon!(I_GEAR, "gear", r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>"#);
 line_icon!(I_MIC, "mic", r#"<rect x="9" y="2.8" width="6" height="11.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.2"/>"#);

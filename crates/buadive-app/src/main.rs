@@ -582,6 +582,11 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     });
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
+    let notes_window = Arc::clone(&open_companion);
+    buadive_cursor::slips::start(move || {
+        companion::OPEN_NOTES.store(true, std::sync::atomic::Ordering::SeqCst);
+        notes_window.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
 
     let deps = Arc::new(companion::AppDeps {
         harness,

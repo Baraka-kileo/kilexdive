@@ -148,6 +148,7 @@ impl PointerTarget {
     }
 
     fn at_with_shell(expected: isize, x: i32, y: i32, allow_shell: bool) -> Result<Self> {
+        crate::slips::let_clicks_through();
         unsafe {
             let hwnd = WindowFromPoint(POINT { x, y });
             if hwnd.0.is_null() {

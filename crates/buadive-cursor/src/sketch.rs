@@ -242,6 +242,7 @@ fn taken(shown: &[Shown], own: usize) -> Vec<Edges> {
     taken.extend(crate::caption::area());
     taken.extend(crate::bubble::bubble_area());
     taken.extend(crate::notes::areas());
+    taken.extend(crate::slips::areas());
     taken
 }
 

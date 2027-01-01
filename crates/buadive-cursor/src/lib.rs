@@ -61,6 +61,7 @@ pub use lens::{
 pub use notes::{clear_notes, marks_follow_voice, show_guide, show_notes, Guiding, Note, Touch, MAX_NOTES, MAX_NOTE_WORDS, MAX_OVER};
 pub use overlay::{pointer_position, show_pointer_sample, CursorAnimator, CursorState, Shape};
 mod recycle;
+pub mod slips;
 mod sources;
 pub use sources::set_sources;
 pub use recycle::{find_binned, put_back, recycle_files, Binned};

@@ -2189,20 +2189,24 @@ impl ToolExecutor {
                 let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 summary = format!("Saved memory \"{}\"", short_label(key, 20));
                 output = self.memory.save(kind, key, content)?;
+                if kind == "note" {
+                    // The user sees it in the drop beside the notch.
+                    let text = if key.is_empty() || content.starts_with(key) { content.to_owned() } else { format!("{key}\n{content}") };
+                    if let Err(e) = buadive_cursor::slips::keep(&text, "", None, "Kept") { tracing::warn!("{e}"); }
+                }
             }
 
             "memory_search" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
                 let hits = self.memory.search(query, limit)?;
+                let kept = buadive_core::kept::find(query).into_iter().take(limit).map(|n| format!("[the user's note] {}", n.text));
+                let hits: Vec<String> = kept.chain(hits.into_iter().map(|h| format!("[{}] {}\n{}", h.file, h.heading, h.snippet))).collect();
                 summary = format!("Memory search ({} hits)", hits.len());
                 if hits.is_empty() {
                     output = format!("No markdown memory entries matched '{}'.", query);
                 } else {
                     output = hits
-                        .into_iter()
-                        .map(|h| format!("[{}] {}\n{}", h.file, h.heading, h.snippet))
-                        .collect::<Vec<_>>()
                         .join("\n---\n");
                 }
             }

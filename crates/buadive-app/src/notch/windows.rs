@@ -486,6 +486,7 @@ fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
         let _ = ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
     }
     if hide {
+        buadive_cursor::slips::notch_at(None);
         buadive_cursor::record_layer_gone(hwnd.0 as isize);
     }
     true
@@ -577,6 +578,7 @@ pub(super) fn present(hwnd: Window, frame: &Pixmap, scale: f32) {
     let top = top + (compact::GAP * scale).round() as i32;
     present_layered(hwnd, x, top, frame);
     buadive_cursor::record_layer(hwnd.0 as isize, x, top, frame);
+    buadive_cursor::slips::notch_at(Some(((x, top, x + frame.width() as i32, top + frame.height() as i32), scale)));
 }
 
 fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap) {

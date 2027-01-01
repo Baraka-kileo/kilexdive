@@ -23,7 +23,10 @@ pub fn spawn(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             };
-            let (words, job) = buadive_core::later::carry_out(request);
+            let (words, job) = match request {
+                buadive_core::Later::Kept(ask) => (buadive_cursor::slips::carry_out(ask), None),
+                other => buadive_core::later::carry_out(other),
+            };
             if !words.is_empty() {
                 buadive_cursor::show_answer(&words, buadive_cursor::Near::Mouse);
             }

@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - run: New-Item -ItemType Directory -Force pictures
-      - run: cargo test --locked -p buadive-cursor
+      - run: cargo test --locked -p buadive-core -p buadive-cursor
         env:
           BUADIVE_PREVIEW_DIR: ${{ github.workspace }}\pictures
       - uses: actions/upload-artifact@v4
@@ -101,7 +101,7 @@ jobs:
         continue-on-error: true
         run: |
           New-Item -ItemType Directory -Force pictures
-          foreach ($tab in "home", "home-light", "listening", "running", "finished", "activity", "activity-light", "shortcuts", "new-shortcut", "learn", "look", "look-light", "voice", "ai", "control", "privacy", "start", "find-setting", "add-account", "welcome", "setup-ai", "setup-voice", "setup-download", "setup-careful", "setup-ready", "setup-ready-light") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
+          foreach ($tab in "home", "home-light", "listening", "running", "finished", "activity", "activity-light", "notes", "notes-light", "shortcuts", "new-shortcut", "learn", "look", "look-light", "voice", "ai", "control", "privacy", "start", "find-setting", "add-account", "welcome", "setup-ai", "setup-voice", "setup-download", "setup-careful", "setup-ready", "setup-ready-light") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
       - uses: actions/upload-artifact@v4
         with:
           name: buadive-to-try

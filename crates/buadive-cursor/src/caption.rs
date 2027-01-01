@@ -104,6 +104,58 @@ pub fn show_again() -> bool {
     true
 }
 
+/// The answer that was shown last.
+pub(crate) fn last_answer() -> Option<String> {
+    LAST.lock().clone()
+}
+
+pub(crate) fn has_picture(text: &str) -> bool {
+    picture::any(text)
+}
+
+/// The words without the pictures.
+pub(crate) fn note_words(text: &str) -> String {
+    if has_picture(text) { picture::outside(text).0 } else { text.to_owned() }
+}
+
+/// The words of a note, in dark ink. They look like an answer, but the lines of a list leave room for a box.
+pub(crate) struct NoteInk {
+    ink: Ink,
+    pub(crate) height: f32,
+    /// Top and bottom of each line that can be ticked off.
+    pub(crate) items: Vec<(f32, f32)>,
+}
+
+impl NoteInk {
+    pub(crate) const WIDEST: f32 = WIDTH;
+
+    pub(crate) fn new(text: &str, width: f32, limit: usize, scale: f32, done: &[usize]) -> Option<Self> {
+        let mut lines = compose(text, width.min(WIDTH), limit, false);
+        let height = lines.last().map(|l| l.top + l.tall)?;
+        let mut items: Vec<(f32, f32)> = Vec::new();
+        let mut inside = false;
+        for line in &mut lines {
+            let begins = matches!(line.mark, Some(Mark::Dot | Mark::Number(_)));
+            inside = begins || inside && line.mark.is_none() && line.words.first().is_some_and(|w| w.x >= INDENT);
+            if begins { items.push((line.top, line.top + line.tall)); }
+            if !inside { continue }
+            line.mark = None;
+            if let Some(item) = items.last_mut() { item.1 = line.top + line.tall; }
+            if done.contains(&(items.len() - 1)) { line.words.iter_mut().for_each(|w| w.soft = true); }
+        }
+        let mut ink = Ink::new(scale)?;
+        ink.on(true);
+        ink.set(lines);
+        ink.start_all(0.);
+        Some(Self { ink, height, items })
+    }
+
+    /// Everything at once, with the first line at `x`, `y` in pixels.
+    pub(crate) fn draw(&mut self, to: &mut Pixmap, x: f32, y: f32) {
+        self.ink.draw(to, x, y, f32::MAX, 1e6);
+    }
+}
+
 static WAITS: AtomicBool = AtomicBool::new(false);
 /// The longest an answer waits for somebody who is not there.
 const AWAY: Duration = Duration::from_secs(600);
@@ -656,6 +708,8 @@ struct Shown {
     /// Nobody was there yet since it came.
     waits: bool,
     work: Work,
+    /// The pointer is on one of its buttons, so a press is for that.
+    on_button: bool,
 }
 
 /// Notices that the user went on with something else, without looking at what they press.
@@ -719,7 +773,7 @@ impl Shown {
             glass: Glass::behind((x, y, x + size.0, y + size.1)), looked: now, changed: false, body: None,
             open: if stay.is_some() { height } else { LINE + PAD.1 * 2. }, landing: None, drawn: -1,
             read: Duration::ZERO, rested: Duration::ZERO, home: ((left + right) / 2, top + (24. * unit) as i32),
-            waits: stay.is_some() && WAITS.swap(false, Ordering::Relaxed), work: Work::default(),
+            waits: stay.is_some() && WAITS.swap(false, Ordering::Relaxed), work: Work::default(), on_button: false,
         })
     }
 
@@ -759,7 +813,7 @@ impl Shown {
             // Whoever works on after having had time to read it is done with it.
             let front = crate::input::foreground_window_rect().map(|w| w.0);
             let works = self.work.begun(now, idle, crate::input::cursor_pos(), front, crate::hands::holds_command());
-            if last && (down || works) && !inside && !aloud && self.read * 3 >= stay && !crate::input::is_synthetic_pointer_active() {
+            if last && (down || works) && !inside && !self.on_button && !aloud && self.read * 3 >= stay && !crate::input::is_synthetic_pointer_active() {
                 self.go();
                 return;
             }
@@ -769,7 +823,7 @@ impl Shown {
                 self.end = Some(now + time_left(left, passed, resting, aloud));
             }
         }
-        if self.since.elapsed().as_secs_f32() > ENTER && self.aside.wants(inside, down, self.covering, now) {
+        if self.since.elapsed().as_secs_f32() > ENTER && self.aside.wants(inside && !self.on_button, down, self.covering, now) {
             let ((x, y), covering) = place(active_monitor(), (r - l, b - t), self.unit, Some((l, t, r, b)));
             (self.x, self.y, self.covering, self.came) = (x, y, covering, now);
             self.looked = now - LOOK;
@@ -806,6 +860,14 @@ impl Shown {
 
     fn landed(&self) -> f32 {
         self.landing.map_or(0., |at| at.elapsed().as_secs_f32() / LANDS)
+    }
+
+    /// Whether the pointer is on it or close to it, and so on its buttons.
+    fn is_near(&self) -> bool {
+        let (l, t, r, b) = self.rect();
+        let far = (CLOSE_BY * self.unit) as i32;
+        let low = far + (8. * self.unit) as i32;
+        crate::input::cursor_pos().is_some_and(|(x, y)| x >= l - far && x < r + far && y >= t - far && y < b + low)
     }
 
     /// The middle of the clock on the screen.
@@ -986,6 +1048,7 @@ fn place(screen: Bounds, (w, h): (i32, i32), unit: f32, not: Option<Bounds>) -> 
         return fallback;
     };
     let mut busy = crate::notes::areas();
+    busy.extend(crate::slips::areas());
     // The notch is left out of the picture, so its place looks empty.
     let (centre, half) = ((left + right) / 2, (208. * unit) as i32);
     busy.push((centre - half, top, centre + half, top + (crate::placement::NOTCH as f32 * unit) as i32));
@@ -1036,6 +1099,7 @@ fn continues(old: &[Line], new: &[Line]) -> bool {
 fn run(rx: mpsc::Receiver<Message>) {
     let Ok(panel) = Panel::new("BUADiveAnswerClass", TITLE) else { return };
     let mut cross = Cross::default();
+    let mut saver = Saver::default();
     let mut shown: Option<Shown> = None;
     let mut visible = false;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
@@ -1086,9 +1150,18 @@ fn run(rx: mpsc::Receiver<Message>) {
             }
         }
         if let Some(s) = &mut shown {
+            s.on_button = crate::input::cursor_pos().is_some_and(|(x, y)| [cross.at, saver.at].into_iter().flatten().any(|(l, t, r, b)| x >= l && x < r && y >= t && y < b));
             s.tick(rest.is_empty());
         }
-        let closed = cross.tick(shown.as_ref().filter(|s| !s.going));
+        let click = take_click();
+        let closed = cross.tick(shown.as_ref().filter(|s| !s.going), click);
+        let saved = saver.tick(shown.as_ref().filter(|s| !s.going), click);
+        if let (Some(pin), Some(s), Some(text)) = (saved, &mut shown, last_answer()) {
+            match crate::slips::keep_answer(&text, pin.then(|| s.rect())) {
+                Ok(()) => { rest.clear(); s.go(); }
+                Err(e) => show_caption(&e, reading_time(&e)),
+            }
+        }
         if closed {
             CLOSED.store(true, Ordering::Relaxed);
             crate::bubble::changed();
@@ -1110,6 +1183,7 @@ fn run(rx: mpsc::Receiver<Message>) {
             if visible {
                 panel.set_visible(false);
                 visible = false;
+                buadive_core::kept::answer_is_shown(false);
                 *AREA.lock() = None;
                 crate::sources::forget();
             }
@@ -1122,6 +1196,7 @@ fn run(rx: mpsc::Receiver<Message>) {
             panel.raise();
             panel.set_visible(true);
             visible = true;
+            buadive_core::kept::answer_is_shown(true);
         }
         if s.stay.is_some() && crate::sources::any() {
             crate::sources::hover(&s.items());
@@ -1140,19 +1215,13 @@ struct Cross {
 
 impl Cross {
     /// Shows it while the pointer is close to the words. True once it was pressed.
-    fn tick(&mut self, answer: Option<&Shown>) -> bool {
-        let place = answer.and_then(|s| {
-            let (l, t, r, b) = s.rect();
-            let (x, y) = crate::input::cursor_pos()?;
-            let far = (CLOSE_BY * s.unit) as i32;
-            if x < l - far || x >= r + far || y < t - far || y >= b + far {
-                return None;
-            }
+    fn tick(&mut self, answer: Option<&Shown>, click: Option<((i32, i32), (i32, i32))>) -> bool {
+        let place = answer.filter(|s| s.is_near()).map(|s| {
             let half = ((CROSS + 1.) * s.unit) as i32;
             let (x, y) = s.clock();
-            Some(((x - half, y - half, x + half, y + half), s))
+            ((x - half, y - half, x + half, y + half), s)
         });
-        let pressed = take_click().is_some_and(|(down, up)| self.at.is_some_and(|(l, t, r, b)| {
+        let pressed = click.is_some_and(|(down, up)| self.at.is_some_and(|(l, t, r, b)| {
             [down, up].iter().all(|(x, y)| *x >= l && *x < r && *y >= t && *y < b)
         }));
         let Some((at, s)) = place.filter(|_| !pressed) else {
@@ -1172,6 +1241,69 @@ impl Cross {
             self.at = Some(at);
         }
         false
+    }
+}
+
+/// "Keep" and "Pin" at the lower edge of an answer, while the pointer is near it.
+#[derive(Default)]
+struct Saver {
+    panel: Option<Panel>,
+    at: Option<Bounds>,
+    light: bool,
+}
+
+/// How wide "Keep" and "Pin" are, how high, and how far below the card they reach.
+const SAVER: (f32, f32, f32, f32) = (62., 50., 30., 18.);
+
+fn draw_saver(scale: f32, light: bool) -> Option<Pixmap> {
+    let (keep, pin, tall, _) = SAVER;
+    let mut pixmap = Pixmap::new(((keep + pin) * scale).ceil() as u32, (tall * scale).ceil() as u32)?;
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    let (back, sign) = if light { (232, 40) } else { (72, 255) };
+    paint.set_color(Color::from_rgba8(back, back, back, 255));
+    let body = crate::annotate::rounded_rect(0., 0., (keep + pin) * scale, tall * scale, tall * 0.5 * scale)?;
+    pixmap.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+    paint.set_color(Color::from_rgba8(sign, sign, sign, 60));
+    let line = crate::annotate::rounded_rect((keep - 0.5) * scale, 8. * scale, scale, (tall - 16.) * scale, 0.)?;
+    pixmap.fill_path(&line, &paint, FillRule::Winding, Transform::identity(), None);
+    let font = inter(true)?;
+    for (words, middle) in [("Keep", keep * 0.5 + 2.), ("Pin", keep + pin * 0.5 - 2.)] {
+        let wide = measure_text(words, 14.5, Some(font));
+        draw_text_at(&mut pixmap, font, words, 14.5 * scale, (middle - wide * 0.5) * scale, ((tall * 0.5 + 5.2) * scale).round() as i32, (sign, sign, sign), 1.);
+    }
+    Some(pixmap)
+}
+
+impl Saver {
+    /// `Some(true)` once "Pin" was pressed, `Some(false)` for "Keep".
+    fn tick(&mut self, answer: Option<&Shown>, click: Option<((i32, i32), (i32, i32))>) -> Option<bool> {
+        // macOS panels cannot be clicked yet.
+        let place = answer.filter(|s| cfg!(windows) && s.end.is_some() && s.is_near()).map(|s| {
+            let (_, _, r, b) = s.rect();
+            let far = |v: f32| (v * s.unit) as i32;
+            let (right, low) = (r - far(14.), b + far(SAVER.3));
+            (right - far(SAVER.0 + SAVER.1), low - far(SAVER.2), right, low)
+        });
+        let pressed = click.zip(self.at).and_then(|((down, up), (l, t, r, b))| {
+            let middle = l + ((r - l) as f32 * SAVER.0 / (SAVER.0 + SAVER.1)) as i32;
+            let half = |(x, y): (i32, i32)| (x >= l && x < r && y >= t && y < b).then_some(x >= middle);
+            half(down).filter(|pin| half(up) == Some(*pin))
+        });
+        let Some((at, s)) = place.zip(answer).filter(|_| pressed.is_none()) else {
+            if self.at.take().is_some() && let Some(panel) = &self.panel { panel.set_visible(false); }
+            return pressed;
+        };
+        if self.panel.is_none() {
+            self.panel = Panel::clickable("BUADiveAnswerKeepClass", "BUA Dive Keep").ok();
+        }
+        if (self.at, self.light) != (Some(at), s.is_light()) && let Some(panel) = &self.panel && let Some(picture) = draw_saver(s.ink.scale, s.is_light()) {
+            self.light = s.is_light();
+            panel.present_scaled(at.0, at.1, &picture, s.ink.scale / s.grow, 1.);
+            panel.raise();
+            panel.set_visible(true);
+            self.at = Some(at);
+        }
+        None
     }
 }
 

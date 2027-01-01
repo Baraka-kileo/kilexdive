@@ -79,10 +79,14 @@ fn link() -> Color {
     if is_dark() { accent().mix(Color::srgb(0xFFFFFF), 0.25) } else { Color::srgb_u8(r, g, b) }
 }
 
+/// The window should open on the page with all notes.
+pub static OPEN_NOTES: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Home,
     Activity,
+    Notes,
     Shortcuts,
     Learn,
     Settings,
@@ -1068,6 +1072,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         None => row().w_full().fill(bg_void()).child(pages::menu(s)).child(col().grow(1.).shrink().min_w(0.).h_full().child(match s.tab {
             ActiveTab::Home => pages::home(s, &k),
             ActiveTab::Activity => pages::activity_page(s, &k),
+            ActiveTab::Notes => pages::notes_page(s, &k),
             ActiveTab::Shortcuts => pages::shortcuts_page(s, &k),
             ActiveTab::Learn => pages::learn(s),
             ActiveTab::Settings => settings::page(s, &k),
@@ -1707,6 +1712,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_running = false;
                 let mut beat = 0u32;
                 let mut voice_state = None;
+                let mut notes_seen = None;
                 let mut notch_hidden = pulse_deps.config.read().hide_notch;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1725,6 +1731,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         | pulse_deps.instance.open_requested();
 
                     if open_req { pulse_handle.open(); }
+                    if OPEN_NOTES.swap(false, Ordering::SeqCst) { pulse_handle.update(|s, _| s.tab = ActiveTab::Notes); }
+                    let notes = buadive_core::kept::version();
+                    if notes_seen.replace(notes) != Some(notes) {
+                        pulse_handle.update(|s, _| s.p.notes = buadive_core::kept::list());
+                    }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.voice.ui_state();
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
@@ -1781,6 +1792,15 @@ impl CompanionState {
         let screen = screen.strip_suffix("-light").map_or(screen, |name| { self.cfg_snapshot.theme = "light".into(); name });
         match screen {
             "activity" => self.tab = ActiveTab::Activity,
+            "notes" => {
+                self.tab = ActiveTab::Notes;
+                let note = |n: u8, hours: i64, text: &str, from: &str| buadive_core::kept::Note {
+                    id: format!("note-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), text: text.into(), from: from.into(), color: n, done: vec![],
+                    remind: (n == 1).then(|| chrono::Utc::now() + chrono::Duration::hours(30)), over: false,
+                };
+                self.p.notes = vec![note(1, 0, "Call Sam about the fridge", ""), note(2, 1, "Get the permit\n- Fill in the form\n- Take it to the town office\n- Pay the fee", "How to get a permit"),
+                    note(4, 3, "The fruit market closes at 21:00.", "Fruit market"), note(0, 26, "Mango: $4.20\nOrange: $3.50\nPineapple: $3.80", "What people pay for fresh juice"), note(3, 50, "Blue is nicer than green for the cups", "")];
+            }
             "shortcuts" => { self.tab = ActiveTab::Shortcuts; self.p.shortcut_open = Some("Weekly report".into()); }
             "new-shortcut" => { self.begin_shortcut(Some("example-1".into())); self.p.when = 3; }
             "learn" => self.tab = ActiveTab::Learn,

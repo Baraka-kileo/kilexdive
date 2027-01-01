@@ -154,6 +154,8 @@ impl Panel {
 
     pub fn raise(&self) {}
 
+    pub fn set_through(&self, _through: bool) {}
+
     pub fn set_visible(&self, visible: bool) {
         self.with(move |panel| if visible { panel.orderFrontRegardless() } else { panel.orderOut(None) });
     }
@@ -181,6 +183,19 @@ impl Drop for Panel {
 }
 
 pub(crate) use crate::screenshot::display_at as monitor_at;
+
+pub(crate) fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    monitor_at(x, y)
+}
+
+/// Not known here.
+pub(crate) fn front_title() -> String {
+    String::new()
+}
+
+pub(crate) fn toast_top(_work: (i32, i32, i32, i32)) -> Option<i32> {
+    None
+}
 
 /// macOS sizes are in points already.
 pub(crate) fn unit_at(_x: i32, _y: i32) -> f32 {

@@ -2,6 +2,7 @@
 use super::parts::*;
 use super::*;
 use buadive_core::activity::{self, Task};
+use buadive_core::kept::{self, Note};
 use buadive_core::shortcuts::{self, Plan, Shortcut, EVERY_DAY, WORKDAYS};
 use chrono::{DateTime, Local, Utc};
 
@@ -9,6 +10,8 @@ use chrono::{DateTime, Local, Utc};
 pub(super) struct Pages {
     pub tasks: Vec<Task>,
     pub shortcuts: Vec<Shortcut>,
+    pub notes: Vec<Note>,
+    pub note_find: TextEdit,
     /// The task that runs, or the one that ran last.
     pub now: Option<Task>,
     /// Home shows that task until "Done" is pressed.
@@ -39,7 +42,7 @@ pub(super) struct Pages {
 impl Pages {
     pub fn new(tasks: Vec<Task>, shortcuts: Vec<Shortcut>) -> Self {
         Self {
-            tasks, shortcuts, now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
+            tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, blink: false, show: 0,
         }
@@ -216,6 +219,7 @@ pub(super) fn menu(s: &CompanionState) -> El {
         .child(row().px(9.).pt(4.).pb(18.).gap(11.).items_center().child(face(32., mood(s))).child(say(NAME, 19., 650., text_primary())))
         .child(item("Home", &I_HOME, Tone::Pink, ActiveTab::Home))
         .child(item("Activity", &I_CLOCK, Tone::Blue, ActiveTab::Activity))
+        .child(item("Notes", &I_NOTE, Tone::Violet, ActiveTab::Notes))
         .child(item("Shortcuts", &I_BOLT, Tone::Amber, ActiveTab::Shortcuts))
         .child(item("Learn", &I_BOOK, Tone::Green, ActiveTab::Learn))
         .child(item("Settings", &I_GEAR, Tone::Grey, ActiveTab::Settings))
@@ -424,6 +428,57 @@ pub(super) fn activity_page(s: &CompanionState, k: &Kit) -> El {
         .child(title("Activity", "Everything it did, and how it did it.", el()))
         .child(row().w_full().grow(1.).shrink().min_h(0.).gap(26.).items_stretch().child(left)
             .child(col().key(format!("open-{}", open.map_or("", |t| t.id.as_str()))).grow(1.).shrink().min_w(0.).min_h(0.).pb(30.).scroll(ScrollSpec::default()).children(right)))
+}
+
+/// One note on its paper, with what can be done with it below.
+fn note_card(s: &CompanionState, n: &Note) -> El {
+    let rgb = |(r, g, b): (u8, u8, u8)| Color::srgb_u8(r, g, b);
+    let ink = rgb(buadive_cursor::slips::PAPER_INK);
+    let when = kept::day_and_time(n.at.with_timezone(&Local), Local::now());
+    let foot = match n.remind {
+        Some(at) => format!("Reminds you: {}", kept::day_and_time(at.with_timezone(&Local), Local::now())),
+        None if n.over => format!("Reminder done. {when}"),
+        None if n.from.is_empty() => when,
+        None => format!("{}. {when}", n.from),
+    };
+    let (show, copy) = (n.id.clone(), n.text.clone());
+    col().key(format!("kept-{}", n.id)).w_full().radius(17.).fill(bg_surface()).border(1., border_subtle())
+        .child(col().w_full().px(18.).pt(15.).pb(13.).gap(8.).radius(17.).fill(rgb(buadive_cursor::slips::paper_color(n.color)))
+            .child(say(plain(&n.text), 15., 520., ink).wrap())
+            .child(say(foot, 13., 450., ink.alpha(0.74)).wrap()))
+        .child(row().flex_wrap().px(8.).py(7.).gap(4.)
+            .child(button(Kind::Bare, None, "Put on screen", format!("pin-{}", n.id), move |_| buadive_cursor::slips::put_in_view(&show)))
+            .child(button(Kind::Bare, None, "Copy", format!("copy-{}", n.id), move |s| s.copy_text(&copy, "the note")))
+            .child(delete(s, n.id.clone(), |s, id| {
+                if let Err(e) = kept::remove(id) { tracing::warn!("A note could not be deleted: {e}"); }
+                s.p.notes = kept::list();
+                buadive_cursor::slips::refresh();
+            })))
+}
+
+pub(super) fn notes_page(s: &CompanionState, k: &Kit) -> El {
+    const ABOUT: &str = "Everything you kept. It stays on this computer.";
+    if s.p.notes.is_empty() {
+        return sheet("page-notes", 800., col().child(title("Notes", ABOUT, el()))
+            .child(col().w_full().py(60.).items_center().gap(14.).child(scene(Scene::Notes, 250., 20.))
+                .child(quiet("Say \u{201c}Note: call Sam\u{201d}, or press Keep on an answer."))
+                .child(quiet("To be reminded, say \u{201c}Remind me Friday at 9 to call Sam\u{201d}."))));
+    }
+    let wanted = s.p.note_find.text.trim().to_lowercase();
+    let close = if wanted.is_empty() { Vec::new() } else { kept::find(&wanted) };
+    let found: Vec<&Note> = s.p.notes.iter().filter(|n| wanted.is_empty() || n.text.to_lowercase().contains(&wanted) || n.from.to_lowercase().contains(&wanted) || close.iter().any(|c| c.id == n.id)).collect();
+    // Each note goes to the column that is shorter.
+    let mut sides = [(0, Vec::new()), (0, Vec::new())];
+    for n in &found {
+        let side = usize::from(sides[1].0 < sides[0].0);
+        sides[side].0 += 4 + n.text.lines().map(|l| 1 + l.chars().count() / 38).sum::<usize>();
+        sides[side].1.push(note_card(s, n));
+    }
+    let find = TextInput::new(&s.p.note_find).width(None).height(40.).placeholder("Search").on_edit(|s: &mut CompanionState| &mut s.p.note_find).build(k).label("Search notes");
+    let mut page = col().w_full().gap(16.).child(title("Notes", ABOUT, el())).child(find);
+    if found.is_empty() { page = page.child(quiet("Nothing found. Try another word.")); }
+    sheet("page-notes", 900., page.child(row().w_full().gap(14.).items_start()
+        .children(sides.into_iter().map(|(_, cards)| col().grow(1.).flex_basis(0.).min_w(0.).gap(14.).children(cards)))))
 }
 
 /// Every event of a run, for people who want to look inside.
