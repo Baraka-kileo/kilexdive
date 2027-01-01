@@ -1011,7 +1011,7 @@ fn source_of(line: &str) -> (&str, Option<&str>) {
 
 /// An answer that is still arriving, without the start of a source at its end.
 pub(crate) fn draft(text: &str) -> String {
-    let (whole, _) = split_sources(text);
+    let (whole, _) = split_sources(&buadive_core::answer::arriving(text));
     match whole.rfind('[') {
         Some(open) if !whole[open..].contains(']') && whole[open + 1..].chars().next().is_none_or(|c| c == 'e' || c == '"') =>
             whole[..open].trim_end().to_owned(),

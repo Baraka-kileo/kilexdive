@@ -115,8 +115,24 @@ fn what_is_said_becomes_a_rule_a_fact_or_a_command() {
         "remember I have to call Sam", "if the page is slow, wait", "when I click it it always crashes"] {
         assert_eq!(parse(other), None, "{other}");
     }
+    assert_eq!(as_rule("Whenever I tell you to play a song play it from Spotify"), three("I tell you to play a song", "Play it from Spotify", ""));
+    assert_eq!(as_rule("when I ask you to write a letter, keep it short"), three("I ask you to write a letter", "Keep it short", ""));
     for part in ["remember that when", "from now", "always use", "when I say go", "whenever I ask"] { assert!(may_become(part), "{part}"); }
     for part in ["open you", "when", "never mind", "what is", "play a song"] { assert!(!may_become(part), "{part}"); }
+}
+
+#[test]
+fn a_rule_that_is_said_in_two_parts_is_one_rule() {
+    use crate::later::{may_become, parse, Later};
+    for half in ["Whenever I tell you to play a song...", "remember that when I write an email", "from now on, when I ask for a table"] { assert!(is_half(half), "{half}"); }
+    for whole in ["Whenever I tell you to play a song, use Spotify", "when I ask you what do you do?", "when I click send", "play a song", "if it rains"] { assert!(!is_half(whole), "{whole}"); }
+    assert_eq!(parse("Whenever I tell you to play a song..."), Some(Later::Half));
+    assert!(may_become("play it"), "nothing starts before the second half is complete");
+    match parse("play it from Spotify") {
+        Some(Later::Mine(Ask::Rule(r))) => assert_eq!((r.when.as_str(), r.then.as_str()), ("I tell you to play a song", "Play it from Spotify")),
+        other => panic!("{other:?}"),
+    }
+    assert!(!may_become("play it") && parse("play it from Spotify").is_none(), "only the next sentence");
 }
 
 #[test]

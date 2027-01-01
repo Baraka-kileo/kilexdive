@@ -52,6 +52,11 @@ pub(super) struct Pages {
     /// The small pictures of the steps in view, and the one that is shown large.
     pub shots: std::collections::HashMap<String, rune::Pixels>,
     pub large: Option<String>,
+    /// The sharp picture of that step.
+    pub large_shot: Option<(String, rune::Pixels)>,
+    /// Pictures for the cards in answers, and for which ones they were asked.
+    pub cards: std::collections::HashMap<String, super::replies::CardPicture>,
+    pub cards_asked: std::collections::HashSet<String>,
     /// How many pictures of steps are kept, and their size.
     pub step_shots: (usize, u64),
     pub call_me: TextEdit,
@@ -64,7 +69,7 @@ impl Pages {
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, show: 0,
             picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
-            shots: Default::default(), large: None, step_shots: (0, 0), call_me: TextEdit::new(""),
+            shots: Default::default(), large: None, large_shot: None, cards: Default::default(), cards_asked: Default::default(), step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }
 }
@@ -151,7 +156,7 @@ impl CompanionState {
         if new { self.p.picture = None; if self.tab == ActiveTab::Home { self.p.folded = false; self.p.folds.clear(); } }
         self.p.now = now;
         self.p.watching |= running || new;
-        if self.tab == ActiveTab::Home { self.load_shots(None); }
+        if self.tab == ActiveTab::Home { self.load_shots(None); if !running { self.load_cards(None); } }
         // Previews and tests have no profile to keep anything in.
         if !running && self.deps.is_some() {
             for run in &self.runs { activity::keep(run); }
@@ -282,37 +287,6 @@ fn steps(t: &Task, running: Option<&str>) -> El {
         all = all.child(one(t.steps.len(), dot, now.to_owned(), text_muted(), Vec::new()));
     }
     all
-}
-
-/// An answer of the AI, easy to read. Rows of a table stand under each other.
-pub(super) fn answer_of(words: &str) -> El {
-    let mut all = col().w_full().gap(10.);
-    let (mut plain_part, mut table): (Vec<&str>, Vec<Vec<&str>>) = (Vec::new(), Vec::new());
-    let flush = |all: El, part: &mut Vec<&str>, table: &mut Vec<Vec<&str>>| {
-        let words = plain(&std::mem::take(part).join("\n"));
-        let rows = std::mem::take(table);
-        let wide = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let last = rows.len().saturating_sub(1);
-        all.children((!words.trim().is_empty()).then(|| say(words, 15.5, 440., text_primary()).wrap()))
-            .children((wide > 0).then(|| col().w_full().children(rows.into_iter().enumerate().map(|(n, cells)| {
-                row().w_full().gap(14.).py(10.).border_sides([0., 0., if n == last { 0. } else { 1. }, 0.], border_subtle()).children((0..wide).map(|i| {
-                    let cell = plain(cells.get(i).copied().unwrap_or(""));
-                    el().grow(1.).flex_basis(0.).min_w(0.).child(say(cell, 14.5, if n == 0 { 560. } else { 440. }, if n == 0 { text_muted() } else { text_primary() }).wrap())
-                }))
-            }))))
-    };
-    for line in words.trim().lines() {
-        let row = line.trim();
-        if row.len() > 2 && row.starts_with('|') && row.ends_with('|') {
-            if !plain_part.is_empty() { all = flush(all, &mut plain_part, &mut table); }
-            // The line of dashes below the heads says nothing.
-            if !row.chars().all(|c| "|-: ".contains(c)) { table.push(row.trim_matches('|').split('|').map(str::trim).collect()); }
-        } else {
-            if !table.is_empty() { all = flush(all, &mut plain_part, &mut table); }
-            plain_part.push(line);
-        }
-    }
-    flush(all, &mut plain_part, &mut table)
 }
 
 pub(super) fn shortcuts_has(s: &CompanionState, name: &str) -> bool {
@@ -503,7 +477,7 @@ fn shortcut_steps(s: &CompanionState, x: &Shortcut) -> El {
     let about = if x.steps.is_empty() { "The AI does this one from start to end." }
         else if x.needs_ai() { "The AI does the marked part. The rest repeats by itself." }
         else { "No AI needed, so it is fast and uses none of your plan. If something on the screen has changed, the AI finds the new way and it is saved here." };
-    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), how: Vec::new(), done: Vec::new() };
+    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), done: Vec::new() };
     col().key(format!("steps-{}", x.name)).w_full().px(22.).py(18.).gap(10.).mb(22.).radius(20.).fill(bg_surface()).border(1., border_subtle())
         .child(row().w_full().items_center().child(quiet(if x.took_ms > 0 { format!("Took {} the last time", took(x.took_ms)) } else { "Its steps".to_owned() }).grow(1.))
             .child(delete(s, x.name.clone(), |s, name| {

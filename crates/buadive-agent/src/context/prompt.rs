@@ -136,7 +136,25 @@ const CANVASES: &[&str] = &["excalidraw", "figma", "paint", "blender", "canvas",
 const TEACH: (&[&str], &str) = (&["teach", "lesson", "show me how", "how do i", "how to ", "help me learn", "want to learn", "fundish", "nionyeshe jinsi", "ajar"], r#"[GUIDE: TEACH]
 In an app or site you do it together: one note step, "mode":"lesson", items {"at":"Insert","say":"Click Insert","why":"Charts and pictures live here."}. One item = one click. To enter a number or text add "type":"80", and the app waits for all of it. say = the one thing to do now, under 8 words. why = one short sentence, spoken. Mark only things in the current list, by id. What opens later comes in the next lesson, which you send once these are done. If the app is not open, only open it first. In a spreadsheet use px for cells: one item to click it, and the same px again to type. A subject such as maths: explain in done, one idea at a time, and end with one small question.
 "#);
-const EXTRA: [&(&[&str], &str); 2] = [&SHOW, &TEACH];
+/// Cards for what was found on the web, and what could be done next.
+const FOUND: (&[&str], &str) = (&["find", "show me", "search", "look for", "link", "download", "picture", "image", "photo", "best", "cheap", "buy", "recommend", "suggest", "compare", "top ", "where can i",
+    "tafuta", "nionyeshe", "picha", "bei ", "nunua", "pakua", "linganisha", "cari", "gambar", "harga", "buscar", "muestra", "cherche", "montre", "zeig", "suche"], r#"[GUIDE: FOUND ON THE WEB]
+To show things you found, the done text may hold cards. The app draws them with a picture of each:
+**The best cheap one is Lamp A**
+~~~cards
+Lamp A | $18, light | https://shop.example/lamp-a
+~~~
+~~~links instead when they want an address, such as a download: the maker's own site first. At most 6. Only addresses you saw in results or on a page, never a guess: leave out what you do not know. Two or more points to compare: a table "| | A | B |". One plain fact, or their own files and messages: words only.
+If a next step would really help, the last line is: Next: Save them as a table | Show cheaper ones
+At most two, under 7 words, as the user would say it. Never paying, sending or deleting.
+"#);
+const EXTRA: [&(&[&str], &str); 3] = [&SHOW, &TEACH, &FOUND];
+
+/// Whether the answer may hold cards, which need addresses.
+pub(crate) fn wants_cards(said: &str) -> bool {
+    let said = said.to_lowercase();
+    FOUND.0.iter().any(|w| said.contains(w))
+}
 
 /// The guides that fit what was said or the window in front, each at most once per conversation. `written`:
 /// answers are shown on the screen, where they can hold a picture.
@@ -364,6 +382,9 @@ mod job_rules_tests {
         assert!(!guides("draw me a graph", "", false, &mut Vec::new()).contains("SHOW IT"), "answers are not on the screen");
         let lesson = guides("teach me how to add a chart in excel", "Book1 - Excel", true, &mut Vec::new());
         assert!(lesson.contains("GUIDE: TEACH") && !lesson.contains("SHOW IT"));
+        let found = guides("find 3 desk lamps and show me the pictures", "", true, &mut Vec::new());
+        assert!(found.contains("~~~cards") && !found.contains("GUIDE: TEACH") && FOUND.1.chars().count() < 1000);
+        assert!(!wants_cards("turn on dark mode"));
         assert!(SHOW.1.chars().count() + TEACH.1.chars().count() < 2100, "short, because every word costs tokens");
     }
 

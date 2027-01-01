@@ -14,6 +14,8 @@ pub enum Later {
     Kept(crate::kept::Ask),
     /// About what is remembered for every job.
     Mine(crate::mine::Ask),
+    /// The first half of a rule. The user is asked for the rest.
+    Half,
     /// "Undo", "yes" or "no" for the memory. It was taken in already.
     Heard,
 }
@@ -65,6 +67,11 @@ fn starts(words: &[Said], phrase: &str) -> bool {
 /// What a finished sentence asks for, or `None` if it is not about the list.
 pub fn parse(raw: &str) -> Option<Later> {
     if crate::mine::hear(raw) { return Some(Later::Heard); }
+    if let Some(ask) = crate::mine::other_half(raw) { return Some(Later::Mine(ask)); }
+    if crate::mine::is_half(raw) {
+        crate::mine::hold_half(raw);
+        return Some(Later::Half);
+    }
     if let Some(ask) = crate::kept::parse(raw) { return Some(Later::Kept(ask)); }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
@@ -84,7 +91,7 @@ pub fn parse(raw: &str) -> Option<Later> {
 
 /// Whether unfinished speech could still become one of these. Until that is settled it starts nothing.
 pub fn may_become(raw: &str) -> bool {
-    if crate::kept::may_become(raw) || crate::mine::may_become(raw) { return true; }
+    if crate::mine::half_is_waiting() || crate::kept::may_become(raw) || crate::mine::may_become(raw) { return true; }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
     if said.is_empty() {
@@ -151,6 +158,7 @@ pub fn carry_out(what: Later) -> (String, Option<String>) {
     let _guard = LOCK.lock();
     let path = file();
     match what {
+        Later::Half => ("Go on. What should I do then?".into(), None),
         // These are carried out where they are shown.
         Later::Kept(_) | Later::Mine(_) | Later::Heard => (String::new(), None),
         Later::Add(item) => match add_to(&path, &item) {

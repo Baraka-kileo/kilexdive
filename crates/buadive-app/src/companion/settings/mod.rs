@@ -9,19 +9,20 @@ use crate::install::storage::Downloaded;
 pub(super) mod permissions;
 pub(super) mod tests;
 
+// What is used most comes first.
+pub(super) const AI: usize = 0;
+pub(super) const VOICE: usize = 1;
+pub(super) const CONTROL: usize = 2;
 /// Their rules and what it knows about them.
-pub(super) const MINE: usize = 0;
-pub(super) const AI: usize = 1;
-pub(super) const VOICE: usize = 2;
-pub(super) const CONTROL: usize = 3;
-pub(super) const BAR: usize = 4;
-pub(super) const LOOK: usize = 5;
+pub(super) const MINE: usize = 3;
+pub(super) const LOOK: usize = 4;
+pub(super) const BAR: usize = 5;
 pub(super) const PRIVACY: usize = 6;
 pub(super) const STORAGE: usize = 7;
 pub(super) const ABOUT: usize = 8;
 
 static SECTIONS: [(&str, &Icon); 9] = [
-    ("Personalization", &I_SAVED), ("AI and speed", &I_BRAIN), ("Voice", &I_MIC), ("Control", &I_TAP), ("Bar", &I_WINDOW), ("Look", &I_LOOK), ("Privacy", &I_LOCK), ("Storage", &I_FOLDER), ("About", &I_GEAR),
+    ("AI and speed", &I_BRAIN), ("Voice", &I_MIC), ("Control", &I_TAP), ("Personalization", &I_SAVED), ("Look", &I_LOOK), ("Bar", &I_WINDOW), ("Privacy", &I_LOCK), ("Storage", &I_FOLDER), ("About", &I_GEAR),
 ];
 
 /// For the search: each setting, other words for it, and its section.

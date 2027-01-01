@@ -1,6 +1,7 @@
 //! The list at the side, Home, and a task as a talk: what was asked, how it was done, and what came out.
-use super::pages::{answer_of, clock, day, delete, details, mood, notices, shortcuts_has, sheet, title, took, IDEAS};
+use super::pages::{clock, day, delete, details, mood, notices, shortcuts_has, sheet, title, took, IDEAS};
 use super::parts::*;
+use super::replies::{answer_of, copied, done_line, next_steps};
 use super::*;
 use buadive_core::activity::{self, Task};
 use buadive_core::done::Done;
@@ -30,6 +31,7 @@ impl CompanionState {
         self.p.folds.clear();
         self.p.shots.clear();
         self.load_shots(Some(id));
+        self.load_cards(Some(id));
     }
 
     /// The AIs that can be used right now.
@@ -55,7 +57,7 @@ pub(super) fn models_of(s: &CompanionState, kind: &ProviderKind) -> Vec<ModelInf
 }
 
 /// A breathing dot, for what goes on right now. A turning ring would need the graphics card.
-fn spinner(size: f32) -> El {
+pub(super) fn spinner(size: f32) -> El {
     row().size(size, size).center().radius(size / 2.).fill(accent().alpha(0.2))
         .child(el().size(size * 0.56, size * 0.56).radius(size * 0.28).fill(accent()).key("spinner").looping(rune::LoopSpec::scale(1.1, 0., 0.6, 1.15).fps(24.)))
 }
@@ -122,7 +124,7 @@ fn history(s: &CompanionState) -> El {
         let on = s.tab == ActiveTab::Activity && s.p.task_open.as_ref() == Some(&t.id);
         all = all.child(one(format!("old-{}", t.id), on).label(t.goal.clone()).on_press(move |s: &mut CompanionState| s.open_task(&id))
             .child(say(t.goal.clone(), 14., 460., text_primary()).truncate().grow(1.).shrink().min_w(0.))
-            .children((t.ok != Some(true)).then(|| say("Not finished", 12., 480., bad()))));
+            .children((t.ok != Some(true)).then(|| if t.asks() { say("Asked you", 12., 480., text_dim()) } else { say("Not finished", 12., 480., bad()) })));
     }
     all
 }
@@ -220,7 +222,7 @@ fn short_line(key: String, ic: &'static Icon, words: &str) -> El {
 
 pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     if s.live_status.running || s.p.watching {
-        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), how: Vec::new(), done: Vec::new() };
+        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), done: Vec::new() };
         return talk(s, k, s.p.now.as_ref().unwrap_or(&empty), true);
     }
     let at = s.p.ideas.min(IDEAS.len() - 1);
@@ -378,14 +380,16 @@ fn shot(s: &CompanionState, id: &str, wide: f32) -> Option<El> {
     let picture = s.p.shots.get(id)?;
     let of = id.to_owned();
     Some(el().key(id.to_owned()).size(wide, wide * 0.5625).radius(9.).clip_rounded(9.).fill(bg_code()).border(1., border_subtle()).pixels_fit(picture, rune::SurfaceFit::Fill)
-        .role("button").label("See this step large").on_press(move |s: &mut CompanionState| s.p.large = Some(of.clone())))
+        .role("button").label("See this step large").on_press(move |s: &mut CompanionState| s.show_large(&of)))
 }
 
 pub(super) fn large_picture(s: &CompanionState) -> Option<El> {
-    let picture = s.p.shots.get(s.p.large.as_ref()?)?;
-    Some(row().key("large-picture").pin(Some(0.), Some(0.), Some(0.), Some(0.)).center().fill(Color::srgb(0).alpha(0.72)).role("button").label("Close the picture")
+    let id = s.p.large.as_ref()?;
+    // The small one is there until the sharp one has come.
+    let picture = s.p.large_shot.as_ref().filter(|(of, _)| of == id).map(|(_, p)| p).or_else(|| s.p.shots.get(id))?;
+    Some(row().key("large-picture").pin(Some(0.), Some(0.), Some(0.), Some(0.)).center().px(36.).py(44.).fill(Color::srgb(0).alpha(0.78)).role("button").label("Close the picture")
         .on_press(|s: &mut CompanionState| s.p.large = None)
-        .child(el().size(860., 484.).radius(14.).clip_rounded(14.).pixels_fit(picture, rune::SurfaceFit::Fit)))
+        .child(el().w_full().h_full().pixels_fit(picture, rune::SurfaceFit::Fit)))
 }
 
 /// The steps as a path. Each part opens and shows every tool that was used.
@@ -461,8 +465,10 @@ fn too_private(title: &str) -> bool {
 /// A ring where it clicked.
 fn ring(shot: &mut buadive_cursor::RawBgraFrame, at: (f32, f32)) {
     let (r, g, b) = buadive_cursor::style::accent().light;
+    // As large on a sharp picture as on a small one.
+    let size = (shot.width as f32 / 640.).max(1.);
     for y in 0..shot.height { for x in 0..shot.width {
-        let far = (x as f32 - at.0).hypot(y as f32 - at.1);
+        let far = (x as f32 - at.0).hypot(y as f32 - at.1) / size;
         let ink = if far < 3. || (9. ..12.).contains(&far) { Some([b, g, r]) } else if (12. ..13.5).contains(&far) || (7.5..9.).contains(&far) { Some([30, 20, 30]) } else { None };
         if let Some(ink) = ink { let i = ((y * shot.width + x) * 4) as usize; if let Some(p) = shot.bgra.get_mut(i..i + 3) { p.copy_from_slice(&ink); } }
     } }
@@ -472,7 +478,7 @@ fn small_jpeg(mut shot: buadive_cursor::RawBgraFrame, at: Option<(f32, f32)>) ->
     if let Some(at) = at { ring(&mut shot, at); }
     let rgb: Vec<u8> = shot.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
     let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 50).encode(&rgb, shot.width, shot.height, image::ExtendedColorType::Rgb8).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode(&rgb, shot.width, shot.height, image::ExtendedColorType::Rgb8).ok()?;
     Some(out)
 }
 
@@ -489,7 +495,7 @@ pub fn keep_step_pictures(cfg: std::sync::Arc<parking_lot::RwLock<AppConfig>>) {
             std::thread::sleep(std::time::Duration::from_millis(160));
             let cfg = cfg.read().clone();
             if !cfg.step_pictures || buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
-            let Some(Some((shot, area))) = shot_of_work(&cfg, buadive_cursor::ScreenResolution::P360) else { continue };
+            let Some(Some((shot, area))) = shot_of_work(&cfg, buadive_cursor::ScreenResolution::P720) else { continue };
             if buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
             let (wide, tall) = ((area.right - area.left).max(1) as f32, (area.bottom - area.top).max(1) as f32);
             let at = at.map(|(x, y)| ((x - area.left) as f32 / wide * shot.width as f32, (y - area.top) as f32 / tall * shot.height as f32));
@@ -502,12 +508,25 @@ pub fn keep_step_pictures(cfg: std::sync::Arc<parking_lot::RwLock<AppConfig>>) {
     if let Err(e) = std::thread::Builder::new().name("step-pictures".into()).spawn(run) { tracing::warn!("No pictures of steps: {e}"); }
 }
 
-fn pixels_of(jpeg: &[u8]) -> Option<rune::Pixels> {
-    let picture = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+/// `most` is how wide it may be. Small ones in the path would fill the memory otherwise.
+fn pixels_of(jpeg: &[u8], most: u32) -> Option<rune::Pixels> {
+    let picture = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let picture = if picture.width() > most { picture.thumbnail(most, most) } else { picture }.to_rgba8();
     Some(rune::Pixels::from_rgba(picture.width(), picture.height(), picture.into_raw()))
 }
 
+const SMALL_SHOT: u32 = 360;
+
 impl CompanionState {
+    fn show_large(&mut self, id: &str) {
+        self.p.large = Some(id.to_owned());
+        let Some(app) = self.app_handle.clone() else { return };
+        let id = id.to_owned();
+        std::thread::spawn(move || if let Some(picture) = buadive_core::done::read_picture(&id).and_then(|jpeg| pixels_of(&jpeg, u32::MAX)) {
+            app.update(move |s, _| s.p.large_shot = Some((id, picture)));
+        });
+    }
+
     /// Brings the pictures of a task, or of the one on Home, without holding up the window.
     pub(super) fn load_shots(&mut self, task: Option<&str>) {
         let Some(app) = self.app_handle.clone() else { return };
@@ -515,7 +534,7 @@ impl CompanionState {
         let ids: Vec<String> = of.map(|t| t.done.iter().map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect()).unwrap_or_default();
         if ids.is_empty() { return; }
         std::thread::spawn(move || {
-            let found: Vec<(String, rune::Pixels)> = ids.into_iter().filter_map(|id| Some((id.clone(), pixels_of(&buadive_core::done::read_picture(&id)?)?))).collect();
+            let found: Vec<(String, rune::Pixels)> = ids.into_iter().filter_map(|id| Some((id.clone(), pixels_of(&buadive_core::done::read_picture(&id)?, SMALL_SHOT)?))).collect();
             if !found.is_empty() { app.update(move |s, _| s.p.shots.extend(found)); }
         });
     }
@@ -539,6 +558,14 @@ fn work(s: &CompanionState, t: &Task, now: &str) -> El {
     col().w_full().gap(14.).children(live).child(path)
 }
 
+/// What the user asked. A long one takes the whole width, because only then does it know where to break.
+fn asked(goal: &str) -> El {
+    let wide: usize = goal.chars().map(|c| if c as u32 > 0x2E80 { 2 } else { 1 }).sum();
+    let words = say(goal.to_owned(), 15., 450., text_primary()).wrap();
+    let around = col().key("asked").min_w(0.).px(17.).py(10.).radius(20.).fill(bg_surface());
+    if wide > 54 || goal.contains('\n') { around.grow(1.).flex_basis(0.).child(words) } else { around.shrink().child(words) }
+}
+
 /// One task: the newest one while `live`, or one of before.
 fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let running = live && s.live_status.running;
@@ -546,24 +573,25 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let now = if s.live_status.tool_text.trim().is_empty() { &s.live_status.status_text } else { &s.live_status.tool_text };
     let now = if now.trim().is_empty() { "Thinking" } else { now.trim() };
     let mut inside = col().w_full()
-        .child(row().w_full().justify_end().pl(90.).pb(26.).child(el().shrink().min_w(0.).px(17.).py(10.).radius(20.).fill(bg_surface()).child(say(goal.clone(), 15., 450., text_primary()).wrap())));
+        .child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
     if live { inside = inside.child(col().w_full().gap(10.).pb(14.).children(notices(s))); }
     if running {
         inside = inside.child(work(s, t, now));
     } else {
         let head = match t.ok {
             None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive("One moment", 15.))),
-            _ if t.steps.is_empty() && t.done.is_empty() => (t.ok != Some(true)).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
-            ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) { text_muted() } else { bad() }), "work-fold")),
+            _ if t.steps.is_empty() && t.done.is_empty() => (t.ok != Some(true) && !t.asks()).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
+            ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) || t.asks() { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) || t.asks() { text_muted() } else { bad() }), "work-fold")),
         };
         inside = inside.child(row().w_full().children(head));
         for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
         if shows_steps(s) && !(t.steps.is_empty() && t.done.is_empty()) { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
-        if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(12.).child(answer_of(&t.answer))); }
+        if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(14.).child(col().w_full().gap(8.).children(done_line(t)).child(answer_of(s, &t.answer)))); }
         let sources = buadive_core::done::sources(&t.answer, &t.done);
         if !sources.is_empty() {
             inside = inside.child(row().w_full().flex_wrap().px(8.).pt(12.).gap(7.).items_center().child(quiet("Sources")).children(sources.into_iter().map(|site| row().h(26.).px(10.).items_center().radius(8.).fill(bg_surface()).child(say(site, 12.5, 470., text_muted())))));
         }
+        if live { inside = inside.children(next_steps(t)); }
         if t.ok.is_some() { inside = inside.child(actions(s, t, live)); }
         if !live {
             inside = inside.child(quiet(format!("{}, {}", day(t.at), clock(t.at))).px(8.).pt(10.));
@@ -581,7 +609,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
 
 /// What can be done with the answer.
 fn actions(s: &CompanionState, t: &Task, live: bool) -> El {
-    let (words, note, save, again) = (plain(&t.answer), (plain(&t.answer), t.goal.clone()), t.id.clone(), t.goal.clone());
+    let (words, note, save, again) = (copied(t), (copied(t), t.goal.clone()), t.id.clone(), t.goal.clone());
     let answered = !t.answer.trim().is_empty();
     row().w_full().flex_wrap().gap(2.).pt(10.)
         .children(answered.then(|| button(Kind::Bare, Some(&I_COPY), "Copy", "job-copy", move |s| s.copy_text(&words, "the answer"))))
@@ -612,7 +640,7 @@ pub(super) fn past(s: &CompanionState, k: &Kit) -> El {
         list = list.child(row().key(format!("task-{}", t.id)).w_full().px(11.).py(9.).gap(14.).items_center().radius(12.).hover(bg_surface()).role("button").label(t.goal.clone())
             .on_press(move |s: &mut CompanionState| s.open_task(&id)).child(icon(sign_of(looks_like(&t.steps, &t.answer)), 18.).color(text_muted()))
             .child(col().grow(1.).shrink().min_w(0.).child(say(t.goal.clone(), 14.5, 500., text_primary()).truncate()).children(plain(&t.answer).lines().next().filter(|l| !l.is_empty()).map(|l| quiet(l).truncate())))
-            .children((t.ok != Some(true)).then(|| say("Not finished", 13., 500., bad()))).child(quiet(clock(t.at))));
+            .children((t.ok != Some(true)).then(|| if t.asks() { say("Asked you", 13., 500., text_dim()) } else { say("Not finished", 13., 500., bad()) })).child(quiet(clock(t.at))));
     }
     if last.is_empty() { list = list.child(el().px(11.).py(20.).child(quiet("Nothing found. Try another word."))); }
     sheet("page-search", 760., col().gap(12.).child(title("Search", "", all)).child(find)
@@ -629,12 +657,12 @@ fn what_was_done_in_one_place_is_one_part() {
 
 #[test]
 fn a_picture_of_a_step_is_small_and_private_pages_are_left_out() {
-    let (width, height) = (640, 360);
+    let (width, height) = (1280, 720);
     let bgra = (0..width * height).flat_map(|i| { let v = if (i / 7 + i / width / 9) % 5 == 0 { 40 } else { 240 }; [v, v, v, 255] }).collect();
     let shot = buadive_cursor::RawBgraFrame { bgra, width, height, orig_left: 0, orig_top: 0, orig_width: width as i32, orig_height: height as i32 };
     let jpeg = small_jpeg(shot, Some((3., 3.))).unwrap();
-    assert!(jpeg.len() < 90_000, "{}", jpeg.len());
-    assert!(pixels_of(&jpeg).is_some());
+    assert!(jpeg.len() < 500_000, "{}", jpeg.len());
+    assert!(pixels_of(&jpeg, SMALL_SHOT).is_some() && pixels_of(&jpeg, u32::MAX).is_some());
     for title in ["Sign in - Google Accounts", "Checkout", "New InPrivate tab", "My Bank"] { assert!(too_private(title), "{title}"); }
     for title in ["YouTube", "Untitled - Notepad", "Book1 - Excel"] { assert!(!too_private(title), "{title}"); }
 }

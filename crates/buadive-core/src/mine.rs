@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 /// "When I ask for a song, use the tab that is open."
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,6 +473,8 @@ const REMEMBER: &[&str] = &["remember that", "remember", "keep in mind that", "k
 const STANDING: &[&str] = &["from now on", "in the future", "in future", "every time from now on"];
 const WHEN: &[&str] = &["when", "whenever", "every time", "if"];
 const SAY: &[&str] = &["when i say", "whenever i say", "if i say", "every time i say"];
+/// "Whenever I tell you to play a song, ..." is meant for every time, also without "always".
+const TOLD: &[&str] = &["i tell you", "i ask you", "i ask for"];
 const SHOW: &[&str] = &["show my memory", "show me my memory", "open my memory", "show my rules", "show me my rules", "open my rules", "what are my rules",
     "what do you remember about me", "what do you know about me"];
 const JOB: &[&str] = &["remember how you did that", "remember how you did this", "remember how you did it", "remember how to do that", "remember how to do this", "remember how to do it",
@@ -515,8 +518,9 @@ fn rule_in(raw: &str, said: &[Said], sure: bool) -> Option<Rule> {
     if starts(said, "never mind") || said.len() < 3 { return None; }
     let standing = said.iter().any(|w| w.0 == "always" || w.0 == "never");
     if let Some(open) = longest(said, WHEN) {
-        if !sure && !standing { return None; }
         let from = open.split(' ').count();
+        let told = TOLD.iter().any(|t| starts(&said[from..], t)) && !asks(raw, said);
+        if !sure && !standing && !told { return None; }
         let at = turn(raw, said, from)?;
         let then = &said[at..];
         let then = if then[0].0 == "then" { &then[1..] } else { then };
@@ -529,6 +533,49 @@ fn rule_in(raw: &str, said: &[Said], sure: bool) -> Option<Rule> {
     let later = (2..said.len()).find(|&i| ["when", "whenever"].contains(&said[i].0.as_str()) && said.get(i + 1).is_some_and(|w| w.0 == "i"));
     let (then, when) = match later { Some(at) => (cut(raw, &said[..at]), cut(raw, &said[at + 1..])), None => (cut(raw, said), String::new()) };
     Some(Rule::new(&when, &then, &place_in(&when, &then)))
+}
+
+fn asks(raw: &str, said: &[Said]) -> bool {
+    raw.contains('?') || said.iter().any(|w| ["what", "why", "how", "who", "where", "which"].contains(&w.0.as_str()))
+}
+
+/// "Whenever I tell you to play a song" alone. What to do then is still to come.
+pub fn is_half(raw: &str) -> bool {
+    let all = words(raw);
+    let said = &all[after_leads(&all)..];
+    let told = longest(said, REMEMBER);
+    let said = &said[told.map_or(0, |t| t.split(' ').count())..];
+    let standing = longest(said, STANDING);
+    let said = &said[standing.map_or(0, |t| t.split(' ').count())..];
+    let Some(open) = longest(said, WHEN) else { return false };
+    let from = open.split(' ').count();
+    let meant = told.is_some() || standing.is_some() || TOLD.iter().chain(&["i say"]).any(|t| starts(&said[from..], t));
+    meant && (from + 2..=14).contains(&said.len()) && !asks(raw, said) && turn(raw, said, from).is_none()
+}
+
+/// How long the second half of a rule may take.
+const HALF_WAITS: Duration = Duration::from_secs(20);
+type Half = Option<(String, Instant)>;
+#[cfg(not(test))]
+fn half<R>(f: impl FnOnce(&mut Half) -> R) -> R {
+    static HALF: Mutex<Half> = Mutex::new(None);
+    f(&mut HALF.lock())
+}
+#[cfg(test)]
+fn half<R>(f: impl FnOnce(&mut Half) -> R) -> R {
+    thread_local!(static HALF: std::cell::RefCell<Half> = const { std::cell::RefCell::new(None) });
+    HALF.with(|h| f(&mut h.borrow_mut()))
+}
+
+pub fn hold_half(raw: &str) { half(|h| *h = Some((raw.trim().trim_end_matches(['.', ',', '…', '!']).to_owned(), Instant::now()))); }
+
+pub fn half_is_waiting() -> bool { half(|h| h.as_ref().is_some_and(|(_, at)| at.elapsed() < HALF_WAITS)) }
+
+/// The rule that these words complete. Only the very next sentence can.
+pub fn other_half(raw: &str) -> Option<Ask> {
+    let (first, at) = half(Option::take)?;
+    if at.elapsed() >= HALF_WAITS || is_half(raw) || raw.contains('?') { return None; }
+    parse(&format!("{first}, {}", raw.trim().trim_start_matches([',', '.', '…', ' '])))
 }
 
 /// What a finished sentence asks of the memory, or `None` if the AI has to read it.
@@ -568,7 +615,7 @@ pub fn may_become(raw: &str) -> bool {
     let said = &all[after_leads(&all)..];
     if said.is_empty() || starts(said, "never mind") { return false; }
     if [REMEMBER, STANDING, SAY].into_iter().flatten().any(|o| starts(said, o)) || ["always", "never"].contains(&said[0].0.as_str())
-        || ["when i", "whenever i", "every time i"].iter().any(|o| starts(said, o)) { return true; }
+        || ["when i", "whenever i", "every time i", "if i tell you", "if i ask you"].iter().any(|o| starts(said, o)) { return true; }
     let whole = said.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
     said.len() > 1 && [REMEMBER, STANDING, SAY, SHOW].into_iter().flatten().any(|p| p.starts_with(&whole))
 }

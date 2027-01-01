@@ -113,6 +113,17 @@ pub(crate) fn has_picture(text: &str) -> bool {
     picture::any(text)
 }
 
+/// The first graph or drawing in these lines, whole, for the chat: its size in points and its straight RGBA
+/// pixels, `scale` for each point. `None` if it cannot be drawn well, and then the words have to do.
+pub fn drawing_of(text: &str, words: (u8, u8, u8), scale: f32) -> Option<((f32, f32), (u32, u32), Vec<u8>)> {
+    let art = picture::pieces(text, usize::MAX).into_iter().find_map(|p| match p { picture::Piece::Art(art) => Some(art), _ => None })?;
+    let (wide, tall) = (art.width + 8., art.tall + 8.);
+    let mut map = tiny_skia::Pixmap::new((wide * scale).ceil() as u32, (tall * scale).ceil() as u32)?;
+    art.draw(&mut map, (4. * scale, 4. * scale), scale, art.time() + 1., words);
+    let rgba = map.pixels().iter().flat_map(|p| { let c = p.demultiply(); [c.red(), c.green(), c.blue(), c.alpha()] }).collect();
+    Some(((wide, tall), (map.width(), map.height()), rgba))
+}
+
 /// The words without the pictures.
 pub(crate) fn note_words(text: &str) -> String {
     if has_picture(text) { picture::outside(text).0 } else { text.to_owned() }

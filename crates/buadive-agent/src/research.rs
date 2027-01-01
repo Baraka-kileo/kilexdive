@@ -639,6 +639,70 @@ fn host(url: &str) -> String {
     Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned())).unwrap_or_default()
 }
 
+/// The picture a page names as its own.
+fn main_picture(html: &str) -> Option<String> {
+    let low = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = low[from..].find("<meta").map(|i| from + i) {
+        let end = low[at..].find('>').map_or(low.len(), |i| at + i);
+        from = end;
+        let (tag, small) = (&html[at..end], &low[at..end]);
+        if !["og:image\"", "og:image'", "og:image:secure_url", "twitter:image\"", "twitter:image'"].iter().any(|k| small.contains(k)) { continue; }
+        let Some(start) = small.find("content=").map(|i| i + 8) else { continue };
+        let Some(sign) = tag[start..].chars().next().filter(|c| matches!(c, '"' | '\'')) else { continue };
+        let value = tag[start + 1..].split(sign).next().unwrap_or("").trim().replace("&amp;", "&");
+        if !value.is_empty() && !value.starts_with("data:") { return Some(value); }
+    }
+    None
+}
+
+/// Small pictures in a page of picture results, and the site each is from. Those the search engine itself
+/// marks as not for everyone are left out.
+fn picture_hits(html: &str) -> Vec<(String, String)> {
+    let value = |part: &str, key: &str| part.split_once(&format!("{key}&quot;:&quot;")).and_then(|(_, rest)| rest.split_once("&quot;")).map(|(v, _)| v.replace("&amp;", "&"));
+    html.split("m=\"{").skip(1).filter_map(|part| {
+        let part = part.split_once("}\"").map_or(part, |(p, _)| p);
+        let (small, page) = (value(part, "turl")?, value(part, "purl")?);
+        (host(&small).ends_with(".mm.bing.net")).then(|| (small, host(&page)))
+    }).collect()
+}
+
+const PICTURE_BYTES: usize = 4_000_000;
+
+async fn fetch_picture(url: Url, until: Instant) -> Option<Vec<u8>> {
+    if !allowed(&url) { return None; }
+    let mut response = timeout_at(until, CLIENT.as_ref()?.get(url).header("Accept", "image/jpeg,image/png").send()).await.ok()?.ok()?;
+    let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    if !response.status().is_success() || !["image/jpeg", "image/jpg", "image/png"].iter().any(|k| kind.starts_with(k)) { return None; }
+    let mut body = Vec::new();
+    while let Some(chunk) = timeout_at(until, response.chunk()).await.ok()?.ok()? {
+        body.extend_from_slice(&chunk);
+        if body.len() > PICTURE_BYTES { return None; }
+    }
+    (body.len() > 200).then_some(body)
+}
+
+/// A picture for a card in the chat, and the site it is from. A page is asked only if a search led there, so
+/// an address that holds something private is never opened unseen. Otherwise the name is looked up.
+pub async fn picture_for(name: &str, url: &str) -> Option<(Vec<u8>, String)> {
+    let until = Instant::now() + Duration::from_secs(8);
+    if let Ok(page) = Url::parse(url)
+        && FOUND.lock().contains(&crate::opening::normal_url(url)) && !unreadable(&page)
+        && let Some((200, html)) = fetch(page.clone(), until.min(Instant::now() + Duration::from_secs(4))).await
+        && let Some(at) = main_picture(&html).and_then(|p| page.join(&p).ok())
+        && let Some(picture) = fetch_picture(at, until).await
+    {
+        return Some((picture, host(url)));
+    }
+    let name: String = squeeze(name).chars().take(100).collect();
+    let search = Url::parse_with_params("https://www.bing.com/images/search", [("q", name.as_str()), ("adlt", "strict")]).ok()?;
+    let (200, html) = fetch(search, until).await? else { return None };
+    for (small, site) in picture_hits(&html).into_iter().take(3) {
+        if let Some(picture) = fetch_picture(Url::parse(&small).ok()?, until).await { return Some((picture, site)); }
+    }
+    None
+}
+
 fn write_up(pages: &[Page], others: &[Hit], budget: usize) -> String {
     if pages.is_empty() && others.is_empty() {
         return NOTHING.into();
@@ -669,7 +733,7 @@ fn write_up(pages: &[Page], others: &[Hit], budget: usize) -> String {
     }
     for hit in others.iter().filter(|h| !h.snippet.is_empty()).take(4) {
         let date = if hit.date.is_empty() { String::new() } else { format!(", {}", hit.date) };
-        add(inert(&format!("* {} ({}{date}): {}", clip(&hit.title, 80), host(&hit.url), clip(&hit.snippet, 200))));
+        add(inert(&format!("* {} ({}{date}): {}", clip(&hit.title, 80), if crate::context::prompt::wants_cards(&crate::opening::words()) { clip(&hit.url, 140) } else { host(&hit.url) }, clip(&hit.snippet, 200))));
     }
     out.push_str(END);
     out
@@ -956,6 +1020,15 @@ mod tests {
             ("songs by zuchu", "https://www.youtube.com/results?search_query=zuchu", 0)] {
             assert_eq!(after(said, url, researched).tool, "open_url", "{said} {url}");
         }
+    }
+
+    #[test]
+    fn a_card_gets_the_picture_of_its_page_or_a_safe_one() {
+        assert_eq!(main_picture("<head><meta charset=utf-8><META property=\"og:image:width\" content=\"9\"><meta content='/a.jpg?x=1&amp;y=2' property='og:image'></head>").as_deref(), Some("/a.jpg?x=1&y=2"));
+        assert!(main_picture("<meta property=\"og:image\" content=\"data:image/png;base64,AA\"><p>og:image").is_none());
+        let one = |small: &str, page: &str| format!("<a m=\"{{&quot;purl&quot;:&quot;{page}&quot;,&quot;turl&quot;:&quot;{small}&quot;}}\" x>");
+        let html = one("https://ts1.explicit.bing.net/th?id=1", "https://a.example/") + &one("https://ts2.mm.bing.net/th?id=2&amp;pid=15.1", "https://www.shop.example/lamp");
+        assert_eq!(picture_hits(&html), [("https://ts2.mm.bing.net/th?id=2&pid=15.1".to_owned(), "shop.example".to_owned())]);
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod greet;
 mod memory;
 mod pages;
 mod pet;
+mod replies;
 mod parts;
 mod providers;
 mod settings;
@@ -2617,7 +2618,7 @@ impl CompanionState {
         let report = vec![step("open_app", serde_json::json!({"app": "Excel"}), None, false), step("done", serde_json::json!({}), None, true), step("click", serde_json::json!({}), Some("Send"), false)];
         let task = |n: i64, hours: i64, goal: &str, ok: bool, ms: u64, answer: &str, steps: &[Step]| Task {
             id: format!("example-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), goal: goal.into(), ok: Some(ok), ms, answer: answer.into(), steps: steps.to_vec(),
-            rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, how: Vec::new(),
+            rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, next: Vec::new(), how: Vec::new(),
             done: steps.iter().enumerate().map(|(i, step)| { let mut one = chat::done_of(step); (one.id, one.ms) = (format!("shot-{}", i % 3), 1200 + 900 * i as u64); one }).collect(),
         };
         for (i, of) in [parts::Scene::Web, parts::Scene::Plan, parts::Scene::Doc].into_iter().enumerate() { self.p.shots.insert(format!("shot-{i}"), parts::scene_pixels(of).clone()); }
@@ -2669,6 +2670,24 @@ impl CompanionState {
                 self.live_status.running = screen != "finished";
                 self.live_status.goal = "Open my morning pages".into();
                 self.live_status.tool_text = "Opening the calendar".into();
+            }
+            "answer" | "answer-links" => {
+                self.tab = ActiveTab::Home;
+                self.p.watching = true;
+                let mut task = self.p.tasks[0].clone();
+                (task.ms, task.rules) = (31_000, Vec::new());
+                if screen == "answer" {
+                    task.goal = "Can you help me? I need a new lamp for my desk. Find three good desk lamps on the web, show me the pictures, and tell me which one is the best for reading at night".into();
+                    task.answer = "**Lamp A is the best for reading**\nIt is the brightest of the three, and its light can be made warm.\n~~~cards\nLamp A | $31, warm light | https://shop.example/a\nLamp B | $25, small | https://store.example/b\nLamp C | $18, no warm light | https://market.example/c\n~~~\n~~~bars\nLamp A: 800 lumen\nLamp B: 520 lumen\nLamp C: 450 lumen\n~~~".into();
+                    task.next = vec!["Save them as a table".into(), "Show cheaper ones".into()];
+                    for (card, of) in [("Lamp A|https://shop.example/a", parts::Scene::Web), ("Lamp B|https://store.example/b", parts::Scene::Paint)] { self.p.cards.insert(card.into(), Some((parts::scene_pixels(of).clone(), if card.contains('B') { "photos.example".into() } else { "shop.example".into() }))); }
+                } else {
+                    task.goal = "Find me a link to download the game".into();
+                    task.answer = "The maker's own site has it for free.\n- It needs 1.2 GB\n- It works on Windows 11\n~~~links\nExample Game | Free, 1.2 GB | https://game.example/download\n~~~\n| | Free | Full |\n|---|---|---|\n| Price | $0 | $12 |\n| Levels | 10 | 80 |\nWhich one do you want?".into();
+                    task.ok = Some(false);
+                }
+                self.p.folded = true;
+                self.p.now = Some(task);
             }
             "welcome" => self.setup_page = Some(0),
             "setup-ai" => self.setup_page = Some(1),
@@ -3600,6 +3619,22 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_has_cards_a_graph_and_next_steps_and_long_words_stay_inside() {
+        for (size, screen) in [((1140., 1400.), "answer"), ((900., 1400.), "answer"), ((1140., 1200.), "answer-links")] {
+            let mut state = CompanionState::preview_demo();
+            state.show_example(screen);
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            if screen == "answer" {
+                for key in ["card-1", "card-3", "answer-drawing", "next-0", "next-1", "asked"] { assert!(rt.find(key).is_some(), "{key}"); }
+                assert!(rt.find("next-2").is_none());
+            } else {
+                assert!(rt.find("link-open-1").is_some() && rt.find("link-copy-1").is_some() && rt.find("next-0").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn a_task_shows_its_whole_path_with_pictures() {
         let mut state = CompanionState::preview_demo();
         state.show_example("running");
@@ -3716,7 +3751,7 @@ mod tests {
             rt.click(&format!("ui-language-{}", at(lang)));
             rt.frame(0.1);
             assert_eq!(rt.state.cfg_snapshot.ui_language, lang);
-            for page in settings::MINE..=settings::ABOUT {
+            for page in settings::AI..=settings::ABOUT {
                 rt.update(|s, _| s.settings_page = page);
                 rt.frame(0.1);
             }

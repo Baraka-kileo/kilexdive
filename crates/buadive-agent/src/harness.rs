@@ -7493,7 +7493,13 @@ impl AgentHarness {
 
         let (text, sources) = crate::lesson::split_sources(&final_summary);
         buadive_cursor::set_sources(crate::lesson::source_places(&sources, last_snap.as_ref()));
+        let (text, next) = buadive_core::answer::split_next(&text);
         final_summary = text;
+        if final_success && !next.is_empty() {
+            self.traces.push_event(&run_id, TraceEvent::new(offset + steps_taken, TraceEventKind::LocalDecision, buadive_core::answer::NEXT, next.join("\n")));
+        }
+        // The chat makes cards of it. Everywhere else it is words.
+        let shown = buadive_core::answer::in_words(&final_summary);
 
         // The action cue fades independently, even for tasks shorter than one frame.
         if let Some(ref flag) = self.dom_watch_flag {
@@ -7552,8 +7558,8 @@ impl AgentHarness {
             && let Some(task) = self.traces.runs().iter().find(|r| r.run_id == run_id).and_then(|r| buadive_core::activity::tasks_of(r).pop()) {
             buadive_core::shortcuts::repair(&name, task.steps);
         }
-        let about = crate::about::find(&final_summary, last_snap.as_ref(), started);
-        if !self.hub.is_cancelled() { marks.answered(&final_summary, final_success); }
+        let about = crate::about::find(&shown, last_snap.as_ref(), started);
+        if !self.hub.is_cancelled() { marks.answered(&shown, final_success); }
         {
             let mut st = self.live_status.write();
             st.running = false;
@@ -7568,7 +7574,7 @@ impl AgentHarness {
                 st.output_updated_at = None;
                 st.action_flash = None;
             } else {
-                st.publish_reply(&final_summary);
+                st.publish_reply(&shown);
             }
             let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
             st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
@@ -7579,7 +7585,7 @@ impl AgentHarness {
             st.status_text = if silent {
                 String::new()
             } else if final_success {
-                format!("Done ({}ms): {}", total_ms, final_summary)
+                format!("Done ({}ms): {}", total_ms, shown)
             } else {
                 final_summary.clone()
             };

@@ -23,6 +23,9 @@ pub struct Task {
     /// Everything that was done, for the timeline. `steps` ends where a shortcut needs the AI.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub done: Vec<Done>,
+    /// What could be done next. At most two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<String>,
     /// The steps in plain words, to learn from. They are not kept here.
     #[serde(skip)]
     pub how: Vec<String>,
@@ -31,8 +34,16 @@ pub struct Task {
 /// The title of the event that says which rule was used.
 pub const USED_RULE: &str = "Used your rule";
 
+impl Task {
+    /// It ended with a question to the user, so it did not fail.
+    pub fn asks(&self) -> bool { self.ok == Some(false) && self.answer.trim_end().ends_with('?') }
+
+    /// The user only told a rule. It is in the memory, and there is no work to look back at.
+    fn only_told_a_rule(&self) -> bool { !self.done.is_empty() && self.done.iter().all(|d| d.tool == "memory_save") }
+}
+
 const MOST: usize = 200;
-const LONGEST: usize = 1500;
+const LONGEST: usize = 6000;
 
 /// One session holds many requests. Each one is a task here.
 pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
@@ -70,7 +81,7 @@ pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
         let ms = (part.last().map_or(part[0].timestamp, |e| e.timestamp) - part[0].timestamp).num_milliseconds().max(0) as u64;
         let steps = steps_from(part, &goal, &answer);
         let rules = part.iter().filter(|e| e.title == USED_RULE).map(|e| e.content.clone()).collect();
-        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, how: crate::mine::steps_of(part), done: done_in(part) }
+        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, next: part.iter().filter(|e| e.title == crate::answer::NEXT).flat_map(|e| e.content.lines().map(str::to_owned)).collect(), how: crate::mine::steps_of(part), done: done_in(part) }
     }).collect()
 }
 
@@ -91,7 +102,7 @@ pub fn list() -> Vec<Task> {
 
 /// Adds the finished tasks of a run. Returns whether anything is new.
 pub fn keep(run: &RunTrace) -> bool {
-    let done: Vec<Task> = tasks_of(run).into_iter().filter(|t| t.ok.is_some() && !t.goal.is_empty()).collect();
+    let done: Vec<Task> = tasks_of(run).into_iter().filter(|t| t.ok.is_some() && !t.goal.is_empty() && !t.only_told_a_rule()).collect();
     with(|l| {
         let before = l.len();
         let done: Vec<Task> = done.into_iter().filter(|task| !l.iter().any(|old| old.id == task.id)).collect();
@@ -133,4 +144,5 @@ fn one_session_with_two_requests_gives_two_tasks() {
     assert_eq!(tasks.iter().map(|t| (t.goal.as_str(), t.ok)).collect::<Vec<_>>(),
         [("open notes", Some(true)), ("play some music", Some(false))]);
     assert_eq!(tasks[0].answer, "Notes is open.");
+    assert!(tasks[1].asks() && !tasks[0].asks());
 }
