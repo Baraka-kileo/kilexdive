@@ -127,12 +127,12 @@ pub fn sources(answer: &str, done: &[Done]) -> Vec<String> {
 pub const MOST_BYTES: u64 = 50 * 1024 * 1024;
 const OLDEST: Duration = Duration::from_secs(30 * 24 * 3600);
 
-type Taker = Box<dyn Fn(&str) + Send + Sync>;
+type Taker = Box<dyn Fn(&str, bool) + Send + Sync>;
 static TAKER: OnceLock<Taker> = OnceLock::new();
 static OPEN: Mutex<Option<String>> = Mutex::new(None);
 
-/// `take` makes a picture for the step with this id. It must return at once.
-pub fn on_step(take: impl Fn(&str) + Send + Sync + 'static) {
+/// `take` makes a picture for the step with this id, and hears if the pointer was used. It must return at once.
+pub fn on_step(take: impl Fn(&str, bool) + Send + Sync + 'static) {
     let _ = TAKER.set(Box::new(take));
 }
 
@@ -142,12 +142,14 @@ fn can_be_seen(tool: &str) -> bool {
         | "hotkey" | "scroll" | "drag" | "drag_drop" | "draw_strokes" | "clipboard_write" | "window_control")
 }
 
+fn points(tool: &str) -> bool { matches!(tool, "click" | "click_number" | "toggle" | "select" | "expand" | "drag" | "drag_drop") }
+
 pub(crate) fn heard(ev: &TraceEvent) {
     let Some(take) = TAKER.get() else { return };
     let Ok(mut open) = OPEN.lock() else { return };
     match ev.kind {
         TraceEventKind::ToolCall | TraceEventKind::StreamAction => *open = ev.tool_name.clone(),
-        TraceEventKind::ToolResult => if open.take().is_some_and(|tool| can_be_seen(&tool)) { take(&ev.id) },
+        TraceEventKind::ToolResult => if let Some(tool) = open.take().filter(|tool| can_be_seen(tool)) { take(&ev.id, points(&tool)) },
         TraceEventKind::Error => *open = None,
         _ => {}
     }

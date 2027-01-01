@@ -991,7 +991,7 @@ fn about(s: &CompanionState, k: &Kit) -> El {
 #[test]
 fn the_search_finds_every_section_and_what_people_call_things() {
     let finds = |words: &str, name: &str| FIND.iter().any(|(n, more, _)| n.contains(name) && words.split_whitespace().all(|w| n.to_lowercase().contains(w) || more.contains(w)));
-    for (words, name) in [("hold", "Hold to talk"), ("wake", "Wake it"), ("bottom", "Where the bar is"), ("storage", "Downloads"), ("ultra", "Speed"), ("live typing", "Start while I type"), ("timeline", "How a task looks"), ("snippets", "Kept pictures"), ("romanian", "Language you speak"),
+    for (words, name) in [("hold", "Hold to talk"), ("wake", "Wake it"), ("bottom", "Where the bar is"), ("storage", "Downloads"), ("ultra", "Speed"), ("live typing", "Start while I type"), ("timeline", "Pictures of each step"), ("good morning", "Greetings"), ("snippets", "Kept pictures"), ("romanian", "Language you speak"),
         ("speech only", "When to show"), ("timeline", "Every run"), ("permissions", "Permissions"), ("refresh", "Look for new models"), ("noise", "Raw microphone"), ("interface", "Language of this app")] {
         assert!(finds(words, name), "{words}");
     }

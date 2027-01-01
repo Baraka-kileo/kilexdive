@@ -420,7 +420,7 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
                 .child(say(one.say.clone(), 14., 430., text_muted()).shrink().min_w(0.).wrap()).child(el().grow(1.)).children((!about.is_empty()).then(|| quiet(about))).children(shot(s, &one.id, 72.))
         })));
         let sign = icon(tool_sign(&part[0].tool), 17.).color(if part.iter().all(|d| d.ok) { good() } else { text_muted() });
-        all = all.child(path(n, sign, col().w_full().pb(6.).child(row().w_full().gap(10.).items_start().child(head.shrink().min_w(0.)).children(small)).children(tools)));
+        all = all.child(path(n, sign, col().w_full().pb(10.).child(row().w_full().gap(10.).items_start().child(head.shrink().min_w(0.)).children(small)).children(tools)));
     }
     if let Some(now) = now {
         all = all.child(path(parts.len(), spinner(17.), row().w_full().min_h(40.).px(8.).items_center().child(alive(now, 15.).shrink().min_w(0.).wrap())));
@@ -480,7 +480,7 @@ fn small_jpeg(mut shot: buadive_cursor::RawBgraFrame, at: Option<(f32, f32)>) ->
 pub fn keep_step_pictures(cfg: std::sync::Arc<parking_lot::RwLock<AppConfig>>) {
     let (tell, steps) = std::sync::mpsc::channel::<(String, Option<(i32, i32)>)>();
     let on = cfg.clone();
-    buadive_core::done::on_step(move |id| if on.read().step_pictures { let _ = tell.send((id.to_owned(), buadive_cursor::pointer_position())); });
+    buadive_core::done::on_step(move |id, pointed| if on.read().step_pictures { let _ = tell.send((id.to_owned(), pointed.then(buadive_cursor::pointer_position).flatten())); });
     let run = move || {
         buadive_core::done::tidy();
         let mut made = 0;
