@@ -932,13 +932,13 @@ async fn streamed_actions_pair_results_and_split_drawing_merges_without_ghost_ta
         .iter()
         .filter(|e| e.kind == TraceEventKind::StreamAction)
         .count();
-    let stream_results = run
-        .events
-        .iter()
-        .filter(|e| e.kind == TraceEventKind::ToolResult && e.duration_ms.is_some())
-        .count();
+    let started = run.events.iter().position(|e| e.kind == TraceEventKind::StreamAction).unwrap();
+    let result = run.events[started..].iter().find(|e| matches!(e.kind, TraceEventKind::ToolResult | TraceEventKind::ToolCall));
     assert_eq!(stream_calls, 1, "expected 1 StreamAction");
-    assert_eq!(stream_results, 1, "every StreamAction must emit a paired ToolResult with timing");
+    assert!(
+        result.is_some_and(|e| e.kind == TraceEventKind::ToolResult && e.duration_ms.is_some()),
+        "every StreamAction must be followed by its ToolResult with timing"
+    );
 }
 
 #[cfg_attr(target_os = "linux", ignore = "Needs isolated display and session bus")]

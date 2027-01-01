@@ -6,6 +6,10 @@ fn main() {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
     std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();
+    // Windows gives the first thread 1 MB, too little for a whole task that runs on it ("buadive run").
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+    }
     #[cfg(windows)]
     windows_resources(&logo, &out);
 }

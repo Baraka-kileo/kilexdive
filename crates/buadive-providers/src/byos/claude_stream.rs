@@ -847,7 +847,7 @@ for line in sys.stdin:
         let exe = python_shim(&script);
         for isolated in [false, true] {
             let client = WarmClaudeClient::for_test_exe(exe.clone()).with_isolation(isolated);
-            client.prewarm_session("sonnet", ReasoningEffort::Low).await.unwrap();
+            client.prewarm_session("sonnet", ReasoningEffort::Low, "").await.unwrap();
             for model in ["sonnet", "opus"] {
                 let request = TurnRequest {
                     system_prompt: String::new(),
@@ -860,7 +860,7 @@ for line in sys.stdin:
                 };
                 let reply = client.send_turn(&request, None).await.unwrap();
                 let args: Vec<String> = serde_json::from_str(&reply.raw_text).unwrap();
-                let mut expected = build_claude_stream_args(model, request.effort);
+                let mut expected = build_claude_stream_args(model, request.effort, None);
                 if isolated {
                     expected.push("--safe-mode".into());
                 }

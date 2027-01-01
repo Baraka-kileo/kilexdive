@@ -259,6 +259,8 @@ fn main() -> Result<()> {
         }
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
+        // A task is one large piece of work. Only what it really uses takes memory.
+        .thread_stack_size(16 << 20)
         .enable_all()
         .build()?;
 
