@@ -35,6 +35,18 @@ line_icon!(I_WINDOW, "window", r#"<rect x="3.2" y="4.5" width="17.6" height="15"
 line_icon!(I_FOLDER, "folder", r#"<path d="M3.300 7a2 2 0 0 1 2-2h4l2.200 2.600h7.200a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5.300a2 2 0 0 1-2-2z"/>"#);
 line_icon!(I_TYPE, "type", r#"<path d="M5 7V5h14v2M12 5v14M9 19h6"/>"#);
 line_icon!(I_TAP, "tap", r#"<path d="M6 4.500l12.500 5.200-5.200 1.900-2 5.200z"/><path d="M14 14.500l4.500 4.500"/>"#);
+line_icon!(I_PEN, "pen", r#"<path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.300 3.300a1.700 1.700 0 0 1 2.400 2.400l-8.500 8.500-3.300.9.900-3.300z"/>"#);
+line_icon!(I_SEARCH, "search", r#"<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>"#);
+line_icon!(I_SAVED, "saved", r#"<path d="M18.500 20.500 12 16.700l-6.500 3.800V5.500a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2z"/>"#);
+line_icon!(I_SIDE, "side", r#"<rect x="3.500" y="4.500" width="17" height="15" rx="2.800"/><path d="M9.500 4.500v15"/>"#);
+line_icon!(I_UP, "up", r#"<path d="M12 19V5.500M6 11.300l6-6 6 6"/>"#);
+line_icon!(I_UP_SMALL, "up-small", r#"<path d="M5.500 15l6.500-6.500L18.500 15"/>"#);
+line_icon!(I_SPIN, "spin", r#"<path stroke-width="2.600" d="M12 3.500a8.500 8.500 0 1 1-8.500 8.500"/>"#);
+line_icon!(I_MUSIC, "music", r#"<path d="M9 17.500V5.500l11-2v12"/><circle cx="6.500" cy="17.500" r="2.500"/><circle cx="17.500" cy="15.500" r="2.500"/>"#);
+line_icon!(I_TABLE, "table", r#"<rect x="3.500" y="4.500" width="17" height="15" rx="2.300"/><path d="M3.500 9.500h17M3.500 14.500h17M10 9.500v10"/>"#);
+line_icon!(I_EYE, "eye", r#"<path d="M2.800 12C4.800 7.800 8.100 5.600 12 5.600s7.200 2.200 9.200 6.400c-2 4.200-5.300 6.400-9.200 6.400S4.800 16.200 2.800 12z"/><circle cx="12" cy="12" r="2.800"/>"#);
+line_icon!(I_COPY, "copy", r#"<rect x="8.500" y="8.500" width="12" height="12" rx="2.300"/><path d="M5.500 15.500h-.200a1.800 1.800 0 0 1-1.800-1.800V5.300a1.800 1.800 0 0 1 1.800-1.800h8.400a1.800 1.800 0 0 1 1.800 1.800v.200"/>"#);
+line_icon!(I_AGAIN, "again", r#"<path d="M20 11.500a8 8 0 1 0-2.300 6.200M20 5.500v6h-6"/>"#);
 pub(super) static I_PLAY: Icon = Icon { name: "doable-play", view: 24.0, body: r#"<path d="M8 5.2v13.6L19 12z" fill="currentColor"/>"# };
 pub(super) static I_STOP: Icon = Icon { name: "doable-stop", view: 24.0, body: r#"<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>"# };
 
@@ -88,6 +100,16 @@ pub(super) fn pointer(shape: usize, size: f32) -> El {
         .child(icon(main, size).color(accent()).absolute(0., 0.))
 }
 
+/// Only the click effect, for the moving example.
+pub(super) fn click_ring(effect: usize, size: f32) -> El {
+    match effect {
+        0 => el().size(size, size).radius(size / 2.).fill(accent().alpha(0.55)),
+        1 => el().size(size, size).child(icon(&P_THIN, size).color(accent()).absolute(0., 0.)),
+        2 => el().size(size, size).child(icon(&P_SPARK, size).color(accent()).absolute(0., 0.)),
+        _ => el().size(size, size),
+    }
+}
+
 /// The pointer in the middle of its own click effect, one of `CLICK_EFFECTS`.
 pub(super) fn click_look(shape: usize, effect: usize) -> El {
     let around = match effect {
@@ -119,9 +141,9 @@ pub(super) fn button(kind: Kind, ic: Option<&'static Icon>, words: &str, key: im
     let (fill, over, ink) = match kind {
         Kind::Main => (accent(), accent().mix(text_primary(), 0.14), on_accent()),
         Kind::Plain => (bg_elevated(), bg_hover(), text_primary()),
-        Kind::Bare => (Color::TRANSPARENT, bg_elevated(), text_muted()),
+        Kind::Bare => (Color::TRANSPARENT, text_primary().alpha(0.08), text_muted()),
     };
-    row().key(key.into()).h(40.).px(if ic.is_some() { 14. } else { 17. }).gap(7.).center().radius(10.).fill(fill).hover(over)
+    row().key(key.into()).h(40.).px(if ic.is_some() { 14. } else { 17. }).gap(7.).center().radius(20.).fill(fill).hover(over)
         .press_scale(0.96).role("button").label(words.to_owned()).on_press(act)
         .children(ic.map(|i| icon(i, 16.).color(ink)))
         .child(say(words, 13.5, 560., ink))
@@ -141,7 +163,7 @@ pub(super) fn chips<const N: usize>(names: [&str; N], chosen: Option<usize>, key
 
 /// A group of settings.
 pub(super) fn group(rows: impl IntoIterator<Item = El>) -> El {
-    let mut card = col().w_full().px(20.).py(6.).radius(15.).fill(bg_surface()).border(1., border_subtle());
+    let mut card = col().w_full().px(20.).py(4.).radius(18.).fill(bg_surface());
     for (i, one) in rows.into_iter().enumerate() {
         card = card.child(if i == 0 { one } else { one.border_sides([1., 0., 0., 0.], border_subtle()) });
     }
@@ -264,15 +286,14 @@ pub(super) fn looks_like(steps: &[buadive_core::shortcuts::Step], answer: &str) 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tone { Pink, Blue, Amber, Green, Violet, Orange, Teal, Grey }
 
-/// A white sign on a small coloured tile.
+/// A sign in its own colour on a soft tile.
 pub(super) fn badge(ic: &'static Icon, tone: Tone, size: f32) -> El {
     let (top, low) = match tone {
         Tone::Pink => (0xFF8CC6, 0xF0287F), Tone::Blue => (0x62B6FF, 0x2563F0), Tone::Amber => (0xFFC83D, 0xEB7A00), Tone::Green => (0x4FE08F, 0x0C9A52),
         Tone::Violet => (0xB794FF, 0x6B3BEF), Tone::Orange => (0xFF9A62, 0xE23D28), Tone::Teal => (0x4FE3D2, 0x0B8C93), Tone::Grey => (0x9A9AA6, 0x575763),
     };
-    row().size(size, size).center().radius(size * 0.29).linear_gradient(std::f32::consts::PI, [(0., Color::srgb(top)), (1., Color::srgb(low))])
-        .border_gradient(1., Color::srgb(0xFFFFFF).alpha(0.35), Color::srgb(0xFFFFFF).alpha(0.04))
-        .child(icon(ic, size * 0.58).color(Color::srgb(0xFFFFFF)))
+    let color = Color::srgb(if is_dark() { top } else { low });
+    row().size(size, size).center().radius(size * 0.29).fill(color.alpha(0.15)).child(icon(ic, size * 0.58).color(color))
 }
 
 /// The sign for one step.
@@ -309,20 +330,28 @@ pub(super) fn play(size: f32) -> El {
     row().size(size, size).center().radius(size * 0.5).fill(Color::srgb(0xFFFFFF)).child(icon(&I_PLAY, size * 0.5).color(Color::srgb(0x111114)))
 }
 
-/// The soft light at the top of Home.
+/// The soft light behind the box on Home: the chosen colour, blue and violet.
 pub(super) fn glow(width: f32, height: f32) -> El {
     use std::collections::HashMap;
     static MADE: std::sync::OnceLock<parking_lot::Mutex<HashMap<(u8, u8, u8), &'static rune::Pixels>>> = std::sync::OnceLock::new();
-    let color = buadive_cursor::style::accent().light;
-    let picture = *MADE.get_or_init(Default::default).lock().entry(color).or_insert_with(|| {
-        let (w, h) = (240u32, 120u32);
+    let look = buadive_cursor::style::accent();
+    if look.name == "Plain" { return el(); }
+    let picture = *MADE.get_or_init(Default::default).lock().entry(look.light).or_insert_with(|| {
+        let (w, h) = (240u32, 104u32);
+        let lights = [((0.30, 0.50), look.light), ((0.68, 0.44), (91, 124, 255)), ((0.50, 0.66), (157, 107, 255))];
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
-                let (dx, dy) = (x as f32 / w as f32 * 2. - 1., y as f32 / h as f32);
-                let far = (dx * dx * 1.5 + dy * dy).sqrt().min(1.);
-                let soft = 1. - far * far * (3. - 2. * far);
-                rgba.extend([color.0, color.1, color.2, (soft * 62.) as u8]);
+                let (at_x, at_y) = (x as f32 / w as f32, y as f32 / h as f32);
+                let (mut sum, mut mixed) = (0f32, [0f32; 3]);
+                for ((cx, cy), (r, g, b)) in lights {
+                    let far = (((at_x - cx) / 0.32).powi(2) + ((at_y - cy) / 0.44).powi(2)).min(1.);
+                    let soft = (1. - far).powi(2);
+                    sum += soft;
+                    for (m, c) in mixed.iter_mut().zip([r, g, b]) { *m += soft * f32::from(c); }
+                }
+                let div = sum.max(0.001);
+                rgba.extend([(mixed[0] / div) as u8, (mixed[1] / div) as u8, (mixed[2] / div) as u8, (sum.min(1.) * 46.) as u8]);
             }
         }
         Box::leak(Box::new(rune::Pixels::from_rgba(w, h, rgba)))

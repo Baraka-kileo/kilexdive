@@ -11,12 +11,13 @@ pub struct Accent {
     pub deep: Rgb,
 }
 
-pub static ACCENTS: [Accent; 5] = [
+pub static ACCENTS: [Accent; 6] = [
     Accent { name: "Pink", main: (229, 53, 143), light: (247, 104, 176), deep: (212, 38, 128) },
     Accent { name: "Purple", main: (139, 92, 246), light: (172, 138, 252), deep: (118, 68, 226) },
     Accent { name: "Blue", main: (37, 124, 235), light: (92, 164, 250), deep: (24, 100, 208) },
     Accent { name: "Green", main: (18, 156, 104), light: (62, 194, 142), deep: (10, 130, 86) },
     Accent { name: "Orange", main: (232, 98, 30), light: (250, 146, 82), deep: (208, 78, 16) },
+    Accent { name: "Plain", main: (52, 52, 58), light: (236, 236, 240), deep: (30, 30, 34) },
 ];
 
 static CHOSEN: AtomicUsize = AtomicUsize::new(0);

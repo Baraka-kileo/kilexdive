@@ -142,9 +142,40 @@ pub fn delete(item: Downloaded) -> Result<()> {
     Folders::current().context("Missing local application folder")?.delete(item)
 }
 
+/// The pictures of a part of the screen that were kept when somebody asked for one: how many, and their size.
+fn cuttings_in(folder: &Path) -> Vec<(PathBuf, u64)> {
+    let Ok(all) = std::fs::read_dir(folder) else { return Vec::new() };
+    all.flatten().filter(|f| { let name = f.file_name().to_string_lossy().to_lowercase(); name.starts_with("snippet-") && name.ends_with(".png") })
+        .map(|f| (f.path(), f.metadata().map_or(0, |m| m.len()))).collect()
+}
+
+fn cuttings_folder() -> PathBuf { buadive_core::paths::config_root().join("BUADive-Computer").join("snippets") }
+
+pub fn cuttings() -> (usize, u64) {
+    let all = cuttings_in(&cuttings_folder());
+    (all.len(), all.iter().map(|f| f.1).sum())
+}
+
+/// Deletes these pictures and nothing else in that folder.
+pub fn delete_cuttings() -> Result<()> {
+    for (file, _) in cuttings_in(&cuttings_folder()) {
+        std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pictures_the_app_made_count_as_cuttings() {
+        let folder = scratch().base;
+        for name in ["snippet-1.png", "snippet-2.PNG", "holiday.png", "snippet-3.txt"] { std::fs::write(folder.join(name), b"1234").unwrap(); }
+        let found = cuttings_in(&folder);
+        assert_eq!((found.len(), found.iter().map(|f| f.1).sum::<u64>()), (2, 8));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     fn scratch() -> Folders {
         let base = std::env::temp_dir().join(format!("buadive-storage-{}", buadive_core::Uuid::new_v4()));

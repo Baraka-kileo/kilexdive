@@ -5,6 +5,7 @@ mod providers;
 mod settings;
 #[cfg(target_os = "macos")]
 pub(crate) use settings::permissions::reset_after_update;
+mod chat;
 mod timeline;
 use crate::i18n::{self, tr};
 use buadive_agent::{
@@ -96,21 +97,24 @@ static ICON_WIN_CLOSE: Icon = Icon {
 static DARK: AtomicBool = AtomicBool::new(true);
 fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
 fn shade(dark: u32, light: u32) -> Color { Color::srgb(if is_dark() { dark } else { light }) }
-fn bg_void() -> Color { shade(0x000000, 0xFFFFFF) }
-fn bg_sidebar() -> Color { shade(0x000000, 0xF7F7F9) }
-fn bg_surface() -> Color { shade(0x111113, 0xF6F6F8) }
-fn bg_elevated() -> Color { shade(0x1D1D20, 0xEAEAEE) }
-fn bg_hover() -> Color { shade(0x2A2A2F, 0xDFDFE5) }
+fn bg_void() -> Color { shade(0x212121, 0xFFFFFF) }
+fn bg_sidebar() -> Color { shade(0x181818, 0xF9F9F9) }
+fn bg_surface() -> Color { shade(0x2C2C2C, 0xF4F4F4) }
+fn bg_elevated() -> Color { shade(0x3A3A3A, 0xE8E8E8) }
+fn bg_hover() -> Color { shade(0x454545, 0xDEDEDE) }
+/// The box to write in, and what opens over the page.
+fn bg_field() -> Color { shade(0x303030, 0xFFFFFF) }
+fn bg_menu() -> Color { shade(0x353535, 0xFFFFFF) }
 /// The chosen one of a few small buttons.
-fn bg_chosen() -> Color { shade(0x3C3C43, 0xFFFFFF) }
-fn bg_code() -> Color { shade(0x0A0A0B, 0xF0F0F3) }
-fn border_subtle() -> Color { shade(0x222226, 0xE1E1E6) }
-fn border_strong() -> Color { shade(0x3A3A41, 0xCACAD2) }
-fn text_primary() -> Color { shade(0xF7F7F9, 0x141417) }
-fn text_muted() -> Color { shade(0xA3A3AD, 0x5F5F69) }
-fn text_dim() -> Color { shade(0x82828D, 0x74747F) }
-fn good() -> Color { shade(0x4ADE80, 0x15803D) }
-fn bad() -> Color { shade(0xF87171, 0xB91C1C) }
+fn bg_chosen() -> Color { shade(0x555555, 0xFFFFFF) }
+fn bg_code() -> Color { shade(0x1A1A1A, 0xECECEC) }
+fn border_subtle() -> Color { shade(0x383838, 0xE6E6E6) }
+fn border_strong() -> Color { shade(0x505050, 0xCDCDCD) }
+fn text_primary() -> Color { shade(0xF5F5F5, 0x0D0D0D) }
+fn text_muted() -> Color { shade(0xB9B9B9, 0x555555) }
+fn text_dim() -> Color { shade(0x949494, 0x707070) }
+fn good() -> Color { shade(0x62CF95, 0x14794A) }
+fn bad() -> Color { shade(0xFF8B80, 0xBA2D22) }
 /// The chosen colour, light enough on dark and dark enough on white.
 fn accent() -> Color {
     let a = buadive_cursor::style::accent();
@@ -127,6 +131,7 @@ fn link() -> Color {
     if is_dark() { accent().mix(Color::srgb(0xFFFFFF), 0.25) } else { Color::srgb_u8(r, g, b) }
 }
 
+static PICTURE_BUSY: AtomicBool = AtomicBool::new(false);
 /// The window should open on the page with all notes.
 pub static OPEN_NOTES: AtomicBool = AtomicBool::new(false);
 
@@ -962,6 +967,7 @@ impl CompanionState {
     fn refresh_downloads(&mut self) {
         if self.deps.is_some() {
             self.downloads = crate::install::storage::downloaded();
+            self.p.cuttings = crate::install::storage::cuttings();
         }
     }
 
@@ -1109,25 +1115,37 @@ impl CompanionState {
         });
     }
 
-    fn toggle_ultra_fast(&mut self) {
-        let next = !self.cfg_snapshot.ultra_fast_mode;
-        self.cfg_snapshot.set_ultra_fast_mode(next);
+    /// Careful, balanced or fast. A model that cannot think that much gets the nearest it has.
+    fn choose_speed(&mut self, card: usize) {
+        self.cfg_snapshot.set_speed(card);
+        self.fit_effort();
         self.commit_config(true);
         self.reconfigure_session();
-        if next {
-            let missing_mb = crate::install::ultra_fast_missing_mb();
-            let runtime_missing = buadive_providers::discover_dive_vision().server_exe.is_none();
-            if missing_mb > 0 || runtime_missing {
-                self.tab = ActiveTab::Settings;
-                self.settings_page = settings::AI;
-            } else if let Some(ref deps) = self.deps {
-                let reflex = deps.harness.local_reflex.clone();
-                deps.runtime.spawn(async move {
-                    let _ = reflex.warm_up().await;
-                });
-            }
-            self.prewarm_selected_provider();
+        self.prewarm_selected_provider();
+    }
+
+    fn fit_effort(&mut self) {
+        let can = settings::efforts_of(self);
+        let now = self.cfg_snapshot.reasoning_effort;
+        if can.is_empty() || can.contains(&now) { return; }
+        let rank = |e: &ReasoningEffort| [ReasoningEffort::None, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh].iter().position(|x| x == e).unwrap_or(0) as i32;
+        if let Some(near) = can.iter().min_by_key(|e| (rank(e) - rank(&now)).abs()) { self.cfg_snapshot.reasoning_effort = *near; }
+    }
+
+    /// Uses this model from now on, and its AI too if that is another one.
+    fn choose_model(&mut self, kind: &ProviderKind, id: &str) {
+        if *kind != self.cfg_snapshot.provider {
+            let account = self.cfg_snapshot.account_id(kind);
+            self.choose_account(kind.clone(), account);
+            // A sign-in that is going on keeps the AI as it was.
+            if *kind != self.cfg_snapshot.provider { return; }
         }
+        if self.cfg_snapshot.model != id { self.reset_byok_test(); }
+        self.cfg_snapshot.model = id.to_owned();
+        self.model_edit = TextEdit::new(id);
+        self.fit_effort();
+        self.commit_config(true);
+        self.prewarm_selected_provider();
     }
 
     fn install_reflex(&mut self) {
@@ -1897,13 +1915,13 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit(s.lang());
     let inner = match s.setup_page {
         Some(page) => pages::setup(s, page, &k),
-        None => row().w_full().fill(bg_void()).child(pages::menu(s)).child(col().grow(1.).shrink().min_w(0.).h_full().child(match s.tab {
-            ActiveTab::Home => pages::home(s, &k),
-            ActiveTab::Activity => pages::activity_page(s, &k),
+        None => row().w_full().h_full().child(chat::menu(s)).child(col().grow(1.).shrink().min_w(0.).h_full().child(build_custom_titlebar(s)).child(match s.tab {
+            ActiveTab::Home => chat::home(s, &k),
+            ActiveTab::Activity => chat::past(s, &k),
             ActiveTab::Timeline => pages::runs_page(s, &k),
-            ActiveTab::Notes => pages::notes_page(s, &k),
-            ActiveTab::Shortcuts => pages::shortcuts_page(s, &k),
-            ActiveTab::Learn => pages::learn(s),
+            ActiveTab::Notes => pages::saved(s, pages::notes_page(s, &k)),
+            ActiveTab::Shortcuts => pages::saved(s, pages::shortcuts_page(s, &k)),
+            ActiveTab::Learn => pages::saved(s, pages::learn(s)),
             ActiveTab::Settings => settings::page(s, &k),
             ActiveTab::Tests => settings::tests::build_tests_pane(s, &k),
         })),
@@ -1912,9 +1930,10 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         .child(row().key("toast-banner").role("status").label(words.clone()).px(18.).py(11.).radius(13.).fill(text_primary()).child(parts::say(words.clone(), 13.5, 540., bg_void()).wrap().shrink().min_w(0.)))
         .pin(Some(0.), None, Some(0.), Some(22.)));
     col().w_full().h_full().fill(bg_void())
-        .child(build_custom_titlebar(s))
+        .children(s.setup_page.is_some().then(|| build_custom_titlebar(s)))
         .child(inner.grow(1.0).shrink().min_h(0.0))
         .children(toast)
+        .children(chat::pickers(s, &k))
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -2172,7 +2191,13 @@ fn sidebar_model_name(s: &CompanionState, model_id: &str) -> String {
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if !s.recording_hotkey {
-        return false;
+        if ev.key == Key::Escape && s.p.picker.take().is_some() { return true; }
+        if s.setup_page.is_some() || ev.mods.alt || ev.mods.shift { return false; }
+        return match ev.key {
+            Key::Command('n') => { s.new_task(); true }
+            Key::Command('k') => { s.search_tasks(); true }
+            _ => false,
+        };
     }
     #[cfg(target_os = "linux")]
     if s.tab == ActiveTab::Settings && s.settings_page == settings::AI && s.jev_key.edit.focused {
@@ -2447,6 +2472,15 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                     let running = pulse_deps.harness.status().running;
                     let listening = pulse_deps.voice.is_listening();
+                    // "Live picture": about once a second, kept only in memory and gone with the task.
+                    if running && beat % 8 == 0 && pulse_deps.config.read().chat_style == 1 && !PICTURE_BUSY.swap(true, Ordering::SeqCst) {
+                        let (to, cfg) = (pulse_handle.clone(), pulse_deps.config.read().clone());
+                        tokio::task::spawn_blocking(move || {
+                            let picture = chat::picture_of_work(&cfg);
+                            PICTURE_BUSY.store(false, Ordering::SeqCst);
+                            if let Some(picture) = picture { to.update(move |s, _| if s.live_status.running { s.p.picture = Some(picture); }); }
+                        });
+                    }
                     let open_req = pulse_deps
                         .open_companion_signal
                         .swap(false, Ordering::SeqCst)
@@ -2500,6 +2534,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                                 s.voice_ui = capture_state(pulse_voice, deps.voice.is_listening());
                             }
                             s.p.watching |= running;
+                            if !running { s.p.picture = None; }
                             if !running && was_running { s.sync_from_live(); }
                         });
                     }
@@ -2539,7 +2574,11 @@ impl CompanionState {
         self.voice_ui.listening = false;
         let screen = screen.strip_suffix("-light").map_or(screen, |name| { self.cfg_snapshot.theme = "light".into(); name });
         match screen {
-            "activity" => self.tab = ActiveTab::Activity,
+            "activity" => { self.tab = ActiveTab::Activity; self.p.task_open = Some("example-2".into()); self.p.unfolded = true; }
+            "search" => self.tab = ActiveTab::Activity,
+            "slim" => self.cfg_snapshot.slim_menu = true,
+            "model-picker" => self.p.picker = Some("ask-model"),
+            "speed-picker" => self.p.picker = Some("ask-speed"),
             "notes" => {
                 self.tab = ActiveTab::Notes;
                 let note = |n: u8, hours: i64, text: &str, from: &str| buadive_core::kept::Note {
@@ -2553,10 +2592,12 @@ impl CompanionState {
             "new-shortcut" => { self.begin_shortcut(Some("example-1".into())); self.p.when = 3; }
             "learn" => self.tab = ActiveTab::Learn,
             "listening" => { self.voice_ui.listening = true; self.voice_ui.rms_level = 0.05; self.voice_ui.partial_transcript = "find the best price for".into(); }
-            "running" | "finished" => {
+            "running" | "running-picture" | "running-line" | "finished" => {
+                self.cfg_snapshot.chat_style = match screen { "running-picture" => 1, "running-line" => 2, _ => 0 };
+                if screen == "running-picture" { self.p.picture = Some(parts::scene_pixels(parts::Scene::Plan).clone()); }
                 self.p.watching = true;
                 self.p.now = self.p.tasks.first().cloned();
-                self.live_status.running = screen == "running";
+                self.live_status.running = screen != "finished";
                 self.live_status.goal = "Open my morning pages".into();
                 self.live_status.tool_text = "Opening the calendar".into();
             }
@@ -2577,6 +2618,11 @@ impl CompanionState {
                 providers::trace_engine::preview_waiting(self);
             }
             name => {
+                if let Some(layout) = name.strip_prefix("settings-").and_then(|n| ["side", "tabs", "one"].iter().position(|l| *l == n)) {
+                    self.cfg_snapshot.settings_layout = layout as u8;
+                    self.tab = ActiveTab::Settings;
+                    return;
+                }
                 let at = match name {
                     "ai" => settings::AI,
                     "voice" => settings::VOICE,
@@ -2615,7 +2661,7 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     state.show_example(screen);
     let w_pt = 1180.0f32;
     // Long pages are shown whole.
-    let h_pt = if matches!(screen.trim_end_matches("-light"), "look" | "control" | "add-account" | "home" | "learn") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
+    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
     let scale = 1.5f32;
     let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
         Ok(value) => {
@@ -2627,6 +2673,8 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     let mut rt = preview_runtime(state, (w_pt, h_pt), scale);
     rt.frame(0.0);
     rt.frame(0.1);
+    // The moving example in Look shows its click and its answer a little later.
+    if screen.starts_with("look") { for n in 2..=35 { rt.frame(f64::from(n) * 0.1); } }
     let px_w = (w_pt * scale).round() as u32;
     let px_h = (h_pt * scale).round() as u32;
     let stride = px_w as usize * 4;
@@ -3410,17 +3458,90 @@ mod tests {
     }
 
     #[test]
-    fn ultra_fast_mode_turns_on_and_off_in_settings() {
-        let mut rt = settings_at(settings::AI, |_| {});
-        assert!(!rt.state.cfg_snapshot.ultra_fast_mode);
-        rt.click("sw-ultra-fast");
-        assert!(rt.state.cfg_snapshot.ultra_fast_mode);
-        assert!(rt.state.cfg_snapshot.realtime_mode);
-        assert!(rt.state.cfg_snapshot.local_reflex_enabled);
-        assert!(rt.state.cfg_snapshot.onejev_enabled);
+    fn one_choice_sets_how_fast_it_works() {
+        let mut rt = settings_at(settings::AI, |s| s.cfg_snapshot.codex_fast = false);
+        rt.click("speed-2");
+        let cfg = rt.state.cfg_snapshot.clone();
+        assert_eq!(cfg.speed(), Some(2));
+        assert!(cfg.realtime_mode && cfg.speculative_thought_nav && cfg.streaming_execution);
+        // What costs more, or sends nothing of the user's rules, is its own choice.
+        assert!(!cfg.codex_fast);
+        assert_eq!(cfg.cli_isolation, AppConfig::default().cli_isolation);
         rt.frame(0.3);
-        rt.click("sw-ultra-fast");
-        assert!(!rt.state.cfg_snapshot.ultra_fast_mode);
+        rt.click("speed-1");
+        assert_eq!(rt.state.cfg_snapshot.speed(), Some(1));
+        assert!(!rt.state.cfg_snapshot.realtime_mode);
+    }
+
+    #[test]
+    fn speed_and_model_are_chosen_from_the_box_on_home() {
+        let mut state = CompanionState::preview_demo();
+        for p in &mut state.providers { p.installed = true; p.signed_in = Some(true); }
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        rt.click("ask-speed");
+        rt.frame(0.2);
+        rt.click("pick-speed-2");
+        rt.frame(0.4);
+        assert_eq!(rt.state.cfg_snapshot.speed(), Some(2));
+        assert!(rt.find("pick-speed-2").is_none());
+        rt.click("ask-model");
+        rt.frame(0.6);
+        // A model of another AI changes the AI too.
+        let other = rt.state.providers.iter().find(|p| p.kind != rt.state.cfg_snapshot.provider && !p.kind.is_byok()).unwrap().kind.clone();
+        let id = fallback_models(&other)[0].id.clone();
+        rt.update(|s, _| s.choose_model(&other, &id));
+        assert_eq!((&rt.state.cfg_snapshot.provider, &rt.state.cfg_snapshot.model), (&other, &id));
+        rt.key(Key::Escape.into());
+        rt.frame(0.8);
+        assert!(rt.state.p.picker.is_none());
+    }
+
+    #[test]
+    fn every_look_of_the_chat_and_of_settings_can_be_drawn() {
+        for look in 0..3 {
+            let mut state = CompanionState::preview_demo();
+            state.show_example("running");
+            state.cfg_snapshot.chat_style = look;
+            let mut rt = preview_runtime(state, (1140., 720.), 1.);
+            rt.frame(0.);
+            assert!(rt.find("job-stop").is_some(), "{look}");
+            rt.update(|s, _| { s.live_status.running = false; s.p.now.as_mut().unwrap().ok = Some(true); });
+            rt.frame(0.1);
+            assert!(rt.find("job-stop").is_none());
+            rt.click("work-fold");
+            rt.frame(0.2);
+            assert!(rt.state.p.unfolded);
+
+            let mut rt = settings_at(settings::LOOK, |s| s.cfg_snapshot.settings_layout = look);
+            assert!(rt.find("sw-cursor").is_some());
+            rt.click("layout-1");
+            assert_eq!(rt.state.cfg_snapshot.settings_layout, 1);
+            rt.frame(0.2);
+            rt.click(&format!("section-{}", settings::BAR));
+            assert_eq!(rt.state.settings_page, settings::BAR);
+        }
+    }
+
+    #[test]
+    fn the_side_list_opens_old_tasks_and_starts_new_ones() {
+        let mut state = CompanionState::preview_demo();
+        state.show_example("home");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        rt.click("old-example-3");
+        rt.frame(0.1);
+        assert_eq!((rt.state.tab, rt.state.p.task_open.as_deref()), (ActiveTab::Activity, Some("example-3")));
+        rt.click("menu-New task");
+        rt.frame(0.2);
+        assert_eq!(rt.state.tab, ActiveTab::Home);
+        rt.click("menu-Saved");
+        rt.frame(0.3);
+        assert_eq!(rt.state.tab, ActiveTab::Notes);
+        rt.click("saved-1");
+        assert_eq!(rt.state.tab, ActiveTab::Shortcuts);
+        rt.click("side-toggle");
+        assert!(rt.state.cfg_snapshot.slim_menu);
     }
 
     #[test]

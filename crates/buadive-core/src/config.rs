@@ -964,6 +964,15 @@ pub struct AppConfig {
     pub click_effect: u8,
     #[serde(default)]
     pub reply_bubbles: bool,
+    /// How a task looks in the window while it runs: 0 timeline, 1 live picture, 2 one quiet line
+    #[serde(default)]
+    pub chat_style: u8,
+    /// Where the groups of Settings are: 0 a list at the side, 1 tabs, 2 all on one page
+    #[serde(default)]
+    pub settings_layout: u8,
+    /// The list at the side of the window shows only its signs
+    #[serde(default)]
+    pub slim_menu: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -1043,6 +1052,9 @@ impl Default for AppConfig {
             live_word_steer: false,
             pointer_context: true,
             reply_bubbles: false,
+            chat_style: 0,
+            settings_layout: 0,
+            slim_menu: false,
             answers_on_screen: true,
             theme: default_theme(),
             accent: default_accent(),
