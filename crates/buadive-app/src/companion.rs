@@ -1143,6 +1143,8 @@ impl CompanionState {
         self.commit_config(true);
         self.reconfigure_session();
         self.prewarm_selected_provider();
+        // Nothing would seem to happen with a model that cannot think as much as Careful asks for.
+        if self.speed_card() != Some(card) { self.toast = Some(i18n::say("This model cannot think longer. It works as Balanced.").into()); }
     }
 
     /// The speed card that fits what is set, also for a model that cannot think as much as the card says.
