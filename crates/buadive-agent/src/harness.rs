@@ -4848,7 +4848,7 @@ impl AgentHarness {
                             && !(cfg.wait_for_my_hands && hands.are_busy());
                         let picked = id.is_some();
                         quick_press = id.filter(|_| still_fits)
-                            .and_then(|id| crate::quick::press(&id, plan_snap.as_ref()?));
+                            .and_then(|id| crate::quick::press(&id, &input.text, plan_snap.as_ref()?));
                         let why = match (&quick_press, picked) {
                             (None, true) if !still_fits => ", but the screen or the words had changed",
                             (None, true) => ", but that one needs care, so the main AI does it",

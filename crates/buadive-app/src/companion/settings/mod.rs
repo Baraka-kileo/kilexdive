@@ -9,21 +9,24 @@ use crate::install::storage::Downloaded;
 pub(super) mod permissions;
 pub(super) mod tests;
 
-pub(super) const AI: usize = 0;
-pub(super) const VOICE: usize = 1;
-pub(super) const CONTROL: usize = 2;
-pub(super) const BAR: usize = 3;
-pub(super) const LOOK: usize = 4;
-pub(super) const PRIVACY: usize = 5;
-pub(super) const STORAGE: usize = 6;
-pub(super) const ABOUT: usize = 7;
+/// Their rules and what it knows about them.
+pub(super) const MINE: usize = 0;
+pub(super) const AI: usize = 1;
+pub(super) const VOICE: usize = 2;
+pub(super) const CONTROL: usize = 3;
+pub(super) const BAR: usize = 4;
+pub(super) const LOOK: usize = 5;
+pub(super) const PRIVACY: usize = 6;
+pub(super) const STORAGE: usize = 7;
+pub(super) const ABOUT: usize = 8;
 
-static SECTIONS: [(&str, &Icon); 8] = [
-    ("AI and speed", &I_BRAIN), ("Voice", &I_MIC), ("Control", &I_TAP), ("Bar", &I_WINDOW), ("Look", &I_LOOK), ("Privacy", &I_LOCK), ("Storage", &I_FOLDER), ("About", &I_GEAR),
+static SECTIONS: [(&str, &Icon); 9] = [
+    ("Personalization", &I_SAVED), ("AI and speed", &I_BRAIN), ("Voice", &I_MIC), ("Control", &I_TAP), ("Bar", &I_WINDOW), ("Look", &I_LOOK), ("Privacy", &I_LOCK), ("Storage", &I_FOLDER), ("About", &I_GEAR),
 ];
 
 /// For the search: each setting, other words for it, and its section.
 const FIND: &[(&str, &str, usize)] = &[
+    ("My rules", "memory remember personal personalize always when", MINE), ("About me", "memory personal personalize name profile know", MINE), ("Use my memory", "pause off remember", MINE), ("Bring my memory", "import chatgpt claude gemini", MINE),
     ("Which AI", "claude chatgpt codex google gemini cursor provider sign in", AI), ("Model", "sonnet haiku gpt exact name", AI), ("Thinking", "effort reasoning", AI), ("Quick helper", "small ai brain jev", AI),
     ("Accounts", "sign out second login switch", AI), ("Your own key", "api openai anthropic endpoint", AI), ("Look for new models", "refresh models discover", AI),
     ("Speed", "ultra-fast ultra fast quick faster careful balanced real-time realtime", AI), ("Act while it answers", "faster stream actions start before finishes thinking", AI),
@@ -92,7 +95,7 @@ fn use_choices(s: &mut CompanionState) {
 }
 
 fn section(s: &CompanionState, k: &Kit, at: usize) -> El {
-    match at { AI => ai(s, k), VOICE => voice(s, k), CONTROL => control(s, k), BAR => bar(s, k), LOOK => look(s, k), PRIVACY => privacy(s, k), STORAGE => storage(s, k), _ => about(s, k) }
+    match at { MINE => super::memory::section(s, k), AI => ai(s, k), VOICE => voice(s, k), CONTROL => control(s, k), BAR => bar(s, k), LOOK => look(s, k), PRIVACY => privacy(s, k), STORAGE => storage(s, k), _ => about(s, k) }
 }
 
 pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
@@ -991,7 +994,7 @@ fn about(s: &CompanionState, k: &Kit) -> El {
 #[test]
 fn the_search_finds_every_section_and_what_people_call_things() {
     let finds = |words: &str, name: &str| FIND.iter().any(|(n, more, _)| n.contains(name) && words.split_whitespace().all(|w| n.to_lowercase().contains(w) || more.contains(w)));
-    for (words, name) in [("hold", "Hold to talk"), ("wake", "Wake it"), ("bottom", "Where the bar is"), ("storage", "Downloads"), ("ultra", "Speed"), ("live typing", "Start while I type"), ("timeline", "Pictures of each step"), ("good morning", "Greetings"), ("snippets", "Kept pictures"), ("romanian", "Language you speak"),
+    for (words, name) in [("hold", "Hold to talk"), ("wake", "Wake it"), ("bottom", "Where the bar is"), ("storage", "Downloads"), ("ultra", "Speed"), ("live typing", "Start while I type"), ("timeline", "Pictures of each step"), ("good morning", "Greetings"), ("memory", "My rules"), ("personalize", "About me"), ("snippets", "Kept pictures"), ("romanian", "Language you speak"),
         ("speech only", "When to show"), ("timeline", "Every run"), ("permissions", "Permissions"), ("refresh", "Look for new models"), ("noise", "Raw microphone"), ("interface", "Language of this app")] {
         assert!(finds(words, name), "{words}");
     }

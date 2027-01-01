@@ -2,6 +2,7 @@ mod accounts;
 mod greet;
 mod memory;
 mod pages;
+mod pet;
 mod parts;
 mod providers;
 mod settings;
@@ -155,8 +156,6 @@ pub enum ActiveTab {
     Notes,
     Shortcuts,
     Learn,
-    /// What it knows about the user.
-    Memory,
     Settings,
     /// Every run with all its events.
     Timeline,
@@ -991,6 +990,7 @@ impl CompanionState {
         self.p.settings_find = TextEdit::new("");
         if let Some(at) = at { self.settings_page = at; }
         self.p.only = at;
+        if self.deps.is_some() { self.refresh_memory(); }
         self.refresh_downloads();
     }
 
@@ -1971,7 +1971,6 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
             ActiveTab::Notes => pages::saved(s, pages::notes_page(s, &k)),
             ActiveTab::Shortcuts => pages::saved(s, pages::shortcuts_page(s, &k)),
             ActiveTab::Learn => pages::saved(s, pages::learn(s)),
-            ActiveTab::Memory => pages::saved(s, memory::page(s, &k)),
             ActiveTab::Settings => settings::page(s, &k),
             ActiveTab::Tests => settings::tests::build_tests_pane(s, &k),
         })),
@@ -2501,6 +2500,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let pulse_handle = ready_handle.clone();
             let pulse_deps = Arc::clone(&ready_deps);
             let pulse_rt = pulse_deps.runtime.clone();
+            pulse_rt.spawn(pet::live(Arc::clone(&ready_deps)));
             pulse_rt.spawn(async move {
                 let mut was_active = false;
                 let mut was_running = false;
@@ -2518,9 +2518,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut asks_first = pulse_deps.config.read().confirm_dialog_enabled;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
-                    // The face on Home blinks now and then.
-                    beat = (beat + 1) % 43;
-                    if beat <= 1 { pulse_handle.update(move |s, _| if s.tab == ActiveTab::Home { s.p.blink = beat == 0; }); }
+                    beat = beat.wrapping_add(1);
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
                         pulse_handle.quit();
                         break;
@@ -3718,11 +3716,11 @@ mod tests {
             rt.click(&format!("ui-language-{}", at(lang)));
             rt.frame(0.1);
             assert_eq!(rt.state.cfg_snapshot.ui_language, lang);
-            for page in settings::AI..=settings::ABOUT {
+            for page in settings::MINE..=settings::ABOUT {
                 rt.update(|s, _| s.settings_page = page);
                 rt.frame(0.1);
             }
-            for tab in [ActiveTab::Home, ActiveTab::Activity, ActiveTab::Timeline, ActiveTab::Notes, ActiveTab::Shortcuts, ActiveTab::Learn, ActiveTab::Memory, ActiveTab::Tests] {
+            for tab in [ActiveTab::Home, ActiveTab::Activity, ActiveTab::Timeline, ActiveTab::Notes, ActiveTab::Shortcuts, ActiveTab::Learn, ActiveTab::Tests] {
                 rt.update(|s, _| s.tab = tab);
                 rt.frame(0.1);
             }

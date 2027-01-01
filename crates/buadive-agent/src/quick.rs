@@ -16,6 +16,24 @@ fn is_something_else(text: &str) -> bool {
     STARTS.contains(&first)
 }
 
+/// "I can leave at any time" tells something, and no button is meant. "I want the red one" does ask for one.
+fn is_a_remark(words: &[String]) -> bool {
+    let at = |i: usize| words.get(i).map_or("", String::as_str);
+    let asks = ["want", "need", "wanna", "would", "d", "said", "meant", "mean"];
+    matches!(at(0), "i" | "im" | "ive" | "my" | "we" | "they" | "he" | "she" | "maybe" | "because") && !asks.contains(&at(1))
+}
+
+/// Buttons that take away what was done on a page. They are pressed only when the user says so.
+fn takes_away(name: &str) -> Option<&'static [&'static str]> {
+    const KINDS: &[&[&str]] = &[
+        &["reset", "restart", "start over", "clear", "empty", "erase", "wipe"], &["discard", "abandon", "don't save"], &["remove", "delete", "trash"],
+        &["cancel", "close", "exit", "quit", "leave", "end"], &["log out", "logout", "sign out", "disconnect"], &["undo", "revert", "restore"],
+    ];
+    let name = name.to_lowercase();
+    let name: Vec<&str> = name.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    KINDS.iter().find(|kind| kind.iter().any(|k| { let k: Vec<&str> = k.split(' ').collect(); name.windows(k.len()).any(|part| part == k) })).copied()
+}
+
 /// The question for the quick brain, if this request may be a single press on this screen.
 pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot) -> Option<QuickAsk> {
     let words = input.text.split_whitespace().count();
@@ -25,7 +43,7 @@ pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot) -> Option<QuickAsk> {
     if !crate::pointing::pointing_words(&spoken).is_empty() {
         return None;
     }
-    if !input.is_final || !(1..=MOST_WORDS).contains(&words) || is_something_else(&input.text)
+    if !input.is_final || !(1..=MOST_WORDS).contains(&words) || is_something_else(&input.text) || is_a_remark(&spoken)
         || buadive_uia::is_self_process(&snap.window.process_name)
         || crate::agenda::actions_named(&input.text).is_some_and(|n| n > 1)
         || crate::local::location_query(&input.text).is_some()
@@ -48,8 +66,12 @@ pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot) -> Option<QuickAsk> {
 }
 
 /// The press itself. What our own rules call risky still goes through the main AI and its question.
-pub(crate) fn press(id: &str, snap: &UiSnapshot) -> Option<crate::local::LocalLaunch> {
+pub(crate) fn press(id: &str, said: &str, snap: &UiSnapshot) -> Option<crate::local::LocalLaunch> {
     let node = snap.nodes.iter().find(|n| n.id == id)?;
+    if let Some(kind) = takes_away(&node.name) {
+        let said = format!(" {} ", said.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "));
+        if !kind.iter().any(|k| said.contains(&format!(" {k} "))) { return None; }
+    }
     let args = serde_json::json!({"id": node.id, "name": node.name});
     (!buadive_providers::always_needs_a_yes("click", &args) && !buadive_providers::is_consequential_step("click", &args))
         .then_some(crate::local::LocalLaunch { tool: "click", args, has_trailing_clause: false })
@@ -101,8 +123,19 @@ mod tests {
     #[test]
     fn risky_buttons_are_left_to_the_main_ai() {
         let snap = screen(&[("e1", "btn", "Send"), ("e2", "btn", "Mute")]);
-        assert!(press("e1", &snap).is_none());
-        assert_eq!(press("e2", &snap).unwrap().args["id"], "e2");
-        assert!(press("e9", &snap).is_none());
+        assert!(press("e1", "send", &snap).is_none());
+        assert_eq!(press("e2", "mute", &snap).unwrap().args["id"], "e2");
+        assert!(press("e9", "mute", &snap).is_none());
+    }
+
+    #[test]
+    fn a_remark_presses_nothing_and_reset_has_to_be_said() {
+        let snap = screen(&[("e1", "btn", "Reset"), ("e2", "btn", "Any time"), ("e3", "btn", "Close tab"), ("e4", "btn", "Restart later")]);
+        for text in ["I can departure anytime.", "My sister is coming", "We leave at five"] { assert!(ask(&said(text), &snap).is_none(), "{text}"); }
+        for text in ["I want the red one", "reset it"] { assert!(ask(&said(text), &snap).is_some(), "{text}"); }
+        assert!(press("e1", "so continue looking", &snap).is_none());
+        assert!(press("e1", "clear the form please", &snap).is_some());
+        assert!(press("e3", "the next one", &snap).is_none() && press("e3", "close it", &snap).is_some());
+        assert!(press("e2", "the first one", &snap).is_some());
     }
 }

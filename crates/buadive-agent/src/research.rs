@@ -824,8 +824,29 @@ pub(crate) fn instead(step: &mut buadive_providers::PlannedStep, said: &str, res
     }
 }
 
+/// The user asks about what they have in front of them, or what is theirs. The web does not know that.
+fn is_about_the_screen(said: &str) -> bool {
+    const HERE: &[&str] = &["on my screen", "on the screen", "this page", "this tab", "this window", "this email", "this message", "this document", "this file", "this chat", "this app", "this form",
+        "in here", "on here", "my email", "my emails", "my inbox", "my messages", "my calendar", "my files", "my downloads", "my folder", "my subscriptions", "my notes", "my desktop"];
+    const WEB: &[&str] = &["research", "google", "online", "internet", "web", "search", "look up", "price", "prices", "news", "latest", "true", "compare", "tafuta", "mtandaoni"];
+    let said = format!(" {} ", words(&said.to_lowercase()).collect::<Vec<_>>().join(" "));
+    let has = |all: &[&str]| all.iter().any(|w| said.contains(&format!(" {w} ")));
+    has(HERE) && !has(WEB)
+}
+
+/// The request that was told so already. If the AI still wants the web for it, it has a reason.
+static TOLD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 /// The tool as a step of the job. `stopped` ends when the user says stop.
 pub(crate) async fn step(args: &Value, stopped: impl Future<Output = ()>) -> Result<ExecutedAction> {
+    let said = crate::opening::words();
+    if is_about_the_screen(&said) {
+        let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+        if *told != said {
+            *told = said;
+            return Err(anyhow!("The answer is on the screen or in the user's own apps, not on the web. Read it there."));
+        }
+    }
     if let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty())
         && !may_read(url, &crate::opening::words())
     {
@@ -934,6 +955,14 @@ mod tests {
             ("a picture of a lion", "https://www.google.com/search?q=lion&tbm=isch", 0),
             ("songs by zuchu", "https://www.youtube.com/results?search_query=zuchu", 0)] {
             assert_eq!(after(said, url, researched).tool, "open_url", "{said} {url}");
+        }
+    }
+
+    #[test]
+    fn what_is_on_the_screen_is_not_looked_up_on_the_web() {
+        for said in ["What does this page say?", "Summarize what is on my screen", "Which of my subscriptions are about Forex?", "read my emails"] { assert!(is_about_the_screen(said), "{said}"); }
+        for said in ["Petrol price today", "List some national parks in Tanzania", "Is this page true?", "Compare this page with other shops online", "Find the price of this on my screen", "who won the match"] {
+            assert!(!is_about_the_screen(said), "{said}");
         }
     }
 

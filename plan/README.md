@@ -97,6 +97,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [68. Memory: how I do jobs](tasks/68-memory-recipes.md) (L, after 67)
 - [ ] [69. What the user found in version 35](tasks/69-first-try-of-version-35.md) (M, after 64)
 - [ ] [70. The whole path of a task, with small pictures, and greetings](tasks/70-timeline-greetings.md) (M, after 69)
+- [ ] [71. What the user found in versions 36 and 37](tasks/71-second-try.md) (M, after 70)
 
 ## Behind the plan
 - [Working preview of the look](reference/feel-preview.html): download and open in a browser

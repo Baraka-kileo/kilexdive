@@ -88,7 +88,7 @@ pub(super) fn menu(s: &CompanionState) -> El {
     let brand = if slim { row().w_full().h(44.).center().child(toggle) } else {
         row().w_full().h(44.).pl(9.).gap(9.).items_center().child(row().grow(1.).h_full().gap(9.).items_center().window_drag().child(face(25., mood(s))).child(say(NAME, 16., 640., text_primary()))).child(toggle)
     };
-    let saved = matches!(s.tab, ActiveTab::Notes | ActiveTab::Shortcuts | ActiveTab::Learn | ActiveTab::Memory);
+    let saved = matches!(s.tab, ActiveTab::Notes | ActiveTab::Shortcuts | ActiveTab::Learn);
     let top = col().w_full().gap(1.)
         .child(item("New task", &I_PEN, "Ctrl N", s.tab == ActiveTab::Home && !s.live_status.running && !s.p.watching, |s| s.new_task()))
         .child(item("Search", &I_SEARCH, "Ctrl K", s.tab == ActiveTab::Activity && s.p.task_open.is_none(), |s| s.search_tasks()))
@@ -246,7 +246,7 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
         [side().child(head("Your last tasks", el())).children(old), side().child(head("Try this", others)).children((0..4).map(idea))]
     });
     let inside = col().w_full().px(28.).pt(20.).pb(40.).items_center()
-        .child(living_face(74., mood(s), s.p.blink)).child(el().h(14.))
+        .child(pet::living(s, "living-face", 112.)).child(el().h(4.))
         .child(say(if s.voice_ui.listening { i18n::say("I’m listening").to_string() } else { greet::greeting(s) }, 30., 620., text_primary())).child(el().h(24.))
         .child(big_box(s, k)).child(col().w_full().max_w(720.).gap(10.).pt(14.).children(notices(s))).child(below);
     el().w_full().grow(1.).shrink().min_h(0.)
@@ -533,7 +533,7 @@ fn fold(s: &CompanionState, words: El, key: &'static str) -> El {
 fn work(s: &CompanionState, t: &Task, now: &str) -> El {
     let live = s.p.picture.as_ref().map(|picture| col().key("live-picture").w_full().radius(18.).clip_rounded(18.).fill(bg_surface())
         .child(el().w_full().h(270.).fill(bg_code()).pixels_fit(picture, rune::SurfaceFit::Fit))
-        .child(row().w_full().px(16.).py(11.).gap(12.).items_center().child(spinner(14.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet("Live"))));
+        .child(row().w_full().px(16.).py(11.).gap(12.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet("Live"))));
     // The newest line is under the picture, so the path does not say it again.
     let path = timeline_of(s, t, live.is_none().then_some(now));
     col().w_full().gap(14.).children(live).child(path)
@@ -552,7 +552,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
         inside = inside.child(work(s, t, now));
     } else {
         let head = match t.ok {
-            None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(spinner(16.)).child(alive("One moment", 15.))),
+            None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive("One moment", 15.))),
             _ if t.steps.is_empty() && t.done.is_empty() => (t.ok != Some(true)).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
             ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) { text_muted() } else { bad() }), "work-fold")),
         };

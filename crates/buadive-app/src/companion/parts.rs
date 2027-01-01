@@ -57,16 +57,6 @@ static EYES_HAPPY: Icon = Icon { name: "doable-eyes-happy", view: 100.0, body: r
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mood { Calm, Listening, Happy }
 
-static EYES_SHUT: Icon = Icon { name: "doable-eyes-shut", view: 100.0, body: r#"<path d="M50 38H60M65 38H75" stroke="currentColor" stroke-width="4.5" stroke-linecap="round"/>"# };
-
-/// The large face on Home. It breathes and blinks.
-pub(super) fn living_face(size: f32, mood: Mood, shut: bool) -> El {
-    el().size(size, size).key("living-face").looping(rune::LoopSpec::scale(3.8, 0., 0.975, 1.03).fps(24.))
-        .child(if shut && mood == Mood::Calm {
-            el().size(size, size).child(icon(&FACE, size).color(accent()).absolute(0., 0.)).child(icon(&EYES_SHUT, size).color(Color::srgb(0x2A0616)).absolute(0., 0.))
-        } else { face(size, mood) })
-}
-
 pub(super) fn face(size: f32, mood: Mood) -> El {
     let eyes = match mood { Mood::Calm => &EYES, Mood::Listening => &EYES_WIDE, Mood::Happy => &EYES_HAPPY };
     el().size(size, size)

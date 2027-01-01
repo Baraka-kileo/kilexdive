@@ -1,6 +1,6 @@
-//! The page with the user's memory: their rules, the page about them, and how jobs go well. What another AI
+//! "Personalization" in Settings: their rules, the page about them, and how jobs go well. What another AI
 //! knows about them can be brought here.
-use super::pages::{delete, sheet, title};
+use super::pages::delete;
 use super::parts::*;
 use super::*;
 use buadive_core::mine::{self, Ask, Mine, Rule, ABOUT_WORDS};
@@ -39,7 +39,7 @@ impl CompanionState {
     pub(super) fn open_memory(&mut self, rule: &str) {
         self.setup_page = None;
         if rule == mine::COMMANDS { self.tab = ActiveTab::Shortcuts; return; }
-        self.tab = ActiveTab::Memory;
+        self.open_settings(Some(settings::MINE));
         self.refresh_memory();
         let found = self.mem.mine.rules.iter().find(|r| r.id == rule).cloned();
         if let Some(rule) = found { self.edit_rule(Some(&rule)); }
@@ -143,7 +143,7 @@ fn rule_line(r: &Rule) -> El {
         .child(tag(if r.place.is_empty() { i18n::say(EVERYTHING) } else { &r.place }))
 }
 
-pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
+pub(super) fn section(s: &CompanionState, k: &Kit) -> El {
     let m = &s.mem.mine;
     let bring = button(Kind::Plain, None, "Bring my memory", "bring", |s| { s.mem.bring = 1; s.mem.answer = TextEdit::new(""); });
     let pause = switch("Use my memory", "Turn it off and nothing is used or saved. What is here stays.", m.on, "memory-on", |s| { let on = !s.mem.mine.on; changed(mine::set_on(on), s); }, k);
@@ -157,7 +157,7 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
     let typed = s.mem.about.text.trim() != m.about.trim();
     let words = if count > ABOUT_WORDS { format!("{count} of {ABOUT_WORDS} words. Too long, please shorten it.") } else { format!("{count} of {ABOUT_WORDS} words") };
     let mut inside = col().w_full().gap(26.)
-        .child(col().w_full().child(title("Memory", "What it knows about you and how you want things done. It stays on this computer.", bring)).child(group([pause])))
+        .child(col().w_full().gap(14.).child(row().w_full().gap(16.).items_center().child(quiet("What it knows about you and how you want things done. It stays on this computer.").wrap().grow(1.).shrink().min_w(0.)).child(bring)).child(group([pause])))
         .child(col().w_full().gap(12.)
             .child(row().w_full().items_center().child(h2("My rules").grow(1.)).child(button(Kind::Plain, Some(&I_PLUS), "New rule", "rule-new", |s| s.edit_rule(None))))
             .child(group(rules)))
@@ -172,12 +172,12 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
                 .child(delete(s, r.id.clone(), |s, id| changed(mine::remove_recipe(id), s)))
         }))));
     }
-    sheet("page-memory", 800., inside)
+    inside
 }
 
 /// Bringing a memory from ChatGPT, Claude or Gemini, over everything else.
 pub(super) fn dialog(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.mem.bring == 0 || s.tab != ActiveTab::Memory { return None; }
+    if s.mem.bring == 0 || s.tab != ActiveTab::Settings || !settings::shows(s, settings::MINE) { return None; }
     let end = |next: &str, key: &'static str, act: fn(&mut CompanionState)| row().w_full().gap(6.).justify_end()
         .child(button(Kind::Bare, None, "Cancel", "bring-cancel", |s| s.mem.bring = 0)).child(button(Kind::Main, None, next, key, act));
     let card = col().key("bring-card").w(560.).max_w(560.).px(26.).py(24.).gap(14.).radius(22.).fill(bg_menu()).border(1., border_subtle()).shadow(16., 50., Color::srgb(0).alpha(0.4))
@@ -215,7 +215,7 @@ pub(super) fn example(s: &mut CompanionState) {
     s.mem.mine.about = "My name is Sam.\nI like cooking videos.\nWrite to me in simple English.".into();
     s.mem.about = TextEdit::new(&s.mem.mine.about);
     s.mem.apps = ["Calculator", "Excel", "File Explorer", "Notepad", "Paint", "Word"].map(str::to_owned).to_vec();
-    s.tab = ActiveTab::Memory;
+    (s.tab, s.settings_page) = (ActiveTab::Settings, settings::MINE);
 }
 
 #[cfg(test)]

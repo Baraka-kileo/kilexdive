@@ -33,8 +33,6 @@ pub(super) struct Pages {
     pub more: bool,
     /// The choices before "Use the best settings".
     pub before: Option<AppConfig>,
-    /// The eyes on Home are shut for a moment.
-    pub blink: bool,
     /// Search: all, only what worked, or only what stopped.
     pub show: usize,
     /// The small list that is open on Home, by the key of its button.
@@ -64,7 +62,7 @@ impl Pages {
         Self {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
-            private: TextEdit::new(""), more: false, before: None, blink: false, show: 0,
+            private: TextEdit::new(""), more: false, before: None, show: 0,
             picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
             shots: Default::default(), large: None, step_shots: (0, 0), call_me: TextEdit::new(""),
         }
@@ -371,7 +369,7 @@ pub(super) fn runs_page(s: &CompanionState, k: &Kit) -> El {
 
 /// Notes, shortcuts and lessons are one place with three tabs.
 pub(super) fn saved(s: &CompanionState, page: El) -> El {
-    const TABS: [(&str, ActiveTab); 4] = [("Notes", ActiveTab::Notes), ("Shortcuts", ActiveTab::Shortcuts), ("Lessons", ActiveTab::Learn), ("Memory", ActiveTab::Memory)];
+    const TABS: [(&str, ActiveTab); 3] = [("Notes", ActiveTab::Notes), ("Shortcuts", ActiveTab::Shortcuts), ("Lessons", ActiveTab::Learn)];
     col().w_full().grow(1.).shrink().min_h(0.)
         .child(row().w_full().px(22.).pb(4.).gap(4.).children(TABS.into_iter().enumerate().map(|(i, (name, tab))| {
             let on = s.tab == tab;
