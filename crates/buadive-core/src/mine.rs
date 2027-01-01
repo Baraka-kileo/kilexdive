@@ -693,8 +693,8 @@ pub fn put_rule(id: Option<&str>, when: &str, then: &str, place: &str) -> Result
     if new.then.is_empty() { return Err("Say what to do.".into()); }
     if let Some(why) = problem(&format!("{when} {then}")) { return Err(why.into()); }
     change(|m| {
-        match id.and_then(|id| m.rules.iter_mut().find(|r| r.id == id)) {
-            Some(old) => { new.id = old.id.clone(); *old = new; }
+        match id.and_then(|id| m.rules.iter().position(|r| r.id == id)) {
+            Some(at) => { new.id = m.rules[at].id.clone(); m.rules[at] = new; }
             None if m.rules.len() >= MOST_RULES => return Err("There are too many rules. Delete one first.".into()),
             None => { m.rules.retain(|r| !r.same_case(&new)); m.rules.insert(0, new); }
         }
