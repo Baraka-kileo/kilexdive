@@ -44,12 +44,16 @@ impl CompanionState {
             return;
         }
         let changed = self.cfg_snapshot.account_id(&kind) != id;
+        let speed = self.speed_card();
         let fallback = fallback_models(&kind)
             .first()
             .map(|m| m.id.clone())
             .unwrap_or_default();
         self.cfg_snapshot
             .select_account(kind.clone(), id, &fallback);
+        // The speed stays what the user chose, also with an AI that was last used in another way.
+        if let Some(card) = speed && self.speed_card() != speed { self.cfg_snapshot.set_speed(card); }
+        self.fit_effort();
         self.reload_account();
         if changed {
             self.reconfigure_session();

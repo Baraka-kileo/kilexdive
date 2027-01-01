@@ -47,7 +47,7 @@ impl CompanionState {
     /// A request lasts while its card shows and no task starts. Every rebuild checks this.
     pub(in super::super) fn cancel_hidden_trace_engine(&self) {
         let shown = self.tab == ActiveTab::Settings
-            && self.settings_page == settings::AI
+            && settings::shows(self, settings::AI)
             && self.setup_page.is_none()
             && self.cfg_snapshot.provider == ProviderKind::OpenAiByok;
         if !shown || !self.trace_engine_ready() {

@@ -40,6 +40,9 @@ pub(super) struct Pages {
     /// The small list that is open on Home, by the key of its button.
     pub picker: Option<&'static str>,
     pub model_find: TextEdit,
+    /// With Settings on one page: only this group, because something led to it.
+    pub only: Option<usize>,
+    pub more_voices: bool,
     /// The newest picture of the work, only while it runs. It is never saved.
     pub picture: Option<rune::Pixels>,
     /// The steps of the task in view are shown, and which of its parts were opened or closed by hand.
@@ -56,7 +59,7 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, blink: false, show: 0,
-            picker: None, model_find: TextEdit::new(""), picture: None, unfolded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, unfolded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
         }
     }
 }
@@ -138,7 +141,9 @@ impl CompanionState {
         let now = self.runs.last().and_then(|r| activity::tasks_of(r).pop());
         // "Open YouTube" is over before anyone sees it run, so a new task is shown too.
         let new = now.as_ref().is_some_and(|t| self.p.now.as_ref().is_none_or(|old| old.id != t.id) && Utc::now() - t.at < chrono::Duration::minutes(1));
-        if new { (self.p.unfolded, self.p.picture) = (false, None); self.p.folds.clear(); }
+        if running { self.p.picker = None; }
+        // The steps of an old task that is being read stay open.
+        if new { self.p.picture = None; if self.tab == ActiveTab::Home { self.p.unfolded = false; self.p.folds.clear(); } }
         self.p.now = now;
         self.p.watching |= running || new;
         // Previews and tests have no profile to keep anything in.

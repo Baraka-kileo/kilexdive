@@ -141,9 +141,13 @@ jobs:
           foreach ($tab in "home", "home-light", "slim", "model-picker", "speed-picker", "listening", "running", "running-light", "running-picture", "running-line", "finished", "search", "activity", "activity-light", "notes", "notes-light", "shortcuts", "new-shortcut", "learn", "look", "look-light", "voice", "ai", "ai-light", "bar", "control", "privacy", "storage", "settings-tabs", "settings-one", "start", "find-setting", "add-account", "welcome", "setup-ai", "setup-voice", "setup-download", "setup-careful", "setup-ready", "setup-ready-light") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
       - uses: actions/upload-artifact@v4
         with:
+          name: app-pictures
+          path: pictures
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
           name: buadive-to-try
           if-no-files-found: error
           path: |
             target/release/buadive.exe
-            pictures
           retention-days: 7

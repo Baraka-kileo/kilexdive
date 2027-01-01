@@ -40,7 +40,6 @@ line_icon!(I_SAVED, "saved", r#"<path d="M18.500 20.500 12 16.700l-6.500 3.800V5
 line_icon!(I_SIDE, "side", r#"<rect x="3.500" y="4.500" width="17" height="15" rx="2.800"/><path d="M9.500 4.500v15"/>"#);
 line_icon!(I_UP, "up", r#"<path d="M12 19V5.500M6 11.300l6-6 6 6"/>"#);
 line_icon!(I_UP_SMALL, "up-small", r#"<path d="M5.500 15l6.500-6.500L18.500 15"/>"#);
-line_icon!(I_SPIN, "spin", r#"<path stroke-width="2.600" d="M12 3.500a8.500 8.500 0 1 1-8.500 8.500"/>"#);
 line_icon!(I_MUSIC, "music", r#"<path d="M9 17.500V5.500l11-2v12"/><circle cx="6.500" cy="17.500" r="2.500"/><circle cx="17.500" cy="15.500" r="2.500"/>"#);
 line_icon!(I_TABLE, "table", r#"<rect x="3.500" y="4.500" width="17" height="15" rx="2.300"/><path d="M3.500 9.500h17M3.500 14.500h17M10 9.500v10"/>"#);
 line_icon!(I_EYE, "eye", r#"<path d="M2.800 12C4.800 7.800 8.100 5.600 12 5.600s7.200 2.200 9.200 6.400c-2 4.200-5.300 6.400-9.200 6.400S4.800 16.200 2.800 12z"/><circle cx="12" cy="12" r="2.800"/>"#);

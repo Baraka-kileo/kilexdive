@@ -842,7 +842,7 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
 /// Whole labels of controls that send, publish, buy or delete.
 const CONSEQUENTIAL_LABELS: &[&str] = &[
     "send", "post", "publish", "comment", "submit order", "buy now", "place order", "place your order",
-    "pay", "delete", "delete permanently", "remove",
+    "pay", "pay now", "confirm and pay", "confirm payment", "confirm order", "confirm purchase", "complete purchase", "complete order", "delete", "delete permanently", "remove",
     // Polish
     "wyślij", "opublikuj", "skomentuj", "kup", "kupuję i płacę", "zamawiam", "złóż zamówienie", "zapłać",
     "usuń", "skasuj",

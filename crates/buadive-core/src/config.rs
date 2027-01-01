@@ -1102,7 +1102,7 @@ impl AppConfig {
         match self.reasoning_effort {
             ReasoningEffort::High | ReasoningEffort::XHigh if !quick => Some(0),
             ReasoningEffort::Low if !quick => Some(1),
-            ReasoningEffort::None if self.realtime_mode && self.speculative_thought_nav => Some(2),
+            ReasoningEffort::None if self.realtime_mode && self.speculative_thought_nav && self.streaming_execution => Some(2),
             _ => None,
         }
     }
@@ -1212,6 +1212,8 @@ impl AppConfig {
                 cfg.normalize_model_variant();
                 // Retire the original 24-round default for existing installations.
                 if cfg.max_steps == 24 { cfg.max_steps = 0; }
+                // Nobody can turn this off any more, so nobody may be left without it.
+                cfg.network_health_monitoring = true;
                 // Upgrade legacy 512ms VAD silence (which chopped natural sentences mid-clause)
                 if cfg.voice.vad_silence_ms <= 512 {
                     cfg.voice.vad_silence_ms = 780;

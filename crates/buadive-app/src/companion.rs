@@ -139,6 +139,8 @@ fn nearest_effort(can: &[ReasoningEffort], wanted: ReasoningEffort) -> Reasoning
 }
 
 static PICTURE_BUSY: AtomicBool = AtomicBool::new(false);
+/// The page with the running task is open, so a picture of it would be seen.
+static PICTURE_SEEN: AtomicBool = AtomicBool::new(false);
 /// The window should open on the page with all notes.
 pub static OPEN_NOTES: AtomicBool = AtomicBool::new(false);
 
@@ -971,6 +973,18 @@ impl CompanionState {
         self.toast = Some(i18n::speech_model_status(lang, label, installed_now));
     }
 
+    /// Opens Settings, at one group or where it was. With all on one page only that group shows,
+    /// until another is chosen.
+    fn open_settings(&mut self, at: Option<usize>) {
+        self.tab = ActiveTab::Settings;
+        self.p.sure = None;
+        self.p.picker = None;
+        self.p.settings_find = TextEdit::new("");
+        if let Some(at) = at { self.settings_page = at; }
+        self.p.only = at;
+        self.refresh_downloads();
+    }
+
     fn refresh_downloads(&mut self) {
         if self.deps.is_some() {
             self.downloads = crate::install::storage::downloaded();
@@ -1141,6 +1155,7 @@ impl CompanionState {
                 with.set_speed(card);
                 with.reasoning_effort = nearest_effort(&can, with.reasoning_effort);
                 (with.reasoning_effort, with.realtime_mode, with.speculative_thought_nav) == (now.reasoning_effort, now.realtime_mode, now.speculative_thought_nav)
+                    && (card != 2 || now.streaming_execution)
             })
         })
     }
@@ -1472,8 +1487,7 @@ impl CompanionState {
 
     fn toggle_voice(&mut self) {
         if !self.voice_ui.ready {
-            self.tab = ActiveTab::Settings;
-            self.settings_page = settings::VOICE;
+            self.open_settings(Some(settings::VOICE));
             return;
         }
         if let Some(ref deps) = self.deps {
@@ -1620,6 +1634,7 @@ impl CompanionState {
     fn hide_to_tray(&self, tray_ready: bool) -> bool {
         // Both ways to close the window come here, and a hidden window may not rebuild its view.
         self.trace_engine.cancel();
+        PICTURE_SEEN.store(false, Ordering::Relaxed);
         let Some(app) = &self.app_handle else { return false };
         if !self.cfg_snapshot.close_to_tray || !tray_ready {
             return false;
@@ -1913,6 +1928,8 @@ fn companion_kit(lang: UiLanguage) -> Kit {
     k.c.text_base = text_primary();
     k.c.text_muted = text_muted();
     k.c.text_faint = text_dim();
+    // A switch that is off must be seen on a light card too.
+    k.c.layer_04 = shade(0x5C5C5C, 0xBDBDBD);
     k.c.bg_accent = accent();
     k.c.text_accent = text_primary();
     k.c.icon_base = text_primary();
@@ -1927,6 +1944,7 @@ fn welcome_marker() -> std::path::PathBuf {
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     s.cancel_hidden_trace_engine();
+    PICTURE_SEEN.store(s.tab == ActiveTab::Home && s.setup_page.is_none(), Ordering::Relaxed);
     i18n::set_current(s.lang());
     DARK.store(match s.cfg_snapshot.theme.as_str() { "light" => false, "windows" => cx.system_dark(), _ => true }, Ordering::Relaxed);
     s.fade_toast();
@@ -2209,7 +2227,7 @@ fn sidebar_model_name(s: &CompanionState, model_id: &str) -> String {
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if !s.recording_hotkey {
-        if ev.key == Key::Escape && s.p.picker.take().is_some() { return true; }
+        if ev.key == Key::Escape && chat::picker_shows(s) { s.p.picker = None; return true; }
         if s.setup_page.is_some() || ev.mods.alt || ev.mods.shift { return false; }
         return match ev.key {
             Key::Command('n') => { s.new_task(); true }
@@ -2218,7 +2236,7 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
         };
     }
     #[cfg(target_os = "linux")]
-    if s.tab == ActiveTab::Settings && s.settings_page == settings::AI && s.jev_key.edit.focused {
+    if s.tab == ActiveTab::Settings && settings::shows(s, settings::AI) && s.jev_key.edit.focused {
         // A shortcut recording left open in Controls must not capture key entry or paste.
         s.recording_hotkey = false;
         return false;
@@ -2491,12 +2509,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let running = pulse_deps.harness.status().running;
                     let listening = pulse_deps.voice.is_listening();
                     // "Live picture": about once a second, kept only in memory and gone with the task.
-                    if running && beat % 8 == 0 && pulse_deps.config.read().chat_style == 1 && !PICTURE_BUSY.swap(true, Ordering::SeqCst) {
+                    if running && beat % 8 == 0 && PICTURE_SEEN.load(Ordering::Relaxed) && pulse_deps.config.read().chat_style == 1 && !PICTURE_BUSY.swap(true, Ordering::SeqCst) {
                         let (to, cfg) = (pulse_handle.clone(), pulse_deps.config.read().clone());
                         tokio::task::spawn_blocking(move || {
                             let picture = chat::picture_of_work(&cfg);
                             PICTURE_BUSY.store(false, Ordering::SeqCst);
-                            if let Some(picture) = picture { to.update(move |s, _| if s.live_status.running { s.p.picture = Some(picture); }); }
+                            if let Some(picture) = picture { to.update(move |s, _| s.p.picture = picture.filter(|_| s.live_status.running)); }
                         });
                     }
                     let open_req = pulse_deps
@@ -2692,7 +2710,7 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     rt.frame(0.0);
     rt.frame(0.1);
     // The moving example in Look shows its click and its answer a little later.
-    if screen.starts_with("look") { for n in 2..=35 { rt.frame(f64::from(n) * 0.1); } }
+    if screen.starts_with("look") { for _ in 0..34 { rt.frame(0.1); } }
     let px_w = (w_pt * scale).round() as u32;
     let px_h = (h_pt * scale).round() as u32;
     let stride = px_w as usize * 4;
@@ -3553,7 +3571,11 @@ mod tests {
             rt.frame(0.2);
             assert!(rt.state.p.unfolded);
 
-            let mut rt = settings_at(settings::LOOK, |s| s.cfg_snapshot.settings_layout = look);
+            let mut state = CompanionState::preview_demo();
+            (state.tab, state.settings_page, state.cfg_snapshot.settings_layout) = (ActiveTab::Settings, settings::LOOK, look);
+            // High enough for all groups on one page.
+            let mut rt = preview_runtime(state, (1140., 12000.), 1.);
+            rt.frame(0.);
             assert!(rt.find("sw-cursor").is_some());
             rt.click("layout-1");
             assert_eq!(rt.state.cfg_snapshot.settings_layout, 1);
@@ -3561,6 +3583,27 @@ mod tests {
             rt.click(&format!("section-{}", settings::BAR));
             assert_eq!(rt.state.settings_page, settings::BAR);
         }
+    }
+
+    #[test]
+    fn accounts_can_be_opened_for_every_ai() {
+        for kind in ProviderKind::all().iter() {
+            let mut rt = settings_at(settings::AI, |s| s.cfg_snapshot.provider = kind.clone());
+            rt.click("ai-more");
+            rt.frame(0.2);
+            assert!(rt.state.p.more, "{}", kind.id());
+        }
+    }
+
+    #[test]
+    fn a_list_that_was_open_does_not_come_back() {
+        let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
+        rt.frame(0.);
+        rt.click("ask-speed");
+        rt.frame(0.2);
+        rt.update(|s, _| { s.search_tasks(); s.new_task(); });
+        rt.frame(0.2);
+        assert!(rt.find("pick-speed-0").is_none());
     }
 
     #[test]

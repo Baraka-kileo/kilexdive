@@ -10,7 +10,8 @@ use rune::{Align, Side};
 impl CompanionState {
     pub(super) fn new_task(&mut self) {
         self.tab = ActiveTab::Home;
-        self.p.sure = None;
+        (self.p.sure, self.p.picker, self.p.unfolded) = (None, None, false);
+        self.p.folds.clear();
         // A task that runs stays in view: it can be changed there, or stopped.
         if !self.live_status.running { self.p.watching = false; }
         self.goal_edit.focused = true;
@@ -18,13 +19,13 @@ impl CompanionState {
 
     pub(super) fn search_tasks(&mut self) {
         self.tab = ActiveTab::Activity;
-        (self.p.task_open, self.p.sure) = (None, None);
+        (self.p.task_open, self.p.sure, self.p.picker) = (None, None, None);
         self.p.find.focused = true;
     }
 
     pub(super) fn open_task(&mut self, id: &str) {
         self.tab = ActiveTab::Activity;
-        (self.p.task_open, self.p.sure, self.p.unfolded, self.details) = (Some(id.to_owned()), None, false, false);
+        (self.p.task_open, self.p.sure, self.p.picker, self.p.unfolded, self.details) = (Some(id.to_owned()), None, None, false, false);
         self.p.folds.clear();
     }
 
@@ -50,9 +51,10 @@ pub(super) fn models_of(s: &CompanionState, kind: &ProviderKind) -> Vec<ModelInf
     s.providers.iter().find(|p| p.kind == *kind).map(|p| p.models.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| fallback_models(kind))
 }
 
-/// A turning ring, for what goes on right now.
+/// A breathing dot, for what goes on right now. A turning ring would need the graphics card.
 fn spinner(size: f32) -> El {
-    el().size(size, size).key("spinner").looping(rune::LoopSpec::rotation(0.9).fps(30.).essential(true)).child(icon(&I_SPIN, size).color(accent()).absolute(0., 0.))
+    row().size(size, size).center().radius(size / 2.).fill(accent().alpha(0.2))
+        .child(el().size(size * 0.56, size * 0.56).radius(size * 0.28).fill(accent()).key("spinner").looping(rune::LoopSpec::scale(1.1, 0., 0.6, 1.15).fps(24.)))
 }
 
 /// Words that glow softly while something goes on.
@@ -91,9 +93,9 @@ pub(super) fn menu(s: &CompanionState) -> El {
     let history = if slim { el().grow(1.) } else { history(s) };
     col().w(if slim { 60. } else { 262. }).h_full().px(8.).pt(6.).pb(9.).gap(4.).fill(bg_sidebar()).border_sides([0., 1., 0., 0.], border_subtle())
         .child(brand).child(top).child(history)
-        .children((!slim).then(|| set_up_card(s)).flatten())
+        .children(set_up_card(s, slim))
         .child(talk_card(s, slim))
-        .child(item("Settings", &I_GEAR, "", s.tab == ActiveTab::Settings, |s| { s.tab = ActiveTab::Settings; s.p.sure = None; }))
+        .child(item("Settings", &I_GEAR, "", s.tab == ActiveTab::Settings, |s| s.open_settings(None)))
 }
 
 /// The tasks of before, by day. The one that runs is first.
@@ -106,8 +108,8 @@ fn history(s: &CompanionState) -> El {
     if s.live_status.running {
         last = "Today".into();
         let goal = s.live_status.goal.trim();
-        let goal = if goal.is_empty() { "Working" } else { goal };
-        all = all.child(head(last.clone())).child(one("old-now".into(), s.tab == ActiveTab::Home).label(goal.to_owned()).on_press(|s: &mut CompanionState| s.tab = ActiveTab::Home)
+        let goal = if goal.is_empty() { i18n::say("Working") } else { goal };
+        all = all.child(head(last.clone())).child(one("old-now".into(), s.tab == ActiveTab::Home).label(goal.to_owned()).on_press(|s: &mut CompanionState| s.new_task())
             .child(spinner(14.)).child(say(goal, 14., 480., text_primary()).truncate().grow(1.).shrink().min_w(0.)));
     }
     for t in s.p.tasks.iter().take(60) {
@@ -123,11 +125,17 @@ fn history(s: &CompanionState) -> El {
 }
 
 /// What is still missing before it can work, and nothing once all is there.
-fn set_up_card(s: &CompanionState) -> Option<El> {
+fn set_up_card(s: &CompanionState, slim: bool) -> Option<El> {
     let what = if s.installing.is_some() { "Getting your voice ready" } else if !s.ai_ready() { "Connect your AI" } else if !s.speech_installed { "Turn on your voice" } else { return None };
     let percent = s.installing;
+    let open = |s: &mut CompanionState| { s.intro_seconds = 3.; s.setup_page = Some(if s.ai_ready() { 2 } else { 1 }); };
+    if slim {
+        let words = percent.map_or_else(|| what.to_owned(), |p| format!("{what}, {p}%"));
+        return Some(row().key("menu-setup").w_full().h(40.).center().radius(10.).hover(bg_surface()).role("button").label(words.clone()).help(words).on_press(open)
+            .child(el().size(20., 20.).child(icon(&I_GEAR, 18.).color(text_primary()).absolute(0., 2.)).child(el().size(8., 8.).radius(4.).fill(accent()).absolute(13., 0.))));
+    }
     Some(col().key("menu-setup").w_full().px(14.).py(12.).gap(2.).mb(4.).radius(16.).fill(bg_surface()).hover(bg_elevated()).role("button").label("Finish setting up")
-        .on_press(|s: &mut CompanionState| { s.intro_seconds = 3.; s.setup_page = Some(if s.ai_ready() { 2 } else { 1 }); })
+        .on_press(open)
         .child(say(what, 13.5, 600., text_primary())).child(quiet(percent.map_or_else(|| "Finish setting up".to_owned(), |p| format!("{p}% is here"))))
         .children(percent.map(|p| el().w_full().h(5.).mt(6.).radius(2.5).fill(bg_elevated()).child(el().w(2.1 * f32::from(p)).h(5.).radius(2.5).fill(accent())))))
 }
@@ -138,7 +146,7 @@ fn talk_card(s: &CompanionState, slim: bool) -> El {
     let mic = row().size(34., 34.).center().radius(17.).fill(accent()).child(icon(&I_MIC, 18.).color(on_accent()));
     let words = if on { "I’m listening" } else { "Talk to me" };
     let card = row().key("menu-talk").w_full().items_center().role("button").label(i18n::say(words)).on_press(|s: &mut CompanionState| s.toggle_voice());
-    if slim { return card.h(46.).justify_center().radius(14.).hover(bg_surface()).help(i18n::say(words)).child(mic); }
+    if slim { return card.h(46.).justify_center().radius(14.).hover(bg_surface()).help(format!("{}: {}", i18n::say(words), s.cfg_snapshot.hotkeys.toggle_notch.replace('+', " + "))).child(mic); }
     let white = Color::srgb(0xFFFFFF);
     card.px(12.).py(11.).gap(12.).mb(2.).radius(20.).fill(Color::srgb(0)).border(1., white.alpha(if is_dark() { 0.1 } else { 0. })).hover(Color::srgb(0x101010))
         .child(mic)
@@ -232,7 +240,7 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     let below = row().w_full().max_w(720.).pt(28.).gap(24.).items_start().children(if old.is_empty() {
         [side().child(head("Try this", el())).children([idea(0), idea(1)]), side().child(head("", others)).children([idea(2), idea(3)])]
     } else {
-        [side().child(head("Carry on", el())).children(old), side().child(head("Try this", others)).children((0..4).map(idea))]
+        [side().child(head("Your last tasks", el())).children(old), side().child(head("Try this", others)).children((0..4).map(idea))]
     });
     let inside = col().w_full().px(28.).pt(20.).pb(40.).items_center()
         .child(living_face(74., mood(s), s.p.blink)).child(el().h(14.))
@@ -247,10 +255,13 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
 
 pub(super) const SPEEDS: [(&str, &str); 3] = [("Careful", "Thinks more. For long jobs"), ("Balanced", "Good for almost everything"), ("Fast", "Starts sooner, thinks less")];
 
+pub(super) fn picker_shows(s: &CompanionState) -> bool {
+    s.p.picker.is_some() && s.setup_page.is_none() && s.tab == ActiveTab::Home && !s.live_status.running && !s.p.watching
+}
+
 /// The open list, drawn over everything. A press beside it closes it.
 pub(super) fn pickers(s: &CompanionState, k: &Kit) -> Vec<El> {
-    let Some(at) = s.p.picker else { return Vec::new() };
-    if s.setup_page.is_some() || s.tab != ActiveTab::Home || s.live_status.running || s.p.watching { return Vec::new(); }
+    let Some(at) = s.p.picker.filter(|_| picker_shows(s)) else { return Vec::new() };
     let card = col().key("picker").radius(16.).fill(bg_menu()).border(1., border_subtle()).shadow(12., 40., Color::srgb(0).alpha(if is_dark() { 0.5 } else { 0.18 })).clip_rounded(16.)
         // A press on the card itself must not close it.
         .on_press(|_: &mut CompanionState| {});
@@ -295,7 +306,7 @@ fn model_list(s: &CompanionState, k: &Kit, card: El) -> El {
     }
     if !found { list = list.child(el().px(11.).py(12.).child(quiet("No model has that name."))); }
     let efforts = settings::efforts_of(s);
-    let more = short_line("pick-add".into(), &I_PLUS, i18n::say("Add another AI")).on_press(|s: &mut CompanionState| { s.p.picker = None; s.tab = ActiveTab::Settings; s.settings_page = settings::AI; });
+    let more = short_line("pick-add".into(), &I_PLUS, i18n::say("Add another AI")).on_press(|s: &mut CompanionState| s.open_settings(Some(settings::AI)));
     card.w(348.).shrink().min_h(0.).child(el().w_full().px(6.).child(find)).child(el().w_full().h(1.).fill(border_subtle())).child(list).child(el().w_full().h(1.).fill(border_subtle()))
         .children((efforts.len() > 1).then(|| col().w_full().px(12.).pt(10.).pb(4.).gap(7.).child(say(i18n::say("Thinking"), 12.5, 480., text_dim())).child(settings::thinking(s, efforts))))
         .child(el().w_full().px(6.).py(5.).child(more))
@@ -350,16 +361,20 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
     all
 }
 
-/// The newest picture of the window it works in. Nothing when that window is private or this one.
-pub(super) fn picture_of_work(cfg: &AppConfig) -> Option<rune::Pixels> {
+/// The newest picture of the window in front. `Some(None)` when that window is private, so the last picture goes too.
+/// `None` when there is nothing new: this app is in front, or the picture failed.
+pub(super) fn picture_of_work(cfg: &AppConfig) -> Option<Option<rune::Pixels>> {
     use buadive_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
     let front = buadive_uia::foreground_window()?;
-    if buadive_uia::is_self_window(&front) || cfg.is_app_excluded(&front.process_name, &front.title) { return None; }
+    if buadive_uia::is_self_window(&front) { return None; }
+    if cfg.is_app_excluded(&front.process_name, &front.title) { return Some(None); }
     let mut shot = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Window).ok()?;
-    // Another window may have come to the front in between, and that one could be private.
-    if buadive_uia::foreground_window()?.hwnd != front.hwnd { return None; }
+    // Another window or page may have come to the front in between, and that one could be private.
+    let now = buadive_uia::foreground_window()?;
+    if cfg.is_app_excluded(&now.process_name, &now.title) { return Some(None); }
+    if now.hwnd != front.hwnd || now.process_name != front.process_name || now.title != front.title || now.rect != front.rect { return None; }
     for p in shot.bgra.chunks_exact_mut(4) { p.swap(0, 2); p[3] = 255; }
-    Some(rune::Pixels::from_rgba(shot.width, shot.height, shot.bgra))
+    Some(Some(rune::Pixels::from_rgba(shot.width, shot.height, shot.bgra)))
 }
 
 fn fold(s: &CompanionState, words: El, key: &'static str) -> El {
@@ -417,7 +432,8 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
         .child(el().grow(1.).shrink().min_w(0.).child(words_field(s, k, if running { "Add something, or change it" } else { "What next?" }, 38.))).child(talk_button(s)).child(end);
     col().w_full().grow(1.).shrink().min_h(0.).items_center()
         .child(sheet(if live { "page-job" } else { "page-task" }, 796., inside))
-        .child(col().w_full().items_center().px(28.).pt(6.).pb(20.).child(dock))
+        .child(col().w_full().items_center().px(28.).pt(6.).pb(if running { 12. } else { 20. }).gap(7.).child(dock)
+            .children(running.then(|| say(i18n::say("You can keep using your computer. Press Esc to stop."), 12.5, 430., text_dim()))))
 }
 
 /// What can be done with the answer.

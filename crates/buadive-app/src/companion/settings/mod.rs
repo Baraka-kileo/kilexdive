@@ -57,9 +57,9 @@ macro_rules! flip {
 /// Copies what "Use the best settings for me" may change: never the AI, accounts, keys, microphone, language, private apps, or what is only taste.
 fn copy_choices(from: &AppConfig, to: &mut AppConfig) {
     macro_rules! same { ($($field:ident),+) => { $(to.$field = from.$field.clone();)+ } }
-    same!(live_word_steer, pointer_context, animate_cursor, answers_on_screen, maximize_windows,
+    same!(live_word_steer, pointer_context, maximize_windows,
         reasoning_effort, ultra_fast_mode, realtime_mode, speculative_thought_nav, confirm_dialog_enabled, wait_for_my_hands, pointer_independent_mode,
-        streaming_execution, dom_event_steering, set_of_mark_enabled, network_health_monitoring, close_to_tray);
+        streaming_execution, dom_event_steering, set_of_mark_enabled, close_to_tray);
     to.voice.speak_answers = from.voice.speak_answers;
     to.voice.speaking_rate = from.voice.speaking_rate;
     to.voice.contextual_correction = from.voice.contextual_correction;
@@ -76,6 +76,11 @@ fn open_section(s: &mut CompanionState, at: usize) {
     if at == PRIVACY && s.deps.is_some() {
         s.permissions = permissions::Permissions::check();
     }
+}
+
+/// Whether this group is on the screen now.
+pub(super) fn shows(s: &CompanionState, at: usize) -> bool {
+    if s.cfg_snapshot.settings_layout >= 2 { s.p.only.is_none_or(|only| only == at) } else { s.settings_page == at }
 }
 
 /// Gives a changed set of choices to the voice and the window at once.
@@ -103,6 +108,7 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
         let one = row().key(format!("section-{i}")).items_center().role("button").label(words)
             .fill(if on { bg_elevated() } else { Color::TRANSPARENT }).hover(if on { bg_elevated() } else { bg_surface() })
             .on_press(move |s: &mut CompanionState, tx: &mut Tx| {
+                s.p.only = None;
                 open_section(s, i);
                 if s.cfg_snapshot.settings_layout == 2 { tx.scroll_into_view(format!("all-{i}")); } else { tx.scroll_to_instant("settings-scroll", 0., 0.); }
             });
@@ -114,13 +120,13 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
         let found: Vec<_> = FIND.iter().filter(|(name, more, _)| wanted.split_whitespace().all(|w| name.to_lowercase().contains(w) || more.contains(w))).collect();
         col().w_full().gap(14.).child(heading("Search")).child(if found.is_empty() { quiet("Nothing found. Try another word.") } else {
             group(found.into_iter().map(|&(name, _, at)| row().key(format!("found-{name}")).w_full().py(13.).gap(12.).items_center().role("button").label(name)
-                .on_press(move |s: &mut CompanionState| open_section(s, at))
+                .on_press(move |s: &mut CompanionState, tx: &mut Tx| { open_section(s, at); s.p.only = Some(at); tx.scroll_to_instant("settings-scroll", 0., 0.); })
                 .child(say(name, 14.5, 560., text_primary()).grow(1.)).child(quiet(SECTIONS[at].0)).child(icon(&I_GO, 16.).color(text_muted()))))
         })
-    } else if layout == 2 {
+    } else if layout == 2 && s.p.only.is_none() {
         col().w_full().gap(44.).children(SECTIONS.iter().enumerate().map(|(i, (name, _))| col().key(format!("all-{i}")).w_full().gap(13.).child(heading(name)).child(section(s, k, i))))
     } else {
-        col().w_full().gap(13.).children((layout == 0).then(|| heading(SECTIONS[at].0))).child(section(s, k, at))
+        col().w_full().gap(13.).children((layout != 1).then(|| heading(SECTIONS[at].0))).child(section(s, k, at))
     };
     let best = if s.p.before.is_some() {
         button(Kind::Plain, None, "Undo", "best-undo", |s| if let Some(old) = s.p.before.take() {
@@ -133,7 +139,7 @@ pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
             s.p.before = Some(s.cfg_snapshot.clone());
             copy_choices(&AppConfig::default(), &mut s.cfg_snapshot);
             use_choices(s);
-            s.toast = Some("Done. Your AI, look, microphone and keys stayed as they were.".into());
+            s.toast = Some("Done. Speed, thinking and control are at their best. Your AI, look, microphone and keys stayed.".into());
         })
     };
     let top = row().w_full().gap(12.).items_center().pb(14.).child(h1("Settings").grow(1.)).child(best);
@@ -271,7 +277,7 @@ fn look(s: &CompanionState, k: &Kit) -> El {
                 s.cfg_snapshot.reply_bubbles = i == 2;
                 s.commit_config(true);
             })),
-            setting("Answer text", "", tiles("letters", usize::from(c.large_answers), 72., [("Normal", say("Your summary is ready", 13., 560., text_primary())), ("Large", say("Your summary is ready", 17., 560., text_primary()))], |s, i| {
+            setting("Answer text", "", tiles("letters", usize::from(c.large_answers), 72., [("Normal", say("Your summary is ready", 13., 560., text_primary())), ("Large", say("Summary ready", 17., 560., text_primary()))], |s, i| {
                 s.cfg_snapshot.large_answers = i == 1;
                 s.commit_config(true);
             })),
@@ -280,7 +286,7 @@ fn look(s: &CompanionState, k: &Kit) -> El {
             })),
         ]),
         group([
-            setting("How a task looks in the window", "Live picture shows the newest picture of the window it works in. The picture is never saved.", tiles("chat", usize::from(c.chat_style.min(2)), 84., chat, |s, i| {
+            setting("How a task looks in the window", "Live picture shows the newest picture of the window in front. The picture is never saved.", tiles("chat", usize::from(c.chat_style.min(2)), 84., chat, |s, i| {
                 s.cfg_snapshot.chat_style = i as u8;
                 s.commit_config(true);
             })),
@@ -337,7 +343,7 @@ pub(super) fn languages(s: &CompanionState) -> El {
     let all = SpeechModel::PRIMARY.into_iter().chain(SpeechModel::LEGACY);
     let first = [SpeechModel::Cohere2Nano, SpeechModel::GigaAm, SpeechModel::Qwen3Asr, SpeechModel::ParakeetUltra];
     let mut names = row().w_full().flex_wrap().gap(8.);
-    for model in all.filter(|m| s.p.more || first.contains(m) || *m == s.speech_model) {
+    for model in all.filter(|m| s.p.more_voices || first.contains(m) || *m == s.speech_model) {
         let on = model == s.speech_model;
         let ink = if on { on_accent() } else { text_primary() };
         names = names.child(row().key(format!("speech-{}", model.file_name())).h(38.).px(14.).center().radius(10.).role("button").label(i18n::speech_display_name(s.lang(), model))
@@ -346,7 +352,7 @@ pub(super) fn languages(s: &CompanionState) -> El {
             .on_press(move |s: &mut CompanionState| s.choose_speech_model(model))
             .child(say(language_of(model), 13., 540., ink)));
     }
-    names = names.child(button(Kind::Bare, None, if s.p.more { "Show fewer" } else { "More languages" }, "speech-more", |s| s.p.more = !s.p.more));
+    names = names.child(button(Kind::Bare, None, if s.p.more_voices { "Show fewer" } else { "More languages" }, "speech-more", |s| s.p.more_voices = !s.p.more_voices));
     let better = SpeechModel::cohere_for_memory(buadive_core::hardware::installed_memory_gib().unwrap_or(0));
     col().w_full().gap(8.).child(names).children((s.speech_model == SpeechModel::Cohere2Nano && better != SpeechModel::Cohere2Nano)
         .then(|| quiet(format!("Your computer is strong enough for \u{201c}{}\u{201d}.", language_of(better))).wrap()))
@@ -509,7 +515,7 @@ fn voice(s: &CompanionState, k: &Kit) -> El {
     if matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8) {
         // One choice, because the two settings behind it would speak against each other.
         let now = if v.cohere_vietnamese { 2 } else { usize::from(!v.english_only) };
-        mic.insert(2, setting("You speak", "\u{201c}Any language\u{201d} finds it out by itself. English stops short sounds from being heard as another language.", chips(["English", "Any language", "Vietnamese"], Some(now), "spoken", |s, i| {
+        mic.insert(2, setting("Which language to expect", "\u{201c}Any language\u{201d} finds it out by itself. English stops short sounds from being heard as another language.", chips(["English", "Any language", "Vietnamese"], Some(now), "spoken", |s, i| {
             s.cfg_snapshot.voice.english_only = i == 0;
             s.cfg_snapshot.voice.cohere_vietnamese = i == 2;
             s.commit_config(true);
@@ -636,7 +642,7 @@ fn ai_box(s: &CompanionState, k: &Kit) -> El {
         .child(row().w_full().gap(10.).items_center().child(say(known_as(&c.provider), 16., 620., text_primary()).grow(1.))
             .child(button(Kind::Plain, Some(&I_AGAIN), if s.discovering_providers { "Looking…" } else { "New models" }, "ai-look", |s| if !s.discovering_providers { s.trigger_provider_discovery(true) }).h(34.)))
         .child(sign_in(s, k, col().w_full().gap(9.))).child(list)
-        .children(many.then(|| row().child(button(Kind::Bare, None, if s.p.more { "Show fewer" } else { "All models and accounts" }, "ai-more", |s| s.p.more = !s.p.more))))
+        .child(row().child(button(Kind::Bare, None, if s.p.more { "Show fewer" } else if many { "All models and accounts" } else { "Add another account" }, "ai-more", |s| s.p.more = !s.p.more)))
         .child(col().w_full().gap(6.).child(say(i18n::say("Exact model name"), 13., 500., text_muted())).child(exact));
     row().w_full().px(8.).py(8.).items_start().radius(18.).fill(bg_surface()).child(left).child(right)
 }
@@ -753,7 +759,7 @@ fn quick_helper(s: &CompanionState, k: &Kit) -> El {
     let brain = s.cfg_snapshot.quick_brain;
     let about = match brain {
         QuickBrain::Off => "No small AI. Talk near you may get into a task.",
-        QuickBrain::Included => "Included: works only when Claude is your main AI. Nobody else gets anything.",
+        QuickBrain::Included => "Works only when Claude is your main AI. Nobody else gets anything.",
         QuickBrain::Google => "Google gets your short requests, button names, and unclear sentences heard near you, never pictures. With a free key, Google may use them to improve its products.",
         QuickBrain::Jev => "Jev (TypeSafe) gets your short requests, button names, and unclear sentences heard near you, never pictures. It costs a little per use.",
     };
@@ -933,11 +939,11 @@ fn about(s: &CompanionState, k: &Kit) -> El {
     // Without a key of our own no update could be trusted, so the choice would do nothing.
     let own_updates = crate::updates::pinned_release_pubkey().is_ok_and(|key| key.is_some());
     let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some() || s.onejev_installing.is_some() || s.reflex_installing.is_some() || s.ultra_fast_installing.is_some();
-    let version = if s.checking { "Looking for a new version…".to_owned() } else if ready && busy { "A new version is here. Finish your task and turn off the microphone first.".to_owned() } else { i18n::localize_update_status(s.lang(), &s.update_status) };
+    let version = if s.checking { "Looking for a new version…".to_owned() } else if ready && busy { "A new version is here. Finish your task and turn off the microphone first.".to_owned() } else if !own_updates { "This copy does not get new versions by itself.".to_owned() } else { i18n::localize_update_status(s.lang(), &s.update_status) };
     sections([
         group([
-            beside(&format!("{NAME} {}", env!("CARGO_PKG_VERSION")), &version, button(if ready { Kind::Main } else { Kind::Plain }, None, if ready { "Install and restart" } else { "Check now" }, "update",
-                |s| if crate::updates::ready() { s.restart_for_update() } else { s.check_updates(true) })),
+            beside(&format!("{NAME} {}", env!("CARGO_PKG_VERSION")), &version, if !own_updates { el() } else { button(if ready { Kind::Main } else { Kind::Plain }, None, if ready { "Install and restart" } else { "Check now" }, "update",
+                |s| if crate::updates::ready() { s.restart_for_update() } else { s.check_updates(true) }) }),
         ].into_iter().chain(own_updates.then(|| switch("Look for new versions by itself", "Every six hours. A new one is put in when you close the app.", c.automatic_updates, "sw-automatic-updates", |s: &mut CompanionState| {
                 s.cfg_snapshot.automatic_updates = !s.cfg_snapshot.automatic_updates;
                 s.update_status = if s.cfg_snapshot.automatic_updates { "Automatic updates enabled" } else { "Automatic updates disabled" }.into();
