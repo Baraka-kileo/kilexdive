@@ -5,6 +5,11 @@ on:
     branches: [experience]
     paths-ignore: ['plan/**', '**.md']
   workflow_dispatch:
+    inputs:
+      only_check:
+        description: Only list the mistakes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
           retention-days: 7
 
   pictures:
+    if: ${{ !inputs.only_check }}
     name: Drawing tests and pictures
     runs-on: windows-latest
     steps:
@@ -62,6 +68,7 @@ jobs:
           retention-days: 7
 
   notch-pictures:
+    if: ${{ !inputs.only_check }}
     name: Notch tests and pictures
     runs-on: windows-latest
     steps:
@@ -81,7 +88,7 @@ jobs:
 
   voice-samples:
     name: Samples of the natural voice
-    if: contains(github.event.head_commit.message, '[voice]') || github.event_name == 'workflow_dispatch'
+    if: ${{ !inputs.only_check && (contains(github.event.head_commit.message, '[voice]') || github.event_name == 'workflow_dispatch') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -102,6 +109,7 @@ jobs:
           retention-days: 7
 
   build:
+    if: ${{ !inputs.only_check }}
     name: Windows app
     runs-on: windows-latest
     steps:

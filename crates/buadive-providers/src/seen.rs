@@ -187,7 +187,7 @@ mod tests {
     async fn a_turn_without_an_answer_is_followed_by_the_whole_screen() {
         let held = Held::default();
         let req = TurnRequest { prompt: request(1, "Mail", &list(40)), images: vec![], model: String::new(),
-            effort: buadive_core::ReasoningEffort::Low, new_session: false, system_prompt: String::new() };
+            effort: buadive_core::ReasoningEffort::Low, new_session: false, codex_fast: false, system_prompt: String::new() };
         let (_, seen) = held.shorten(&req, true).await;
         held.keep(seen).await;
         assert!(held.shorten(&req, false).await.0.prompt.contains("exactly the list"));

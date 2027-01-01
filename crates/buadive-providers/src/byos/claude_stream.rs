@@ -3,7 +3,7 @@ use crate::types::{ChatImage, ContextFill, TokensUsed, TurnDelta, TurnRequest, T
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(args[sources + 1], "", "the user's hooks must not run on every step");
         assert!(args.contains(&"xhigh".to_string()));
         assert!(args.contains(&"claude-sonnet-5-6".to_string()));
-        let off_args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::None);
+        let off_args = build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::None, None);
         assert!(off_args.windows(2).any(|w| w == ["--effort", "low"]));
 
         let settings = claude_settings_file(ReasoningEffort::None).unwrap();
@@ -1053,7 +1053,7 @@ for line in sys.stdin:
             images: vec![],
             model: "claude-sonnet-5-6".into(),
             effort: ReasoningEffort::Low,
-            new_session,
+            new_session, codex_fast: false,
         };
         let first = client.send_turn(&request("open mail", true), None).await.unwrap();
         assert_eq!(first.raw_text, "1:open mail");

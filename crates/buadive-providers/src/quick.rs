@@ -377,7 +377,7 @@ impl QuickClient {
                     images: vec![],
                     model: SMALL_CLAUDE.into(),
                     effort: ReasoningEffort::Low,
-                    new_session: false,
+                    new_session: false, codex_fast: false,
                 };
                 let reply = client.send_turn(&req, None).await?;
                 return Ok(picked_by_claude(&reply.raw_text, ask));
@@ -415,7 +415,7 @@ impl QuickClient {
                 let client = ready(&self.ear, *account, true, EAR_RULES).await?;
                 let req = TurnRequest {
                     system_prompt: EAR_RULES.into(), prompt: heard.text(), images: vec![],
-                    model: SMALL_CLAUDE.into(), effort: ReasoningEffort::Low, new_session: false,
+                    model: SMALL_CLAUDE.into(), effort: ReasoningEffort::Low, new_session: false, codex_fast: false,
                 };
                 return Ok(yes_or_no(&client.send_turn(&req, None).await?.raw_text));
             }
