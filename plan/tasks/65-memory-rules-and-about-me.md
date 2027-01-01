@@ -27,3 +27,7 @@ Size: L. After 64 passes every check. Steps 2 to 4 are tasks 66, 67 and 68.
 - What was not tried on a real screen is written here.
 
 Code: `buadive-core/src/memory.rs`, `shortcuts.rs`, `kept.rs`; the tools `memory_save`, `memory_search`, `memory_read`; `recall_for` is called in `harness.rs`.
+
+## Learned
+- Whole jobs run against a pretend AI in `buadive-agent/tests/memory.rs`: the right rule, none when none fits, page text cannot save, pause, kept on disk.
+- Not tried yet: a real AI or a small cheap model on a real screen. Asking before old, unused rules are removed is not built.
