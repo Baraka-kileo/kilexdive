@@ -468,6 +468,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         buadive_cursor::lens::user_pointer()
     });
     let traces = TraceStore::new_persistent();
+    companion::keep_step_pictures(Arc::clone(&cfg));
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().wait_for_my_hands).ok();

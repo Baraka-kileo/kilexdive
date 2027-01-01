@@ -45,12 +45,18 @@ pub(super) struct Pages {
     pub more_voices: bool,
     /// The newest picture of the work, only while it runs. It is never saved.
     pub picture: Option<rune::Pixels>,
-    /// The steps of the task in view are shown, and which of its parts were opened or closed by hand.
-    pub unfolded: bool,
+    /// The steps of the task in view are hidden, and which of its parts were opened or closed by hand.
+    pub folded: bool,
     pub folds: std::collections::HashMap<usize, bool>,
     /// Kept pictures of parts of the screen: how many and their size.
     pub cuttings: (usize, u64),
     pub note_new: TextEdit,
+    /// The small pictures of the steps in view, and the one that is shown large.
+    pub shots: std::collections::HashMap<String, rune::Pixels>,
+    pub large: Option<String>,
+    /// How many pictures of steps are kept, and their size.
+    pub step_shots: (usize, u64),
+    pub call_me: TextEdit,
 }
 
 impl Pages {
@@ -59,7 +65,8 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, blink: false, show: 0,
-            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, unfolded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            shots: Default::default(), large: None, step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }
 }
@@ -143,9 +150,10 @@ impl CompanionState {
         let new = now.as_ref().is_some_and(|t| self.p.now.as_ref().is_none_or(|old| old.id != t.id) && Utc::now() - t.at < chrono::Duration::minutes(1));
         if running { self.p.picker = None; }
         // The steps of an old task that is being read stay open.
-        if new { self.p.picture = None; if self.tab == ActiveTab::Home { self.p.unfolded = false; self.p.folds.clear(); } }
+        if new { self.p.picture = None; if self.tab == ActiveTab::Home { self.p.folded = false; self.p.folds.clear(); } }
         self.p.now = now;
         self.p.watching |= running || new;
+        if self.tab == ActiveTab::Home { self.load_shots(None); }
         // Previews and tests have no profile to keep anything in.
         if !running && self.deps.is_some() {
             for run in &self.runs { activity::keep(run); }
@@ -497,7 +505,7 @@ fn shortcut_steps(s: &CompanionState, x: &Shortcut) -> El {
     let about = if x.steps.is_empty() { "The AI does this one from start to end." }
         else if x.needs_ai() { "The AI does the marked part. The rest repeats by itself." }
         else { "No AI needed, so it is fast and uses none of your plan. If something on the screen has changed, the AI finds the new way and it is saved here." };
-    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), how: Vec::new() };
+    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), how: Vec::new(), done: Vec::new() };
     col().key(format!("steps-{}", x.name)).w_full().px(22.).py(18.).gap(10.).mb(22.).radius(20.).fill(bg_surface()).border(1., border_subtle())
         .child(row().w_full().items_center().child(quiet(if x.took_ms > 0 { format!("Took {} the last time", took(x.took_ms)) } else { "Its steps".to_owned() }).grow(1.))
             .child(delete(s, x.name.clone(), |s, name| {

@@ -41,10 +41,10 @@ const FIND: &[(&str, &str, usize)] = &[
     ("When to show the bar", "hide notch island speech only show", BAR), ("Where the bar is", "notch top bottom floating placement", BAR), ("How much the bar shows", "notch compact detailed steps", BAR),
     ("Theme", "dark light windows look", LOOK), ("Colour", "color pink accent", LOOK), ("Show the pointer", "mouse cursor", LOOK), ("Pointer shape", "mouse cursor arrow dot pen", LOOK),
     ("Pointer size", "mouse cursor big small", LOOK), ("When it clicks", "effect ripple ring spark", LOOK), ("Where answers appear", "screen bar notch reply bubbles messages", LOOK), ("Answer text", "letters font size big", LOOK),
-    ("See an example", "sample try answer show", LOOK), ("How a task looks in the window", "chat style timeline live picture quiet line steps", LOOK), ("How Settings looks", "layout tabs side menu one page", LOOK),
+    ("See an example", "sample try answer show", LOOK), ("Greetings", "good morning hello home welcome", LOOK), ("What to call you", "my name greeting", LOOK), ("How Settings looks", "layout tabs side menu one page", LOOK),
     ("Language of this app", "interface chinese bengali turkish english words", LOOK),
     ("Apps it never looks at", "private bank password hide", PRIVACY), ("Forget everything", "memory history clear delete", PRIVACY), ("Start fresh", "new session conversation restart", PRIVACY), ("Permissions", "screen recording accessibility access mac windows", PRIVACY),
-    ("Downloads", "storage disk space delete models", STORAGE), ("Kept pictures of the screen", "screenshots snippets cuttings png delete", STORAGE),
+    ("Downloads", "storage disk space delete models", STORAGE), ("Pictures of each step", "timeline chat screenshots history steps save storage", STORAGE), ("Kept pictures of the screen", "screenshots snippets cuttings png delete", STORAGE),
     ("Update", "version new automatic", ABOUT), ("Start with the computer", "startup boot login windows", ABOUT), ("Keep running when closed", "tray close", ABOUT),
     ("Set-up", "welcome start again", ABOUT), ("Checks", "tests sandbox", ABOUT), ("Every run", "timeline history details", ABOUT),
 ];
@@ -92,7 +92,7 @@ fn use_choices(s: &mut CompanionState) {
 }
 
 fn section(s: &CompanionState, k: &Kit, at: usize) -> El {
-    match at { AI => ai(s, k), VOICE => voice(s, k), CONTROL => control(s, k), BAR => bar(s, k), LOOK => look(s, k), PRIVACY => privacy(s, k), STORAGE => storage(s), _ => about(s, k) }
+    match at { AI => ai(s, k), VOICE => voice(s, k), CONTROL => control(s, k), BAR => bar(s, k), LOOK => look(s, k), PRIVACY => privacy(s, k), STORAGE => storage(s, k), _ => about(s, k) }
 }
 
 pub(super) fn page(s: &CompanionState, k: &Kit) -> El {
@@ -257,8 +257,6 @@ fn look(s: &CompanionState, k: &Kit) -> El {
     }
     let bubble = row().px(6.).py(4.).radius(5.).fill(accent()).child(text("Your answer").font(inter_style(7.5, 600.).lh(10.)).color(on_accent())).absolute(58., 48.);
     let messages = col().gap(3.).children([34., 42., 28.].map(|w| el().size(w, 9.).radius(4.5).fill(accent()))).absolute(70., 30.);
-    let chat = [("Timeline", drawn(&[(10., 10., 8., 8., true), (24., 12., 50., 4., false), (10., 26., 8., 8., true), (24., 28., 62., 4., false), (24., 38., 34., 4., false), (10., 48., 8., 8., true), (24., 50., 40., 4., false)])),
-        ("Live picture", drawn(&[(10., 8., 84., 34., false), (10., 50., 8., 4., true), (22., 50., 48., 4., false)])), ("Quiet line", drawn(&[(10., 27., 8., 8., true), (24., 29., 56., 4., false)]))];
     let pages = [("Side menu", drawn(&[(8., 9., 24., 6., true), (8., 20., 24., 6., false), (8., 31., 24., 6., false), (40., 9., 56., 19., false), (40., 33., 56., 19., false)])),
         ("Tabs", drawn(&[(8., 8., 20., 6., true), (32., 8., 20., 6., false), (56., 8., 20., 6., false), (8., 21., 88., 14., false), (8., 40., 88., 14., false)])),
         ("One page", drawn(&[(8., 7., 88., 10., false), (8., 21., 88., 10., false), (8., 35., 88., 10., false), (8., 49., 88., 10., false)]))];
@@ -286,15 +284,18 @@ fn look(s: &CompanionState, k: &Kit) -> El {
             })),
         ]),
         group([
-            setting("How a task looks in the window", "Live picture shows the newest picture of the window in front. The picture is never saved.", tiles("chat", usize::from(c.chat_style.min(2)), 84., chat, |s, i| {
-                s.cfg_snapshot.chat_style = i as u8;
-                s.commit_config(true);
-            })),
             setting("How Settings looks", "", tiles("layout", usize::from(c.settings_layout.min(2)), 84., pages, |s, i| {
                 s.cfg_snapshot.settings_layout = i as u8;
                 s.commit_config(true);
             })),
         ]),
+        group([switch("Greetings", "Home greets you by the time and the day. It is free: no AI is asked.", c.greetings, "sw-greetings", flip!(greetings), k),
+            beside("What to call you", if c.call_me.is_empty() { "Without a name here it takes the one in About me." } else { &c.call_me }, el().w(210.).child(
+                TextInput::new(&s.p.call_me).width(None).height(40.).placeholder("Your name, then Enter").on_edit(|s: &mut CompanionState| &mut s.p.call_me).on_submit(|s: &mut CompanionState, _| {
+                    s.cfg_snapshot.call_me = s.p.call_me.text.trim().chars().take(30).collect();
+                    s.p.call_me = TextEdit::new("");
+                    s.commit_config(true);
+                }).label("What to call you").build(k)))]),
         group([setting("Language of this app", "The newest pages are still in English.", chips(UiLanguage::ALL.map(|l| l.native_name()), UiLanguage::ALL.iter().position(|l| *l == s.lang()), "ui-language", |s, i| s.set_ui_language(UiLanguage::ALL[i])))]),
     ])
 }
@@ -930,9 +931,27 @@ fn cuttings(s: &CompanionState) -> El {
     }))
 }
 
-fn storage(s: &CompanionState) -> El {
+/// The small pictures in the timeline.
+fn step_pictures(s: &CompanionState, k: &Kit) -> Vec<El> {
+    let (count, bytes) = s.p.step_shots;
+    let sure = s.p.sure.as_deref() == Some("step-pictures");
+    let mut all = vec![switch("Pictures of each step", "Your tasks show what was on the screen. Kept only on this computer and never sent to an AI. At most 50 MB, for 30 days. Sign-in and payment pages are left out when their title says so.",
+        s.cfg_snapshot.step_pictures, "sw-step-pictures", flip!(step_pictures), k)];
+    if count > 0 {
+        all.push(beside("Kept now", &format!("{count} {}, {:.1} MB", if count == 1 { "picture" } else { "pictures" }, bytes as f64 / 1_048_576.),
+            button(if sure { Kind::Main } else { Kind::Plain }, None, if sure { "Yes, delete them" } else { "Delete" }, "step-pictures-delete", |s| {
+                if s.p.sure.take().as_deref() != Some("step-pictures") { s.p.sure = Some("step-pictures".into()); return; }
+                if let Err(e) = buadive_core::done::delete_pictures() { s.toast = Some(format!("Not all were deleted: {e}")); }
+                s.p.shots.clear();
+                s.p.step_shots = buadive_core::done::pictures();
+            })));
+    }
+    all
+}
+
+fn storage(s: &CompanionState, k: &Kit) -> El {
     sections([quiet("These make it hear, speak and see on this computer. Delete what you do not use. You can download it again.").wrap(),
-        downloads(s, |_| true).unwrap_or_else(|| group([beside("Downloads", "Nothing is downloaded yet.", el())])), group([cuttings(s)])])
+        downloads(s, |_| true).unwrap_or_else(|| group([beside("Downloads", "Nothing is downloaded yet.", el())])), group(step_pictures(s, k)), group([cuttings(s)])])
 }
 
 fn about(s: &CompanionState, k: &Kit) -> El {

@@ -209,10 +209,10 @@ mod tests {
             "Open the list", "What is this", "Don't close the window", "Take a screenshot", "Do the dishes video"] {
             assert_eq!(parse(said), None, "{said}");
         }
-        for said in ["", "open", "what", "do", "what is this", "take a screenshot", "don't close", "remember that"] {
+        for said in ["", "open", "what", "do", "what is this", "take a screenshot", "don't close"] {
             assert!(!may_become(said), "{said}");
         }
-        for said in ["remember", "hey remember", "don't forget", "remember to", "what's on my"] {
+        for said in ["remember", "remember that", "hey remember", "don't forget", "remember to", "what's on my"] {
             assert!(may_become(said), "{said}");
         }
     }

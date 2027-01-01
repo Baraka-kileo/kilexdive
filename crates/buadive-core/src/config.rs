@@ -964,9 +964,15 @@ pub struct AppConfig {
     pub click_effect: u8,
     #[serde(default)]
     pub reply_bubbles: bool,
-    /// How a task looks in the window while it runs: 0 timeline, 1 live picture, 2 one quiet line
+    /// Keep a small picture of each step for the timeline
+    #[serde(default = "default_true")]
+    pub step_pictures: bool,
+    /// Another line on Home for each time of the day
+    #[serde(default = "default_true")]
+    pub greetings: bool,
+    /// The name in those lines. Empty takes the one in "About me".
     #[serde(default)]
-    pub chat_style: u8,
+    pub call_me: String,
     /// Where the groups of Settings are: 0 a list at the side, 1 tabs, 2 all on one page
     #[serde(default)]
     pub settings_layout: u8,
@@ -1052,7 +1058,9 @@ impl Default for AppConfig {
             live_word_steer: false,
             pointer_context: true,
             reply_bubbles: false,
-            chat_style: 0,
+            step_pictures: true,
+            greetings: true,
+            call_me: String::new(),
             settings_layout: 0,
             slim_menu: false,
             answers_on_screen: true,
@@ -1383,9 +1391,9 @@ mod tests {
     #[test]
     fn settings_of_an_older_version_get_the_new_looks_by_default() {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
-        for new in ["chat_style", "settings_layout", "slim_menu"] { assert!(old.as_object_mut().unwrap().remove(new).is_some(), "{new}"); }
+        for new in ["step_pictures", "greetings", "call_me", "settings_layout", "slim_menu"] { assert!(old.as_object_mut().unwrap().remove(new).is_some(), "{new}"); }
         let cfg: AppConfig = serde_json::from_value(old).unwrap();
-        assert_eq!((cfg.chat_style, cfg.settings_layout, cfg.slim_menu), (0, 0, false));
+        assert_eq!((cfg.step_pictures, cfg.greetings, cfg.settings_layout, cfg.slim_menu), (true, true, 0, false));
     }
 
     #[test]

@@ -1002,6 +1002,7 @@ impl TraceStore {
                 None
             }
         };
+        crate::done::heard(&event);
         // Broadcast and flush strictly OUTSIDE `inner.write()` using O(1) append-only writes (#63)!
         let _ = self.tx.send((run_id.to_string(), event.clone()));
         #[cfg(test)]

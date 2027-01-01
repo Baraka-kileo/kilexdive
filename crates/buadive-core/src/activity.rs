@@ -1,4 +1,5 @@
 //! What was done, by request, kept on this computer so that it can be found, repeated and saved.
+use crate::done::{delete_of, done_in, Done};
 use crate::shortcuts::{read, steps_from, write, Step};
 use crate::trace::{RunTrace, TraceEventKind};
 use chrono::{DateTime, Utc};
@@ -19,6 +20,9 @@ pub struct Task {
     /// The user's rules it kept to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<String>,
+    /// Everything that was done, for the timeline. `steps` ends where a shortcut needs the AI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<Done>,
     /// The steps in plain words, to learn from. They are not kept here.
     #[serde(skip)]
     pub how: Vec<String>,
@@ -66,7 +70,7 @@ pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
         let ms = (part.last().map_or(part[0].timestamp, |e| e.timestamp) - part[0].timestamp).num_milliseconds().max(0) as u64;
         let steps = steps_from(part, &goal, &answer);
         let rules = part.iter().filter(|e| e.title == USED_RULE).map(|e| e.content.clone()).collect();
-        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, how: crate::mine::steps_of(part) }
+        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, how: crate::mine::steps_of(part), done: done_in(part) }
     }).collect()
 }
 
@@ -94,18 +98,18 @@ pub fn keep(run: &RunTrace) -> bool {
         crate::mine::learn(&done, l);
         l.extend(done);
         let new = l.len() != before;
-        if l.len() > MOST { l.drain(..l.len() - MOST); }
+        if l.len() > MOST { for old in l.drain(..l.len() - MOST) { delete_of(&old.done); } }
         if new { save(l); }
         new
     })
 }
 
 pub fn remove(id: &str) {
-    with(|l| { l.retain(|t| t.id != id); save(l); });
+    with(|l| { for old in l.iter().filter(|t| t.id == id) { delete_of(&old.done); } l.retain(|t| t.id != id); save(l); });
 }
 
 pub fn clear() {
-    with(|l| { l.clear(); save(l); });
+    with(|l| { for old in l.iter() { delete_of(&old.done); } l.clear(); save(l); });
 }
 
 fn save(list: &[Task]) {

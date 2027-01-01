@@ -3,6 +3,7 @@ use super::pages::{answer_of, clock, day, delete, details, mood, notices, shortc
 use super::parts::*;
 use super::*;
 use buadive_core::activity::{self, Task};
+use buadive_core::done::Done;
 use buadive_core::shortcuts::{self, Step};
 use chrono::Utc;
 use rune::{Align, Side};
@@ -10,7 +11,7 @@ use rune::{Align, Side};
 impl CompanionState {
     pub(super) fn new_task(&mut self) {
         self.tab = ActiveTab::Home;
-        (self.p.sure, self.p.picker, self.p.unfolded) = (None, None, false);
+        (self.p.sure, self.p.picker, self.p.folded) = (None, None, false);
         self.p.folds.clear();
         // A task that runs stays in view: it can be changed there, or stopped.
         if !self.live_status.running { self.p.watching = false; }
@@ -25,8 +26,10 @@ impl CompanionState {
 
     pub(super) fn open_task(&mut self, id: &str) {
         self.tab = ActiveTab::Activity;
-        (self.p.task_open, self.p.sure, self.p.picker, self.p.unfolded, self.details) = (Some(id.to_owned()), None, None, false, false);
+        (self.p.task_open, self.p.sure, self.p.picker, self.p.folded, self.details) = (Some(id.to_owned()), None, None, false, false);
         self.p.folds.clear();
+        self.p.shots.clear();
+        self.load_shots(Some(id));
     }
 
     /// The AIs that can be used right now.
@@ -217,7 +220,7 @@ fn short_line(key: String, ic: &'static Icon, words: &str) -> El {
 
 pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     if s.live_status.running || s.p.watching {
-        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), how: Vec::new() };
+        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), how: Vec::new(), done: Vec::new() };
         return talk(s, k, s.p.now.as_ref().unwrap_or(&empty), true);
     }
     let at = s.p.ideas.min(IDEAS.len() - 1);
@@ -244,7 +247,7 @@ pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     });
     let inside = col().w_full().px(28.).pt(20.).pb(40.).items_center()
         .child(living_face(74., mood(s), s.p.blink)).child(el().h(14.))
-        .child(say(i18n::say(if s.voice_ui.listening { "I’m listening" } else { "What can I do for you?" }), 30., 620., text_primary())).child(el().h(24.))
+        .child(say(if s.voice_ui.listening { i18n::say("I’m listening").to_string() } else { greet::greeting(s) }, 30., 620., text_primary())).child(el().h(24.))
         .child(big_box(s, k)).child(col().w_full().max_w(720.).gap(10.).pt(14.).children(notices(s))).child(below);
     el().w_full().grow(1.).shrink().min_h(0.)
         .child(row().pin(Some(0.), Some(0.), Some(0.), Some(0.)).center().child(glow(980., 420.)))
@@ -336,8 +339,8 @@ fn a_model_says_what_it_is_best_for() {
 /* ---------- a task as a talk ---------- */
 
 /// What was opened, and all that was done there until something else was opened.
-pub(super) fn parts_of(steps: &[Step]) -> Vec<&[Step]> {
-    let opens = |s: &Step| matches!(s.tool.as_str(), "open_url" | "open_app" | "open_path" | "switch_tab");
+fn parts_of(steps: &[Done]) -> Vec<&[Done]> {
+    let opens = |s: &Done| matches!(s.tool.as_str(), "open_url" | "open_app" | "open_path" | "switch_tab" | "research");
     let (mut all, mut from) = (Vec::new(), 0);
     for at in 1..=steps.len() {
         if at == steps.len() || opens(&steps[at]) { all.push(&steps[from..at]); from = at; }
@@ -345,16 +348,50 @@ pub(super) fn parts_of(steps: &[Step]) -> Vec<&[Step]> {
     all
 }
 
-fn tool_sign(step: &Step) -> &'static Icon {
-    if step.ai { return &I_BRAIN; }
-    match step.tool.as_str() {
-        "open_url" => &I_GLOBE, "open_app" | "switch_tab" => &I_WINDOW, "open_path" => &I_FOLDER, "type_text" | "set_value" => &I_TYPE, "hotkey" => &I_KEY, "scroll" => &I_DOWN, "toggle" => &I_GEAR, _ => &I_TAP,
+/// A step that was kept before the whole path was.
+pub(super) fn done_of(step: &Step) -> Done {
+    Done { id: String::new(), tool: step.tool.clone(), say: shortcuts::label(step), app: String::new(), ms: 0, ok: true }
+}
+
+fn path_of(t: &Task) -> Vec<Done> {
+    if t.done.is_empty() { t.steps.iter().map(done_of).collect() } else { t.done.clone() }
+}
+
+fn tool_sign(tool: &str) -> &'static Icon {
+    match tool {
+        "open_url" | "research" => &I_GLOBE, "open_app" | "switch_tab" | "window_control" | "list_apps" | "list_windows" => &I_WINDOW, "open_path" | "read_file" | "list_files" | "recycle_files" => &I_FOLDER,
+        "type_text" | "set_value" | "clipboard_write" => &I_TYPE, "hotkey" => &I_KEY, "scroll" => &I_DOWN, "toggle" => &I_GEAR, "screenshot" | "inspect" | "read_page" | "snippet" => &I_EYE,
+        "draw" | "draw_strokes" | "note" | "highlight" | "annotate_screen" => &I_PEN, "ai" | "memory_save" | "memory_search" | "memory_read" => &I_BRAIN, _ => &I_TAP,
     }
 }
 
-/// The steps as a path. Each part opens and shows the tools that were used.
+/// The program and the time of a step, in small letters.
+fn about_step(one: &Done, ms: u64) -> String {
+    let app = one.app.split_whitespace().map(|w| { let mut c = w.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect()) }).collect::<Vec<_>>().join(" ");
+    let time = if ms == 0 { String::new() } else { pages::took(ms) };
+    let all: Vec<String> = [if app.is_empty() { app } else { format!("in {app}") }, time, if one.ok { String::new() } else { "did not work".into() }].into_iter().filter(|p| !p.is_empty()).collect();
+    all.join(", ")
+}
+
+/// The small picture of a step. A press shows it large.
+fn shot(s: &CompanionState, id: &str, wide: f32) -> Option<El> {
+    let picture = s.p.shots.get(id)?;
+    let of = id.to_owned();
+    Some(el().key(id.to_owned()).size(wide, wide * 0.5625).radius(9.).clip_rounded(9.).fill(bg_code()).border(1., border_subtle()).pixels_fit(picture, rune::SurfaceFit::Fill)
+        .role("button").label("See this step large").on_press(move |s: &mut CompanionState| s.p.large = Some(of.clone())))
+}
+
+pub(super) fn large_picture(s: &CompanionState) -> Option<El> {
+    let picture = s.p.shots.get(s.p.large.as_ref()?)?;
+    Some(row().key("large-picture").pin(Some(0.), Some(0.), Some(0.), Some(0.)).center().fill(Color::srgb(0).alpha(0.72)).role("button").label("Close the picture")
+        .on_press(|s: &mut CompanionState| s.p.large = None)
+        .child(el().size(860., 484.).radius(14.).clip_rounded(14.).pixels_fit(picture, rune::SurfaceFit::Fit)))
+}
+
+/// The steps as a path. Each part opens and shows every tool that was used.
 fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
-    let parts = parts_of(&t.steps);
+    let steps = path_of(t);
+    let parts = parts_of(&steps);
     let count = parts.len() + usize::from(now.is_some());
     let path = |n: usize, sign: El, body: El| {
         let line = |on: bool| el().w(1.5).fill(if on { border_strong() } else { Color::TRANSPARENT });
@@ -366,15 +403,24 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
         let more = &part[1..];
         // While it works, the newest part shows by itself what is done.
         let open = !more.is_empty() && s.p.folds.get(&n).copied().unwrap_or(now.is_some() && n + 1 == parts.len());
-        let mut head = row().key(format!("step-{n}")).w_full().min_h(40.).px(8.).gap(10.).items_center().radius(10.)
-            .child(say(shortcuts::label(&part[0]), 15., 500., text_primary()).shrink().min_w(0.).wrap()).child(el().grow(1.));
+        let whole: u64 = part.iter().map(|d| d.ms).sum();
+        let about = about_step(&part[0], if open { part[0].ms } else { whole });
+        let words = col().grow(1.).shrink().min_w(0.).child(say(part[0].say.clone(), 15., 500., if part[0].ok { text_primary() } else { bad() }).wrap()).children((!about.is_empty()).then(|| quiet(about)));
+        let mut head = row().key(format!("step-{n}")).w_full().min_h(40.).px(8.).py(3.).gap(12.).items_center().radius(10.).child(words);
         if !more.is_empty() {
             head = head.child(say(format!("{} more", more.len()), 13., 430., text_dim())).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
-                .hover(bg_surface()).role("button").label(shortcuts::label(&part[0])).on_press(move |s: &mut CompanionState| { s.p.folds.insert(n, !open); });
+                .hover(bg_surface()).role("button").label(part[0].say.clone()).on_press(move |s: &mut CompanionState| { s.p.folds.insert(n, !open); });
         }
-        let tools = open.then(|| col().w_full().pl(8.).pb(8.).children(more.iter().map(|step| row().w_full().min_h(31.).gap(10.).items_center()
-            .child(icon(tool_sign(step), 15.).color(text_dim())).child(say(shortcuts::label(step), 14., 430., text_muted()).shrink().min_w(0.).wrap()))));
-        all = all.child(path(n, icon(if part[0].ai { &I_BRAIN } else { &I_OK }, 17.).color(good()), col().w_full().child(head).children(tools)));
+        // Folded, it shows how this part ended.
+        let seen = if open { &part[..1] } else { part };
+        let small = seen.iter().rev().find_map(|d| shot(s, &d.id, 116.));
+        let tools = open.then(|| col().w_full().pl(8.).pb(8.).children(more.iter().map(|one| {
+            let about = about_step(one, one.ms);
+            row().w_full().min_h(34.).py(3.).gap(10.).items_center().child(icon(tool_sign(&one.tool), 15.).color(if one.ok { text_dim() } else { bad() }))
+                .child(say(one.say.clone(), 14., 430., text_muted()).shrink().min_w(0.).wrap()).child(el().grow(1.)).children((!about.is_empty()).then(|| quiet(about))).children(shot(s, &one.id, 72.))
+        })));
+        let sign = icon(tool_sign(&part[0].tool), 17.).color(if part.iter().all(|d| d.ok) { good() } else { text_muted() });
+        all = all.child(path(n, sign, col().w_full().pb(6.).child(row().w_full().gap(10.).items_start().child(head.shrink().min_w(0.)).children(small)).children(tools)));
     }
     if let Some(now) = now {
         all = all.child(path(parts.len(), spinner(17.), row().w_full().min_h(40.).px(8.).items_center().child(alive(now, 15.).shrink().min_w(0.).wrap())));
@@ -385,45 +431,112 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
 /// The newest picture of the window in front. `Some(None)` when that window is private, so the last picture goes too.
 /// `None` when there is nothing new: this app is in front, or the picture failed.
 pub(super) fn picture_of_work(cfg: &AppConfig) -> Option<Option<rune::Pixels>> {
-    use buadive_cursor::{capture_raw_bgra_frame, ScreenResolution, ScreenshotScope};
-    let front = buadive_uia::foreground_window()?;
-    if buadive_uia::is_self_window(&front) { return None; }
-    if cfg.is_app_excluded(&front.process_name, &front.title) { return Some(None); }
-    let mut shot = capture_raw_bgra_frame(ScreenResolution::P480, ScreenshotScope::Window).ok()?;
-    // Another window or page may have come to the front in between, and that one could be private.
-    let now = buadive_uia::foreground_window()?;
-    if cfg.is_app_excluded(&now.process_name, &now.title) { return Some(None); }
-    if now.hwnd != front.hwnd || now.process_name != front.process_name || now.title != front.title || now.rect != front.rect { return None; }
+    let Some((mut shot, _)) = shot_of_work(cfg, buadive_cursor::ScreenResolution::P480)? else { return Some(None) };
     for p in shot.bgra.chunks_exact_mut(4) { p.swap(0, 2); p[3] = 255; }
     Some(Some(rune::Pixels::from_rgba(shot.width, shot.height, shot.bgra)))
 }
 
-/// With "Timeline" the steps are there until they are folded. The other looks keep them folded.
-fn shows_steps(s: &CompanionState) -> bool { s.p.unfolded != (s.cfg_snapshot.chat_style == 0) }
+type Shot = (buadive_cursor::RawBgraFrame, buadive_uia::Rect);
+
+fn shot_of_work(cfg: &AppConfig, size: buadive_cursor::ScreenResolution) -> Option<Option<Shot>> {
+    use buadive_cursor::{capture_raw_bgra_frame, ScreenshotScope};
+    let front = buadive_uia::foreground_window()?;
+    if buadive_uia::is_self_window(&front) { return None; }
+    if cfg.is_app_excluded(&front.process_name, &front.title) { return Some(None); }
+    let shot = capture_raw_bgra_frame(size, ScreenshotScope::Window).ok()?;
+    // Another window or page may have come to the front in between, and that one could be private.
+    let now = buadive_uia::foreground_window()?;
+    if cfg.is_app_excluded(&now.process_name, &now.title) { return Some(None); }
+    if now.hwnd != front.hwnd || now.process_name != front.process_name || now.title != front.title || now.rect != front.rect { return None; }
+    Some(Some((shot, front.rect)))
+}
+
+/// Pages for signing in, paying and private windows are never kept, whatever the user has listed.
+fn too_private(title: &str) -> bool {
+    let title = title.to_lowercase();
+    ["password", "passcode", "sign in", "sign-in", "signin", "log in", "login", "log-in", "two-factor", "verification code", "checkout", "payment", "bank", "incognito", "inprivate", "private browsing",
+        "anmelden", "passwort", "connexion", "mot de passe", "iniciar sesión", "contraseña", "ingia", "nenosiri"].iter().any(|word| title.contains(word))
+}
+
+/// A ring where it clicked.
+fn ring(shot: &mut buadive_cursor::RawBgraFrame, at: (f32, f32)) {
+    let (r, g, b) = buadive_cursor::style::accent().light;
+    for y in 0..shot.height { for x in 0..shot.width {
+        let far = (x as f32 - at.0).hypot(y as f32 - at.1);
+        let ink = if far < 3. || (9. ..12.).contains(&far) { Some([b, g, r]) } else if (12. ..13.5).contains(&far) || (7.5..9.).contains(&far) { Some([30, 20, 30]) } else { None };
+        if let Some(ink) = ink { let i = ((y * shot.width + x) * 4) as usize; if let Some(p) = shot.bgra.get_mut(i..i + 3) { p.copy_from_slice(&ink); } }
+    } }
+}
+
+fn small_jpeg(mut shot: buadive_cursor::RawBgraFrame, at: Option<(f32, f32)>) -> Option<Vec<u8>> {
+    if let Some(at) = at { ring(&mut shot, at); }
+    let rgb: Vec<u8> = shot.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 50).encode(&rgb, shot.width, shot.height, image::ExtendedColorType::Rgb8).ok()?;
+    Some(out)
+}
+
+/// Keeps a small picture after each step, while that is switched on. One thread does it, so no step waits.
+pub fn keep_step_pictures(cfg: std::sync::Arc<parking_lot::RwLock<AppConfig>>) {
+    let (tell, steps) = std::sync::mpsc::channel::<(String, Option<(i32, i32)>)>();
+    let on = cfg.clone();
+    buadive_core::done::on_step(move |id| if on.read().step_pictures { let _ = tell.send((id.to_owned(), buadive_cursor::pointer_position())); });
+    let run = move || {
+        buadive_core::done::tidy();
+        let mut made = 0;
+        while let Ok((id, at)) = steps.recv() {
+            // The page needs a moment to show what the step did.
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            let cfg = cfg.read().clone();
+            if !cfg.step_pictures || buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
+            let Some(Some((shot, area))) = shot_of_work(&cfg, buadive_cursor::ScreenResolution::P360) else { continue };
+            if buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
+            let (wide, tall) = ((area.right - area.left).max(1) as f32, (area.bottom - area.top).max(1) as f32);
+            let at = at.map(|(x, y)| ((x - area.left) as f32 / wide * shot.width as f32, (y - area.top) as f32 / tall * shot.height as f32));
+            let Some(jpeg) = small_jpeg(shot, at) else { continue };
+            if let Err(e) = buadive_core::done::keep_picture(&id, &jpeg) { tracing::warn!("A picture of a step was not kept: {e}"); }
+            made += 1;
+            if made % 25 == 0 { buadive_core::done::tidy(); }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("step-pictures".into()).spawn(run) { tracing::warn!("No pictures of steps: {e}"); }
+}
+
+fn pixels_of(jpeg: &[u8]) -> Option<rune::Pixels> {
+    let picture = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+    Some(rune::Pixels::from_rgba(picture.width(), picture.height(), picture.into_raw()))
+}
+
+impl CompanionState {
+    /// Brings the pictures of a task, or of the one on Home, without holding up the window.
+    pub(super) fn load_shots(&mut self, task: Option<&str>) {
+        let Some(app) = self.app_handle.clone() else { return };
+        let of = match task { Some(id) => self.p.tasks.iter().find(|t| t.id == id), None => self.p.now.as_ref() };
+        let ids: Vec<String> = of.map(|t| t.done.iter().map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect()).unwrap_or_default();
+        if ids.is_empty() { return; }
+        std::thread::spawn(move || {
+            let found: Vec<(String, rune::Pixels)> = ids.into_iter().filter_map(|id| Some((id.clone(), pixels_of(&buadive_core::done::read_picture(&id)?)?))).collect();
+            if !found.is_empty() { app.update(move |s, _| s.p.shots.extend(found)); }
+        });
+    }
+}
+
+/// The steps are there until they are folded.
+fn shows_steps(s: &CompanionState) -> bool { !s.p.folded }
 
 fn fold(s: &CompanionState, words: El, key: &'static str) -> El {
     row().key(key).min_h(38.).px(8.).gap(8.).items_center().radius(10.).hover(bg_surface()).role("button").label("Show or hide the steps")
-        .on_press(|s: &mut CompanionState| s.p.unfolded = !s.p.unfolded).child(words).child(icon(if shows_steps(s) { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
+        .on_press(|s: &mut CompanionState| s.p.folded = !s.p.folded).child(words).child(icon(if !s.p.folded { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
 }
 
+/// While it works: the live picture of the window, and below it the path so far.
 fn work(s: &CompanionState, t: &Task, now: &str) -> El {
-    let steps = || shows_steps(s).then(|| timeline_of(s, t, Some(now)));
-    let count = match t.steps.len() { 0 => String::new(), 1 => "1 step".into(), n => format!("{n} steps") };
-    match s.cfg_snapshot.chat_style {
-        1 => {
-            let picture = match &s.p.picture {
-                Some(p) => el().w_full().h(290.).fill(bg_code()).pixels_fit(p, rune::SurfaceFit::Fit),
-                None => col().w_full().h(290.).center().gap(8.).fill(bg_code()).child(icon(&I_EYE, 26.).color(text_dim())).child(quiet("The picture comes when it works in another window.")),
-            };
-            col().w_full().gap(6.).items_start()
-                .child(col().w_full().radius(18.).clip_rounded(18.).fill(bg_surface()).child(picture)
-                    .child(row().w_full().px(16.).py(13.).gap(12.).items_center().child(spinner(16.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet(count))))
-                .child(fold(s, say(if shows_steps(s) { "Hide the steps" } else { "Show the steps" }, 14., 460., text_muted()), "work-fold")).children(steps())
-        }
-        2 => col().w_full().items_start().child(fold(s, row().gap(11.).items_center().shrink().min_w(0.).child(spinner(16.)).child(alive(now, 15.).truncate().shrink().min_w(0.)).child(quiet(count)), "work-fold")).children(steps()),
-        // While it works, the timeline is always there.
-        _ => timeline_of(s, t, Some(now)),
-    }
+    let live = s.p.picture.as_ref().map(|picture| col().key("live-picture").w_full().radius(18.).clip_rounded(18.).fill(bg_surface())
+        .child(el().w_full().h(270.).fill(bg_code()).pixels_fit(picture, rune::SurfaceFit::Fit))
+        .child(row().w_full().px(16.).py(11.).gap(12.).items_center().child(spinner(14.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet("Live"))));
+    // The newest line is under the picture, so the path does not say it again.
+    let path = timeline_of(s, t, live.is_none().then_some(now));
+    col().w_full().gap(14.).children(live).child(path)
 }
 
 /// One task: the newest one while `live`, or one of before.
@@ -440,13 +553,17 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     } else {
         let head = match t.ok {
             None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(spinner(16.)).child(alive("One moment", 15.))),
-            _ if t.steps.is_empty() => (t.ok != Some(true)).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
+            _ if t.steps.is_empty() && t.done.is_empty() => (t.ok != Some(true)).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
             ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) { text_muted() } else { bad() }), "work-fold")),
         };
         inside = inside.child(row().w_full().children(head));
         for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
-        if shows_steps(s) && !t.steps.is_empty() { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+        if shows_steps(s) && !(t.steps.is_empty() && t.done.is_empty()) { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
         if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(12.).child(answer_of(&t.answer))); }
+        let sources = buadive_core::done::sources(&t.answer, &t.done);
+        if !sources.is_empty() {
+            inside = inside.child(row().w_full().flex_wrap().px(8.).pt(12.).gap(7.).items_center().child(quiet("Sources")).children(sources.into_iter().map(|site| row().h(26.).px(10.).items_center().radius(8.).fill(bg_surface()).child(say(site, 12.5, 470., text_muted())))));
+        }
         if t.ok.is_some() { inside = inside.child(actions(s, t, live)); }
         if !live {
             inside = inside.child(quiet(format!("{}, {}", day(t.at), clock(t.at))).px(8.).pt(10.));
@@ -504,8 +621,20 @@ pub(super) fn past(s: &CompanionState, k: &Kit) -> El {
 
 #[test]
 fn what_was_done_in_one_place_is_one_part() {
-    let step = |tool: &str| Step { tool: tool.into(), args: serde_json::json!({}), item: None, app: String::new(), ai: false };
-    let all = ["click", "open_url", "click", "type_text", "open_app", "switch_tab", "click"].map(step);
+    let one = |tool: &str| Done { id: String::new(), tool: tool.into(), say: String::new(), app: String::new(), ms: 0, ok: true };
+    let all = ["click", "open_url", "click", "type_text", "open_app", "switch_tab", "click"].map(one);
     assert_eq!(parts_of(&all).iter().map(|p| p.len()).collect::<Vec<_>>(), [1, 3, 1, 2]);
     assert!(parts_of(&[]).is_empty());
+}
+
+#[test]
+fn a_picture_of_a_step_is_small_and_private_pages_are_left_out() {
+    let (width, height) = (640, 360);
+    let bgra = (0..width * height).flat_map(|i| { let v = if (i / 7 + i / width / 9) % 5 == 0 { 40 } else { 240 }; [v, v, v, 255] }).collect();
+    let shot = buadive_cursor::RawBgraFrame { bgra, width, height, orig_left: 0, orig_top: 0, orig_width: width as i32, orig_height: height as i32 };
+    let jpeg = small_jpeg(shot, Some((3., 3.))).unwrap();
+    assert!(jpeg.len() < 90_000, "{}", jpeg.len());
+    assert!(pixels_of(&jpeg).is_some());
+    for title in ["Sign in - Google Accounts", "Checkout", "New InPrivate tab", "My Bank"] { assert!(too_private(title), "{title}"); }
+    for title in ["YouTube", "Untitled - Notepad", "Book1 - Excel"] { assert!(!too_private(title), "{title}"); }
 }

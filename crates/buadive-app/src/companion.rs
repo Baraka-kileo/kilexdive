@@ -1,4 +1,5 @@
 mod accounts;
+mod greet;
 mod memory;
 mod pages;
 mod parts;
@@ -138,6 +139,8 @@ fn nearest_effort(can: &[ReasoningEffort], wanted: ReasoningEffort) -> Reasoning
     let rank = |e: &ReasoningEffort| ORDER.iter().position(|x| x == e).unwrap_or(0) as i32;
     can.iter().copied().min_by_key(|e| ((rank(e) - rank(&wanted)).abs(), -rank(e))).unwrap_or(wanted)
 }
+
+pub use chat::keep_step_pictures;
 
 static PICTURE_BUSY: AtomicBool = AtomicBool::new(false);
 /// The page with the running task is open, so a picture of it would be seen.
@@ -995,6 +998,7 @@ impl CompanionState {
         if self.deps.is_some() {
             self.downloads = crate::install::storage::downloaded();
             self.p.cuttings = crate::install::storage::cuttings();
+            self.p.step_shots = buadive_core::done::pictures();
         }
     }
 
@@ -1981,6 +1985,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         .children(toast)
         .children(chat::pickers(s, &k))
         .children(memory::dialog(s, &k))
+        .children(chat::large_picture(s))
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -2238,6 +2243,7 @@ fn sidebar_model_name(s: &CompanionState, model_id: &str) -> String {
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if !s.recording_hotkey {
+        if ev.key == Key::Escape && s.p.large.take().is_some() { return true; }
         if ev.key == Key::Escape && s.mem.bring > 0 { s.mem.bring = 0; return true; }
         if ev.key == Key::Escape && chat::picker_shows(s) { s.p.picker = None; return true; }
         if s.setup_page.is_some() || ev.mods.alt || ev.mods.shift { return false; }
@@ -2522,7 +2528,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let running = pulse_deps.harness.status().running;
                     let listening = pulse_deps.voice.is_listening();
                     // "Live picture": about once a second, kept only in memory and gone with the task.
-                    if running && beat % 8 == 0 && PICTURE_SEEN.load(Ordering::Relaxed) && pulse_deps.config.read().chat_style == 1 && !PICTURE_BUSY.swap(true, Ordering::SeqCst) {
+                    if running && beat % 8 == 0 && PICTURE_SEEN.load(Ordering::Relaxed) && !PICTURE_BUSY.swap(true, Ordering::SeqCst) {
                         let (to, cfg) = (pulse_handle.clone(), pulse_deps.config.read().clone());
                         tokio::task::spawn_blocking(move || {
                             let picture = chat::picture_of_work(&cfg);
@@ -2614,7 +2620,9 @@ impl CompanionState {
         let task = |n: i64, hours: i64, goal: &str, ok: bool, ms: u64, answer: &str, steps: &[Step]| Task {
             id: format!("example-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), goal: goal.into(), ok: Some(ok), ms, answer: answer.into(), steps: steps.to_vec(),
             rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, how: Vec::new(),
+            done: steps.iter().enumerate().map(|(i, step)| { let mut one = chat::done_of(step); (one.id, one.ms) = (format!("shot-{}", i % 3), 1200 + 900 * i as u64); one }).collect(),
         };
+        for (i, of) in [parts::Scene::Web, parts::Scene::Plan, parts::Scene::Doc].into_iter().enumerate() { self.p.shots.insert(format!("shot-{i}"), parts::scene_pixels(of).clone()); }
         self.p.tasks = vec![
             task(1, 0, "Open my morning pages", true, 6200, "Your mail and your calendar are open.", &morning),
             task(2, 1, "Find the best price for wireless headphones and compare three shops", true, 48_000, "Model B is the best buy: $199, with the longest battery.", &report),
@@ -2655,9 +2663,9 @@ impl CompanionState {
                 self.mem.bring = 2;
             }
             "listening" => { self.voice_ui.listening = true; self.voice_ui.rms_level = 0.05; self.voice_ui.partial_transcript = "find the best price for".into(); }
-            "running" | "running-picture" | "running-line" | "finished" => {
-                self.cfg_snapshot.chat_style = match screen { "running-picture" => 1, "running-line" => 2, _ => 0 };
-                if screen == "running-picture" { self.p.picture = Some(parts::scene_pixels(parts::Scene::Plan).clone()); }
+            "step-large" => { self.tab = ActiveTab::Activity; self.p.task_open = Some("example-1".into()); self.p.large = Some("shot-1".into()); }
+            "running" | "running-first" | "finished" => {
+                if screen == "running" { self.p.picture = Some(parts::scene_pixels(parts::Scene::Plan).clone()); }
                 self.p.watching = true;
                 self.p.now = self.p.tasks.first().cloned();
                 self.live_status.running = screen != "finished";
@@ -3594,23 +3602,31 @@ mod tests {
     }
 
     #[test]
-    fn every_look_of_the_chat_and_of_settings_can_be_drawn() {
-        for look in 0..3 {
-            let mut state = CompanionState::preview_demo();
-            state.show_example("running");
-            state.cfg_snapshot.chat_style = look;
-            let mut rt = preview_runtime(state, (1140., 720.), 1.);
-            rt.frame(0.);
-            assert!(rt.find("job-stop").is_some(), "{look}");
-            rt.update(|s, _| { s.live_status.running = false; s.p.now.as_mut().unwrap().ok = Some(true); });
-            rt.frame(0.1);
-            assert!(rt.find("job-stop").is_none());
-            // With "Timeline" the steps of a finished task are there at once.
-            assert_eq!(rt.find("step-0").is_some(), look == 0, "{look}");
-            rt.click("work-fold");
-            rt.frame(0.2);
-            assert_eq!(rt.find("step-0").is_some(), look != 0, "{look}");
+    fn a_task_shows_its_whole_path_with_pictures() {
+        let mut state = CompanionState::preview_demo();
+        state.show_example("running");
+        let mut rt = preview_runtime(state, (1140., 1100.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("job-stop").is_some() && rt.find("step-0").is_some() && rt.find("live-picture").is_some());
+        rt.update(|s, _| { s.live_status.running = false; s.p.now.as_mut().unwrap().ok = Some(true); });
+        rt.frame(0.1);
+        assert!(rt.find("job-stop").is_none() && rt.find("live-picture").is_none());
+        // The steps of a finished task are there at once, and a small picture opens large.
+        assert!(rt.find("step-0").is_some());
+        rt.click("shot-0");
+        rt.frame(0.2);
+        assert!(rt.find("large-picture").is_some());
+        rt.update(|s, tx| assert!(handle_key_capture(s, &Key::Escape.into(), tx)));
+        rt.frame(0.2);
+        assert!(rt.find("large-picture").is_none());
+        rt.click("work-fold");
+        rt.frame(0.2);
+        assert!(rt.find("step-0").is_none());
+    }
 
+    #[test]
+    fn every_look_of_settings_can_be_drawn() {
+        for look in 0..3 {
             let mut state = CompanionState::preview_demo();
             (state.tab, state.settings_page, state.cfg_snapshot.settings_layout) = (ActiveTab::Settings, settings::LOOK, look);
             // High enough for all groups on one page.
