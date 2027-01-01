@@ -342,7 +342,7 @@ async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCas
         events.push(TraceEvent::new(1, if done.is_ok() { TraceEventKind::ToolResult } else { TraceEventKind::Error }, tool, ""));
     }
     first.close();
-    let mut saved = Shortcut { name: "Test job".into(), goal: GOAL.into(), steps: steps_from(&events, GOAL, ""), plan: None, last_day: String::new(), took_ms: 0 };
+    let mut saved = Shortcut { name: "Test job".into(), also: Vec::new(), goal: GOAL.into(), steps: steps_from(&events, GOAL, ""), plan: None, last_day: String::new(), took_ms: 0 };
     let kept = saved.steps.len();
     let mut all = vec![result("A finished job is saved without the AI", kept == 4 && !saved.needs_ai(), kept, began,
         saved.steps.iter().map(buadive_core::shortcuts::label).collect::<Vec<_>>().join("; "))];

@@ -381,7 +381,7 @@ pub(crate) fn always_new(url: &str) -> bool {
     host.ends_with(".new") || ["compose", "body=", "/new?", "intent/"].iter().any(|p| low.contains(p))
 }
 
-fn site(url: &str) -> String {
+pub(crate) fn site(url: &str) -> String {
     let address = normal_url(url);
     address.split(['/', '?', '#']).next().unwrap_or("").to_owned()
 }

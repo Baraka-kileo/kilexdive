@@ -44,6 +44,7 @@ mod parts;
 mod pointing;
 mod proof;
 mod quick;
+mod remember;
 mod repeat;
 pub mod replay;
 mod reply;

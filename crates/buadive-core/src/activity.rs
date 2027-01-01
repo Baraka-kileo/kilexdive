@@ -16,7 +16,16 @@ pub struct Task {
     pub ms: u64,
     pub answer: String,
     pub steps: Vec<Step>,
+    /// The user's rules it kept to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// The steps in plain words, to learn from. They are not kept here.
+    #[serde(skip)]
+    pub how: Vec<String>,
 }
+
+/// The title of the event that says which rule was used.
+pub const USED_RULE: &str = "Used your rule";
 
 const MOST: usize = 200;
 const LONGEST: usize = 1500;
@@ -56,7 +65,8 @@ pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
         }
         let ms = (part.last().map_or(part[0].timestamp, |e| e.timestamp) - part[0].timestamp).num_milliseconds().max(0) as u64;
         let steps = steps_from(part, &goal, &answer);
-        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps }
+        let rules = part.iter().filter(|e| e.title == USED_RULE).map(|e| e.content.clone()).collect();
+        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, how: crate::mine::steps_of(part) }
     }).collect()
 }
 
@@ -80,9 +90,9 @@ pub fn keep(run: &RunTrace) -> bool {
     let done: Vec<Task> = tasks_of(run).into_iter().filter(|t| t.ok.is_some() && !t.goal.is_empty()).collect();
     with(|l| {
         let before = l.len();
-        for task in done {
-            if !l.iter().any(|old| old.id == task.id) { l.push(task); }
-        }
+        let done: Vec<Task> = done.into_iter().filter(|task| !l.iter().any(|old| old.id == task.id)).collect();
+        crate::mine::learn(&done, l);
+        l.extend(done);
         let new = l.len() != before;
         if l.len() > MOST { l.drain(..l.len() - MOST); }
         if new { save(l); }

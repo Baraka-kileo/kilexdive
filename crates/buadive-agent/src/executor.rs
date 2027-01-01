@@ -606,8 +606,16 @@ impl ToolExecutor {
                     && link.is_web;
                 let reusable = link.is_web && !incognito && place.is_none();
                 let several = reusable && crate::opening::several_pages(url);
-                let words = crate::opening::words();
-                let asked_new = crate::opening::asks_new_tab(&words);
+                let mut words = crate::opening::words();
+                // The user's own rule about tabs. What they say now counts more.
+                let rule = buadive_core::mine::now().tabs_for(&words, url)
+                    .filter(|_| !crate::opening::asks_new_tab(&words) && !crate::opening::asks_same_tab(&words));
+                let several = several && rule != Some(true);
+                let asked_new = crate::opening::asks_new_tab(&words) || rule == Some(false);
+                // Only a tab of the same site makes room. Another page of the user stays.
+                if rule == Some(true) && last_snap.and_then(page_address).is_some_and(|at| crate::opening::site(&at) == crate::opening::site(url)) {
+                    words.push_str(" same tab");
+                }
                 let same_page = if reusable && !asked_new {
                     self.switch_to_page(url, last_snap, &windows_before).await
                 } else {
@@ -3143,12 +3151,17 @@ impl ToolExecutor {
                     .unwrap_or("memory");
                 let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
                 let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(saved) = crate::remember::save(args, cancel_hub.as_ref()) {
+                    (summary, output) = saved?;
+                } else {
+                let kind = crate::remember::kind_for(kind, content);
                 summary = format!("Saved memory \"{}\"", short_label(key, 20));
                 output = self.memory.save(kind, key, content)?;
                 if kind == "note" {
                     // The user sees it in the drop beside the notch.
                     let text = if key.is_empty() || content.starts_with(key) { content.to_owned() } else { format!("{key}\n{content}") };
                     if let Err(e) = buadive_cursor::slips::keep(&text, "", None, "Kept") { tracing::warn!("{e}"); }
+                }
                 }
             }
 
@@ -3157,7 +3170,8 @@ impl ToolExecutor {
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
                 let hits = self.memory.search(query, limit)?;
                 let kept = buadive_core::kept::find(query).into_iter().take(limit).map(|n| format!("[the user's note] {}", n.text));
-                let hits: Vec<String> = kept.chain(hits.into_iter().map(|h| format!("[{}] {}\n{}", h.file, h.heading, h.snippet))).collect();
+                let own = buadive_core::mine::now().find(query).into_iter().take(limit);
+                let hits: Vec<String> = own.chain(kept).chain(hits.into_iter().map(|h| format!("[{}] {}\n{}", h.file, h.heading, h.snippet))).collect();
                 summary = format!("Memory search ({} hits)", hits.len());
                 if hits.is_empty() {
                     output = format!("No markdown memory entries matched '{}'.", query);

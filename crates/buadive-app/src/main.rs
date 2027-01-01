@@ -12,6 +12,7 @@ mod tts;
 mod companion;
 mod instance;
 mod mcp;
+mod memory_talk;
 mod notch;
 mod startup;
 #[cfg(target_os = "linux")]

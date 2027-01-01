@@ -870,7 +870,7 @@ fn privacy(s: &CompanionState, k: &Kit) -> El {
         group([setting("Apps it never looks at", "It does not read or take pictures of these. Your bank is a good one to add.", col().w_full().gap(13.).child(apps)
             .child(row().w_full().gap(9.).items_center().child(el().grow(1.).shrink().min_w(0.).child(name)).child(button(Kind::Plain, Some(&I_PLUS), "Add", "private-add", add))))]),
         group([
-            beside("What it remembers", "Your tasks, notes and recent tabs, kept on this computer. Shortcuts stay.", forget),
+            beside("What it remembers", "Your tasks, notes and recent tabs, kept on this computer. Shortcuts, your rules and About me stay.", forget),
             beside("Start fresh", "Your next task does not know what you talked about before. Saved things stay.", button(Kind::Plain, None, "Start fresh", "new-session", |s| {
                 if let Some(deps) = &s.deps {
                     deps.new_session_signal.store(true, Ordering::SeqCst);

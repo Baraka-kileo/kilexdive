@@ -177,7 +177,7 @@ impl CompanionState {
             minute: (self.p.minutes % 60) as u8,
             days: match self.p.when { 1 => EVERY_DAY, 2 => WORKDAYS, _ => 1 << self.p.weekday },
         });
-        let new = Shortcut { name: name.clone(), goal: task.goal, steps: task.steps, plan, last_day: String::new(), took_ms: task.ms };
+        let new = Shortcut { name: name.clone(), also: Vec::new(), goal: task.goal, steps: task.steps, plan, last_day: String::new(), took_ms: task.ms };
         match shortcuts::add(new) {
             Ok(()) => {
                 self.p.adding = false;
@@ -363,7 +363,7 @@ pub(super) fn runs_page(s: &CompanionState, k: &Kit) -> El {
 
 /// Notes, shortcuts and lessons are one place with three tabs.
 pub(super) fn saved(s: &CompanionState, page: El) -> El {
-    const TABS: [(&str, ActiveTab); 3] = [("Notes", ActiveTab::Notes), ("Shortcuts", ActiveTab::Shortcuts), ("Lessons", ActiveTab::Learn)];
+    const TABS: [(&str, ActiveTab); 4] = [("Notes", ActiveTab::Notes), ("Shortcuts", ActiveTab::Shortcuts), ("Lessons", ActiveTab::Learn), ("Memory", ActiveTab::Memory)];
     col().w_full().grow(1.).shrink().min_h(0.)
         .child(row().w_full().px(22.).pb(4.).gap(4.).children(TABS.into_iter().enumerate().map(|(i, (name, tab))| {
             let on = s.tab == tab;
@@ -488,7 +488,7 @@ fn shortcut_line(s: &CompanionState, x: &Shortcut) -> El {
     row().w_full().py(6.).gap(10.).items_center()
         .child(row().key(format!("shortcut-{}", x.name)).grow(1.).shrink().min_w(0.).px(12.).py(9.).gap(14.).items_center().radius(14.).hover(bg_surface()).role("button").label(x.name.clone())
             .on_press(move |s: &mut CompanionState| { s.p.shortcut_open = (s.p.shortcut_open.as_ref() != Some(&toggle)).then(|| toggle.clone()); s.p.sure = None; })
-            .child(col().grow(1.).shrink().min_w(0.).child(say(x.name.clone(), 15., 580., text_primary()).truncate()).child(quiet(format!("Say “{}”", x.name)).truncate()))
+            .child(col().grow(1.).shrink().min_w(0.).child(say(x.name.clone(), 15., 580., text_primary()).truncate()).child(quiet(format!("Say {}", x.names().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(" or "))).truncate()))
             .child(quiet(when)).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim())))
         .child(button(Kind::Plain, Some(&I_PLAY), "Run", format!("run-{}", x.name), move |s| { s.tab = ActiveTab::Home; s.send(&run); }))
 }
@@ -497,7 +497,7 @@ fn shortcut_steps(s: &CompanionState, x: &Shortcut) -> El {
     let about = if x.steps.is_empty() { "The AI does this one from start to end." }
         else if x.needs_ai() { "The AI does the marked part. The rest repeats by itself." }
         else { "No AI needed, so it is fast and uses none of your plan. If something on the screen has changed, the AI finds the new way and it is saved here." };
-    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone() };
+    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), how: Vec::new() };
     col().key(format!("steps-{}", x.name)).w_full().px(22.).py(18.).gap(10.).mb(22.).radius(20.).fill(bg_surface()).border(1., border_subtle())
         .child(row().w_full().items_center().child(quiet(if x.took_ms > 0 { format!("Took {} the last time", took(x.took_ms)) } else { "Its steps".to_owned() }).grow(1.))
             .child(delete(s, x.name.clone(), |s, name| {

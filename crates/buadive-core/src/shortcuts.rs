@@ -47,6 +47,9 @@ pub const WORKDAYS: u8 = 0b001_1111;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shortcut {
     pub name: String,
+    /// Other ways to say it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     /// The request in the user's own words, for the AI if it has to take over.
     pub goal: String,
     pub steps: Vec<Step>,
@@ -61,6 +64,11 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
+    /// Every way to say it.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.also.iter().map(String::as_str))
+    }
+
     pub fn needs_ai(&self) -> bool {
         self.steps.is_empty() || self.steps.iter().any(|s| s.ai)
     }
@@ -110,7 +118,7 @@ fn called(list: &[Shortcut], said: &str) -> Option<usize> {
     loop {
         let part = &all[..end];
         for given in [part, bare(part)] {
-            if let Some(found) = (!given.is_empty()).then(|| list.iter().position(|s| words(&s.name) == given)).flatten() {
+            if let Some(found) = (!given.is_empty()).then(|| list.iter().position(|s| s.names().any(|n| words(n) == given))).flatten() {
                 return Some(found);
             }
         }
@@ -121,8 +129,8 @@ fn called(list: &[Shortcut], said: &str) -> Option<usize> {
 
 fn could_be(list: &[Shortcut], said: &str) -> bool {
     let all = words(said);
-    let begins = |given: &[String]| !given.is_empty() && list.iter().any(|s| {
-        let name = words(&s.name);
+    let begins = |given: &[String]| !given.is_empty() && list.iter().flat_map(|s| s.names()).any(|name| {
+        let name = words(name);
         // The last word may still grow: "mor" is on its way to "morning".
         let (last, whole) = given.split_last().unwrap();
         given.len() <= name.len() && name[..whole.len()] == *whole && name[whole.len()].starts_with(last.as_str())
@@ -279,7 +287,7 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     let said = words(name);
     if said.is_empty() || name.trim().chars().count() < 3 { return Some("Give it a name of at least three letters."); }
     if said.len() > 8 { return Some("Use a shorter name, up to eight words."); }
-    if with(|l| l.iter().any(|s| words(&s.name) == said)) { return Some("You already have one with this name."); }
+    if with(|l| l.iter().any(|s| s.names().any(|n| words(n) == said))) { return Some("You already have one with this name."); }
     None
 }
 
@@ -292,6 +300,47 @@ pub fn add(new: Shortcut) -> std::io::Result<()> {
 
 pub fn remove(name: &str) -> std::io::Result<()> {
     change(|l| l.retain(|s| s.name != name))
+}
+
+/// "When I say go home, open YouTube and Gmail". For the same thing it is one more way to say it.
+/// The words said before for something else now mean this.
+pub fn command(say: &str, then: &str) -> Result<String, String> {
+    let said = words(say);
+    let name = say.trim().trim_matches(['"', '\u{201c}', '\u{201d}', '.', ',']).to_owned();
+    if said.is_empty() || name.chars().count() < 3 || said.len() > 8 { return Err("Use between one and eight words for it.".into()); }
+    let goal = then.trim().trim_end_matches('.').to_owned();
+    if let Some(why) = crate::mine::problem(&goal) { return Err(why.into()); }
+    change(|l| {
+        for s in l.iter_mut() { s.also.retain(|n| words(n) != said); }
+        l.retain(|s| words(&s.name) != said);
+        match l.iter_mut().find(|s| words(&s.goal) == words(&goal)) {
+            Some(same) => same.also.push(name.clone()),
+            None => l.push(Shortcut { name: name.clone(), also: Vec::new(), steps: saved_text(&goal).into_iter().collect(), goal, plan: None, last_day: String::new(), took_ms: 0 }),
+        }
+    }).map_err(|e| format!("It was not saved: {e}"))?;
+    Ok(name)
+}
+
+/// Takes one way to say it away, and the whole shortcut if it was the only one.
+pub fn unsay(say: &str) -> std::io::Result<()> {
+    let said = words(say);
+    change(|l| {
+        for s in l.iter_mut() { s.also.retain(|n| words(n) != said); }
+        l.retain(|s| words(&s.name) != said);
+    })
+}
+
+/// "Type Baraka Kileo" writes exactly that. "Write a poem" is work for the AI.
+fn saved_text(goal: &str) -> Option<Step> {
+    let (first, rest) = goal.split_once(char::is_whitespace)?;
+    let quoted = rest.trim().starts_with(['"', '\u{201c}']);
+    let next = words(rest).into_iter().next()?;
+    let exact = match first.to_lowercase().as_str() {
+        "type" => true,
+        "write" => quoted || !["a", "an", "the", "some", "me", "to", "my", "this", "about", "down", "it", "in"].contains(&next.as_str()),
+        _ => false,
+    };
+    exact.then(|| Step { tool: "type_text".into(), args: json!({"text": rest.trim().trim_matches(['"', '\u{201c}', '\u{201d}'])}), item: None, app: String::new(), ai: false })
 }
 
 /// The AI found the way after something had changed. From now on that way is repeated.
@@ -318,11 +367,27 @@ mod tests {
     use chrono::TimeZone;
 
     fn one(name: &str) -> Shortcut {
-        Shortcut { name: name.into(), goal: "g".into(), steps: vec![], plan: None, last_day: String::new(), took_ms: 0 }
+        Shortcut { name: name.into(), also: vec![], goal: "g".into(), steps: vec![], plan: None, last_day: String::new(), took_ms: 0 }
     }
 
     fn did(tool: &str, args: Value) -> [TraceEvent; 2] {
         [TraceEvent::new(1, TraceEventKind::ToolCall, "", "").with_tool(tool, args), TraceEvent::new(1, TraceEventKind::ToolResult, "", "")]
+    }
+
+    #[test]
+    fn a_command_has_several_ways_to_say_it() {
+        command("zeb home", "open YouTube and Gmail zeb").unwrap();
+        command("zeb start", "Open YouTube and Gmail zeb.").unwrap();
+        for said in ["zeb home", "Zeb start, please", "okay zeb home"] { assert_eq!(named(said).unwrap().goal, "open YouTube and Gmail zeb", "{said}"); }
+        for near in ["zeb home page", "go zeb", "zeb"] { assert!(named(near).is_none(), "{near}"); }
+        assert!(may_become("zeb sta"));
+        command("zeb start", "type Baraka Kileo").unwrap();
+        let text = named("zeb start").unwrap();
+        assert!(!text.needs_ai() && text.steps[0].args["text"] == "Baraka Kileo");
+        assert!(saved_text("write a poem about rain").is_none() && saved_text("write Baraka").is_some());
+        assert!(command("zeb secret", "type my password is hunter2").is_err());
+        unsay("zeb start").unwrap();
+        assert!(named("zeb start").is_none() && named("zeb home").is_some());
     }
 
     #[test]

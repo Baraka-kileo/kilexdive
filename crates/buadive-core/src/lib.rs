@@ -8,6 +8,7 @@ pub mod kept;
 pub mod languages;
 pub mod later;
 pub mod memory;
+pub mod mine;
 pub mod network;
 pub mod paths;
 pub mod process;

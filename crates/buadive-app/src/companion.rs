@@ -1,4 +1,5 @@
 mod accounts;
+mod memory;
 mod pages;
 mod parts;
 mod providers;
@@ -151,6 +152,8 @@ pub enum ActiveTab {
     Notes,
     Shortcuts,
     Learn,
+    /// What it knows about the user.
+    Memory,
     Settings,
     /// Every run with all its events.
     Timeline,
@@ -346,6 +349,7 @@ pub struct CompanionState {
     test_running: bool,
     /// What the pages remember.
     p: pages::Pages,
+    mem: memory::Page,
 }
 
 impl CompanionState {
@@ -441,6 +445,7 @@ impl CompanionState {
             test_results: Vec::new(),
             test_running: false,
             p: pages::Pages::new(buadive_core::activity::list(), buadive_core::shortcuts::list()),
+            mem: memory::Page::default(),
             cfg_snapshot: cfg,
             deps: Some(deps),
             app_handle: handle,
@@ -716,6 +721,7 @@ impl CompanionState {
             test_results: Vec::new(),
             test_running: false,
             p: pages::Pages::new(Vec::new(), Vec::new()),
+            mem: memory::Page::default(),
             cfg_snapshot: cfg,
         }
     }
@@ -1572,6 +1578,7 @@ impl CompanionState {
                         return;
                     }
                 }
+                if let Err(e) = buadive_core::mine::forget_jobs() { tracing::warn!("{e}"); }
                 self.runs.clear();
                 self.selected_run_id = None;
                 self.pending_clear_recent.clear();
@@ -1960,6 +1967,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
             ActiveTab::Notes => pages::saved(s, pages::notes_page(s, &k)),
             ActiveTab::Shortcuts => pages::saved(s, pages::shortcuts_page(s, &k)),
             ActiveTab::Learn => pages::saved(s, pages::learn(s)),
+            ActiveTab::Memory => pages::saved(s, memory::page(s, &k)),
             ActiveTab::Settings => settings::page(s, &k),
             ActiveTab::Tests => settings::tests::build_tests_pane(s, &k),
         })),
@@ -1972,6 +1980,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         .child(inner.grow(1.0).shrink().min_h(0.0))
         .children(toast)
         .children(chat::pickers(s, &k))
+        .children(memory::dialog(s, &k))
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -2229,6 +2238,7 @@ fn sidebar_model_name(s: &CompanionState, model_id: &str) -> String {
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if !s.recording_hotkey {
+        if ev.key == Key::Escape && s.mem.bring > 0 { s.mem.bring = 0; return true; }
         if ev.key == Key::Escape && chat::picker_shows(s) { s.p.picker = None; return true; }
         if s.setup_page.is_some() || ev.mods.alt || ev.mods.shift { return false; }
         return match ev.key {
@@ -2491,6 +2501,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut beat = 0u32;
                 let mut voice_state = None;
                 let mut notes_seen = None;
+                let mut memory_seen = None;
                 #[cfg(target_os = "linux")]
                 let mut last_meter = (0u8, String::new(), false, false);
                 let notch_visibility = || {
@@ -2526,6 +2537,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
                     if open_req { pulse_handle.open(); }
                     if OPEN_NOTES.swap(false, Ordering::SeqCst) { pulse_handle.update(|s, _| s.tab = ActiveTab::Notes); }
+                    if let Some(rule) = buadive_core::mine::take_edit() { pulse_handle.update(move |s, _| s.open_memory(&rule)); }
+                    let memory = buadive_core::mine::version();
+                    if memory_seen.replace(memory) != Some(memory) {
+                        pulse_handle.update(|s, _| { s.refresh_memory(); s.p.shortcuts = buadive_core::shortcuts::list(); });
+                    }
                     let notes = buadive_core::kept::version();
                     if notes_seen.replace(notes) != Some(notes) {
                         pulse_handle.update(|s, _| s.p.notes = buadive_core::kept::list());
@@ -2597,6 +2613,7 @@ impl CompanionState {
         let report = vec![step("open_app", serde_json::json!({"app": "Excel"}), None, false), step("done", serde_json::json!({}), None, true), step("click", serde_json::json!({}), Some("Send"), false)];
         let task = |n: i64, hours: i64, goal: &str, ok: bool, ms: u64, answer: &str, steps: &[Step]| Task {
             id: format!("example-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), goal: goal.into(), ok: Some(ok), ms, answer: answer.into(), steps: steps.to_vec(),
+            rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, how: Vec::new(),
         };
         self.p.tasks = vec![
             task(1, 0, "Open my morning pages", true, 6200, "Your mail and your calendar are open.", &morning),
@@ -2605,9 +2622,9 @@ impl CompanionState {
             task(4, 75, "Tell me what is in my Downloads folder", true, 11_000, "55 files. Most are pictures.", &morning[..1]),
         ];
         self.p.shortcuts = vec![
-            Shortcut { name: "Morning pages".into(), goal: "Open my morning pages".into(), steps: morning.clone(), plan: None, last_day: String::new(), took_ms: 6200 },
-            Shortcut { name: "Weekly report".into(), goal: "Send the weekly report to Sam".into(), steps: report.clone(), plan: Some(Plan { hour: 16, minute: 0, days: 1 << 4 }), last_day: String::new(), took_ms: 21_000 },
-            Shortcut { name: "Start work".into(), goal: "Open my work apps".into(), steps: morning, plan: Some(Plan { hour: 9, minute: 0, days: WORKDAYS }), last_day: String::new(), took_ms: 4100 },
+            Shortcut { name: "Morning pages".into(), also: Vec::new(), goal: "Open my morning pages".into(), steps: morning.clone(), plan: None, last_day: String::new(), took_ms: 6200 },
+            Shortcut { name: "Weekly report".into(), also: Vec::new(), goal: "Send the weekly report to Sam".into(), steps: report.clone(), plan: Some(Plan { hour: 16, minute: 0, days: 1 << 4 }), last_day: String::new(), took_ms: 21_000 },
+            Shortcut { name: "Start work".into(), also: Vec::new(), goal: "Open my work apps".into(), steps: morning, plan: Some(Plan { hour: 9, minute: 0, days: WORKDAYS }), last_day: String::new(), took_ms: 4100 },
         ];
         self.voice_ui.listening = false;
         let screen = screen.strip_suffix("-light").map_or(screen, |name| { self.cfg_snapshot.theme = "light".into(); name });
@@ -2629,6 +2646,14 @@ impl CompanionState {
             "shortcuts" => { self.tab = ActiveTab::Shortcuts; self.p.shortcut_open = Some("Weekly report".into()); }
             "new-shortcut" => { self.begin_shortcut(Some("example-1".into())); self.p.when = 3; }
             "learn" => self.tab = ActiveTab::Learn,
+            "memory" => memory::example(self),
+            "memory-rule" => { memory::example(self); let rule = self.mem.mine.rules[0].clone(); self.edit_rule(Some(&rule)); self.mem.places = true; }
+            "memory-bring" => { memory::example(self); self.mem.bring = 1; }
+            "memory-keep" => {
+                memory::example(self);
+                self.mem.found = buadive_core::mine::suggested("RULE: When I write an email, keep it short\nABOUT: My name is Sam\nABOUT: I like cooking videos").into_iter().map(|one| (one, true)).collect();
+                self.mem.bring = 2;
+            }
             "listening" => { self.voice_ui.listening = true; self.voice_ui.rms_level = 0.05; self.voice_ui.partial_transcript = "find the best price for".into(); }
             "running" | "running-picture" | "running-line" | "finished" => {
                 self.cfg_snapshot.chat_style = match screen { "running-picture" => 1, "running-line" => 2, _ => 0 };
@@ -3418,6 +3443,13 @@ mod tests {
     }
 
     /// A page of Settings, high enough that nothing has to be scrolled to.
+    /// The window with this state, large enough for a whole page.
+    pub(super) fn shown(state: CompanionState) -> rune::Runtime<CompanionState> {
+        let mut rt = preview_runtime(state, (1140., 1800.), 1.);
+        rt.frame(0.);
+        rt
+    }
+
     fn settings_at(page: usize, change: impl FnOnce(&mut CompanionState)) -> rune::Runtime<CompanionState> {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Settings;
@@ -3672,7 +3704,7 @@ mod tests {
                 rt.update(|s, _| s.settings_page = page);
                 rt.frame(0.1);
             }
-            for tab in [ActiveTab::Home, ActiveTab::Activity, ActiveTab::Timeline, ActiveTab::Notes, ActiveTab::Shortcuts, ActiveTab::Learn, ActiveTab::Tests] {
+            for tab in [ActiveTab::Home, ActiveTab::Activity, ActiveTab::Timeline, ActiveTab::Notes, ActiveTab::Shortcuts, ActiveTab::Learn, ActiveTab::Memory, ActiveTab::Tests] {
                 rt.update(|s, _| s.tab = tab);
                 rt.frame(0.1);
             }

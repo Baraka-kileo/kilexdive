@@ -91,6 +91,10 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [43. Permission and name](tasks/43-permission-and-name.md) (S)
 - [ ] [44. The whole experience in one go](tasks/44-the-whole-experience-in-one-go.md) (M, after 11, 15, 21, 25, 28, 32, 33)
 - [ ] [64. Everything from version 6, joined](tasks/64-join-version-6.md) (L)
+- [ ] [65. Memory: rules, About me, the Memory page](tasks/65-memory-rules-and-about-me.md) (L, after 64)
+- [ ] [66. Memory: my commands, and learning from corrections](tasks/66-memory-commands-and-corrections.md) (M, after 65)
+- [ ] [67. Memory: bring my memory](tasks/67-bring-my-memory.md) (S, after 66)
+- [ ] [68. Memory: how I do jobs](tasks/68-memory-recipes.md) (L, after 67)
 
 ## Behind the plan
 - [Working preview of the look](reference/feel-preview.html): download and open in a browser

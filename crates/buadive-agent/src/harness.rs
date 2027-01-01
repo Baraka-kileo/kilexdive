@@ -880,6 +880,7 @@ impl AgentHarness {
         let mut new_job = continuation.is_none() && !continues;
         if new_job { crate::opening::new_job(); }
         crate::opening::heard(&input.text, false);
+        crate::remember::heard(&input.text);
         let mut task_record = match resume.filter(|_| !stopped || continues).and_then(|p| p.task_record.clone()) {
             Some(mut prev_rec) if resume.is_some_and(|p| p.run_id == run_id) => {
                 if !stopped && prev_rec.try_fill_pending_draft(&input) {
@@ -1109,6 +1110,7 @@ impl AgentHarness {
         });
         let mut needs_session = !same_acp_context;
         let mut told_guides = Vec::new();
+        let (mut told_rules, mut told_correction) = (Vec::new(), false);
         let mut told_ideas = crate::ideas::Told::default();
         let mut used_provider = same_acp_context;
         let mut provider_turns_in_session = if same_acp_context {
@@ -1669,7 +1671,10 @@ impl AgentHarness {
             input.is_final |= self.hub.has_ended(&input);
             if input.is_final && pinned_hwnd.is_none() && compared != input.text {
                 half_done = false;
-                let saved = buadive_core::shortcuts::named(&input.text);
+                let saved = buadive_core::shortcuts::named(&input.text).map(|mut saved| {
+                    if saved.steps.is_empty() { saved.steps = crate::remember::steps_here(&saved.goal, &self.executor.apps); }
+                    saved
+                });
                 if let Some(saved) = &saved {
                     // From here on the job is the request that was saved.
                     let mut asked = SteerEvent::text_final(saved.goal.clone(), saved.goal.split_whitespace().count());
@@ -3536,6 +3541,23 @@ impl AgentHarness {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
             }
+            crate::remember::heard(&input.text);
+            let mine = buadive_core::mine::now();
+            if round == 1 || needs_session {
+                told_rules.clear();
+                // Always first, so that it is the same for every job and the AI's cache knows it.
+                turn_prompt.insert_str(0, &mine.about_block());
+            }
+            let rules = mine.rules_for(&input.text, &crate::remember::front(last_snap.as_ref()), &mut told_rules);
+            turn_prompt.push_str(&rules.prompt);
+            for rule in &rules.used {
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision, buadive_core::activity::USED_RULE, rule.words()));
+            }
+            if round == 1 { turn_prompt.push_str(&mine.recipe_block(&input.text)); }
+            if mine.on && !told_correction && (input.text.contains(CORRECTION_MARK) || is_explicit_correction(&input.text) && !agenda::is_bare_hold(&input.text)) {
+                told_correction = true;
+                turn_prompt.push_str(crate::remember::CORRECTED);
+            }
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
             } else {
@@ -3644,7 +3666,7 @@ impl AgentHarness {
                     turn_prompt.push_str(&format!("[YOUR NOTES FOR THIS TASK (scratchpad.md)]:\n{notes}\n"));
                 }
             }
-            if round == 1 && pinned_hwnd.is_none() {
+            if round == 1 && pinned_hwnd.is_none() && mine.on {
                 let related = self.executor.memory.recall_for(&input.text, &turn_prompt, 3);
                 turn_prompt.push_str(&related);
             }
@@ -7563,6 +7585,10 @@ impl AgentHarness {
         // local task shorter than a UI frame cannot leave the UI showing Running.
         self.traces.push_event(&run_id, TraceEvent::new(offset + steps_taken,
             TraceEventKind::StatusUpdate, "Ready", "").with_duration(total_ms));
+        // Kept here too, so that it learns when the window was never opened.
+        if let Some(run) = self.traces.get_run(&run_id) { buadive_core::activity::keep(&run); }
+        // "Always do this?" comes when the job no longer needs the user.
+        for ask in buadive_core::mine::take_asks() { self.hub.send_later(buadive_core::Later::Mine(ask)); }
 
         if provider_blocked {
             used_provider = false;
@@ -10790,7 +10816,7 @@ mod tests {
         apply_cumulative_voice_update(&mut input, &mut prefix, &part);
         let end = SteerEvent::voice_final("Actually, make it red", 4).in_session(1).in_utterance(2);
         apply_cumulative_voice_update(&mut input, &mut prefix, &end);
-        assert_eq!(input.text, "Draw a house. Actually, make it red");
+        assert_eq!(input.text, "Draw a house. Correction (newer words win): Actually, make it red");
     }
 
     #[test]

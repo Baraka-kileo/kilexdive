@@ -85,7 +85,7 @@ pub(super) fn menu(s: &CompanionState) -> El {
     let brand = if slim { row().w_full().h(44.).center().child(toggle) } else {
         row().w_full().h(44.).pl(9.).gap(9.).items_center().child(row().grow(1.).h_full().gap(9.).items_center().window_drag().child(face(25., mood(s))).child(say(NAME, 16., 640., text_primary()))).child(toggle)
     };
-    let saved = matches!(s.tab, ActiveTab::Notes | ActiveTab::Shortcuts | ActiveTab::Learn);
+    let saved = matches!(s.tab, ActiveTab::Notes | ActiveTab::Shortcuts | ActiveTab::Learn | ActiveTab::Memory);
     let top = col().w_full().gap(1.)
         .child(item("New task", &I_PEN, "Ctrl N", s.tab == ActiveTab::Home && !s.live_status.running && !s.p.watching, |s| s.new_task()))
         .child(item("Search", &I_SEARCH, "Ctrl K", s.tab == ActiveTab::Activity && s.p.task_open.is_none(), |s| s.search_tasks()))
@@ -217,7 +217,7 @@ fn short_line(key: String, ic: &'static Icon, words: &str) -> El {
 
 pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     if s.live_status.running || s.p.watching {
-        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new() };
+        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), how: Vec::new() };
         return talk(s, k, s.p.now.as_ref().unwrap_or(&empty), true);
     }
     let at = s.p.ideas.min(IDEAS.len() - 1);
@@ -419,6 +419,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
             ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) { text_muted() } else { bad() }), "work-fold")),
         };
         inside = inside.child(row().w_full().children(head));
+        for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
         if s.p.unfolded && !t.steps.is_empty() { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
         if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(12.).child(answer_of(&t.answer))); }
         if t.ok.is_some() { inside = inside.child(actions(s, t, live)); }

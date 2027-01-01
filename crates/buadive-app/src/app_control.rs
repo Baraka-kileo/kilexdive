@@ -16,6 +16,7 @@ pub fn spawn(
 ) {
     let mut later = hub.subscribe_later();
     let jobs = hub.clone();
+    let window = Arc::clone(&open_window);
     rt.spawn(async move {
         loop {
             let request = match later.recv().await {
@@ -24,6 +25,12 @@ pub fn spawn(
                 Err(RecvError::Closed) => break,
             };
             let (words, job) = match request {
+                buadive_core::Later::Heard => continue,
+                buadive_core::Later::Mine(ask) => {
+                    // It waits for a button, and other requests do not wait for that.
+                    tokio::spawn(crate::memory_talk::take(ask, Arc::clone(&window)));
+                    continue;
+                }
                 buadive_core::Later::Kept(ask) => (buadive_cursor::slips::carry_out(ask), None),
                 other => buadive_core::later::carry_out(other),
             };

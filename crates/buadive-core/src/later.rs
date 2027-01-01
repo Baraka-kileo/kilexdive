@@ -12,6 +12,10 @@ pub enum Later {
     Clear,
     /// About the notes the user keeps, which have a place of their own.
     Kept(crate::kept::Ask),
+    /// About what is remembered for every job.
+    Mine(crate::mine::Ask),
+    /// "Undo", "yes" or "no" for the memory. It was taken in already.
+    Heard,
 }
 
 const LEADS: &[&str] = &["hey", "ok", "okay", "oh", "so", "and", "also", "please", "wait", "uh", "um", "yes", "by the way"];
@@ -60,6 +64,7 @@ fn starts(words: &[Said], phrase: &str) -> bool {
 
 /// What a finished sentence asks for, or `None` if it is not about the list.
 pub fn parse(raw: &str) -> Option<Later> {
+    if crate::mine::hear(raw) { return Some(Later::Heard); }
     if let Some(ask) = crate::kept::parse(raw) { return Some(Later::Kept(ask)); }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
@@ -68,7 +73,9 @@ pub fn parse(raw: &str) -> Option<Later> {
     if SHOW.contains(&whole) { return Some(Later::Show); }
     if NEXT.contains(&whole) { return Some(Later::Next); }
     if CLEAR.contains(&whole) { return Some(Later::Clear); }
-    let opener = OPENERS.iter().filter(|o| starts(said, o)).max_by_key(|o| o.len())?;
+    let opener = OPENERS.iter().filter(|o| starts(said, o)).max_by_key(|o| o.len());
+    if let Some(ask) = crate::mine::parse(raw).filter(|ask| opener.is_none() || *ask == crate::mine::Ask::Job) { return Some(Later::Mine(ask)); }
+    let opener = opener?;
     let rest = said.get(opener.split(' ').count()..)?;
     // "Remember this" alone does not say what.
     let from = rest.first()?.1;
@@ -77,7 +84,7 @@ pub fn parse(raw: &str) -> Option<Later> {
 
 /// Whether unfinished speech could still become one of these. Until that is settled it starts nothing.
 pub fn may_become(raw: &str) -> bool {
-    if crate::kept::may_become(raw) { return true; }
+    if crate::kept::may_become(raw) || crate::mine::may_become(raw) { return true; }
     let all = words(raw);
     let said = &all[after_leads(&all)..];
     if said.is_empty() {
@@ -145,7 +152,7 @@ pub fn carry_out(what: Later) -> (String, Option<String>) {
     let path = file();
     match what {
         // These are carried out where they are shown.
-        Later::Kept(_) => (String::new(), None),
+        Later::Kept(_) | Later::Mine(_) | Later::Heard => (String::new(), None),
         Later::Add(item) => match add_to(&path, &item) {
             Ok(()) => (format!("Noted for later: {item}"), None),
             Err(e) => (format!("I could not note that: {e}"), None),
