@@ -13,7 +13,6 @@ macro_rules! line_icon {
         };
     };
 }
-line_icon!(I_HOME, "home", r#"<path d="M3.5 10.5 12 3.5l8.5 7V20a.8.8 0 0 1-.8.8H14.5v-6.3h-5v6.3H4.3a.8.8 0 0 1-.8-.8z"/>"#);
 line_icon!(I_CLOCK, "clock", r#"<circle cx="12" cy="12" r="8.7"/><path d="M12 7.2V12l3.2 2"/>"#);
 line_icon!(I_BOLT, "bolt", r#"<path d="M13 2.8 4.5 13.7H11l-1 7.5 8.5-10.9H12z"/>"#);
 line_icon!(I_NOTE, "note", r#"<path d="M5.500 4h13A1.500 1.500 0 0 1 20 5.500V14l-6 6H5.500A1.500 1.500 0 0 1 4 18.500v-13A1.500 1.500 0 0 1 5.500 4zM20 14h-4.500a1.500 1.500 0 0 0-1.500 1.500V20M8 9h8M8 13h3.500"/>"#);

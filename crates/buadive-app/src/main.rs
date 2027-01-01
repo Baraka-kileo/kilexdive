@@ -500,6 +500,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         let speaker = speaker.clone();
         executor = executor.with_action_speech(move |action| speaker.announce(action));
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let speaker = tts::Speaker::start(&rt, voice.clone());
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    let confirm_speaker = speaker.clone();
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
@@ -509,9 +513,17 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             if !ask.always && !confirm_cfg.read().confirm_dialog_enabled {
                 return buadive_agent::Consent::Yes;
             }
+            // Questions and answers have the same voice, the one chosen in Settings.
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            let own_voice = tts::reads(&confirm_cfg.read());
+            #[cfg(not(any(target_os = "macos", all(windows, target_arch = "x86_64"))))]
+            let own_voice = false;
             if confirm_cfg.read().voice.speak_answers {
                 // Only the question itself. The words of the message are for the eyes.
-                buadive_voice::speak(&ask.question.lines().next().unwrap_or_default().replace("**", ""));
+                let question = ask.question.lines().next().unwrap_or_default().replace("**", "");
+                #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+                if own_voice { confirm_speaker.read(&question); }
+                if !own_voice { buadive_voice::speak(&question); }
             }
             let answer = confirm::request_human_confirmation_live(
                 ask,
@@ -519,6 +531,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Some(confirm_hub.clone()),
             );
             buadive_voice::stop_speaking();
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            if own_voice { confirm_speaker.stop(); }
             match answer {
                 confirm::ConfirmOutcome::Approved => buadive_agent::Consent::Yes,
                 confirm::ConfirmOutcome::BypassAll => {
@@ -640,8 +654,6 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let new_session_bg = Arc::clone(&new_session_signal);
     let reconfigured_signal = Arc::new(AtomicBool::new(false));
     let reconfigured_bg = Arc::clone(&reconfigured_signal);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    let speaker = tts::Speaker::start(&rt, voice.clone());
     rt.spawn(async move {
         let mut active_session = runner.load_session();
         let mut offered = buadive_core::later::list();
