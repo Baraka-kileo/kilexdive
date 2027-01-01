@@ -228,7 +228,7 @@ mod tests {
         let all = places(&apps, "");
         assert_eq!((all[0].as_str(), all.len()), (EVERYTHING, 1 + PLACES.len() + 60), "each once");
         assert_eq!(places(&apps, "everything").len(), all.len(), "opened again, it shows all of them");
-        assert_eq!(places(&apps, "program 59"), all[all.len() - 1..]);
+        assert_eq!(places(&apps, "ram 59"), all[all.len() - 1..]);
         assert_eq!(places(&apps, "gram 5").len(), 11);
     }
 

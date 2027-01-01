@@ -94,7 +94,11 @@ impl Speaker {
                     }
                 }
                 #[cfg(windows)]
-                play_piper(&dir, &spoken, guard).await;
+                {
+                    buadive_voice::other_voice_begins(&spoken);
+                    play_piper(&dir, &spoken, guard).await;
+                    buadive_voice::other_voice_ends();
+                }
                 guard.finish_utterance();
                 crate::notch::wake();
             }

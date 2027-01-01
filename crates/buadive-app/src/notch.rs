@@ -6,7 +6,7 @@ use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, advance};
 use parking_lot::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
@@ -127,6 +127,10 @@ enum NotchHit {
     None,
     Stop,
     HideOutput,
+    /// Keeps the answer in the bar as a note.
+    Keep,
+    /// Keeps it, and leaves the note on the screen.
+    Pin,
     Body,
     Mic,
 }
@@ -192,8 +196,31 @@ fn state_slot() -> &'static Arc<parking_lot::Mutex<Option<NotchWindowState>>> {
     NOTCH_STATE.get_or_init(|| Arc::new(parking_lot::Mutex::new(None)))
 }
 
+/// Where answers appear: 0 beside the work, 1 only in the bar, 2 as messages.
+static PLACE: AtomicU8 = AtomicU8::new(0);
+
+/// Shows words of the app itself in the one place that was chosen for answers.
+pub fn tell(words: &str) {
+    if !tell_elsewhere(words) { buadive_cursor::show_answer(words, buadive_cursor::Near::Mouse); }
+}
+
+/// The same, unless answers appear beside the work.
+pub fn tell_elsewhere(words: &str) -> bool {
+    match PLACE.load(Ordering::Relaxed) {
+        2 => buadive_cursor::bubbles::show(words),
+        // During a job the bar says what is being done.
+        1 => {
+            if !state_slot().lock().as_ref().is_some_and(|st| st.shared.harness.tell(words)) { return false; }
+            wake();
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Takes over the colour, text size and voice speed from the settings.
 pub fn apply_look(cfg: &AppConfig) {
+    PLACE.store(if cfg.reply_bubbles { 2 } else { u8::from(!cfg.shows_answers_on_screen()) }, Ordering::Relaxed);
     ELSEWHERE.store(reads_elsewhere(cfg), Ordering::Relaxed);
     buadive_cursor::style::set_look(&cfg.accent, cfg.large_answers);
     buadive_cursor::style::set_pointer_look(cfg.pointer_size, cfg.pointer_shape, cfg.click_effect);
@@ -569,6 +596,18 @@ fn handle_notch_click(hwnd: Window, x: i32, y: i32) {
                 st.dismissed_output_at = live.output_updated_at;
                 st.clear_hover();
                 st.last_tick = Instant::now();
+                ensure_timer(hwnd, st, true);
+                drop(guard);
+                render_and_present(hwnd);
+            }
+            hit @ (NotchHit::Keep | NotchHit::Pin) => {
+                let live = st.shared.harness.status();
+                st.clear_hover();
+                st.last_tick = Instant::now();
+                match buadive_cursor::slips::keep_from_bar(live.output_text.trim(), hit == NotchHit::Pin) {
+                    Ok(()) => st.dismissed_output_at = live.output_updated_at,
+                    Err(why) => tracing::warn!("{why}"),
+                }
                 ensure_timer(hwnd, st, true);
                 drop(guard);
                 render_and_present(hwnd);

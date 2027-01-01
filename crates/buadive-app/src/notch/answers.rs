@@ -204,6 +204,8 @@ pub(super) fn update(st: &mut NotchWindowState) {
         (cfg.shows_answers_on_screen() && !cfg.reply_bubbles, cfg.reply_bubbles)
     };
     let now = &mut st.answers;
+    // Another place was chosen, so nothing stays at the old one.
+    if !on && (now.card.take().is_some() | (std::mem::take(&mut now.drafted) > 0)) { buadive_cursor::clear_caption(); }
     let draft = live.draft_text.trim();
     if on && !draft.is_empty() {
         if draft.len() == now.seen {

@@ -824,13 +824,9 @@ fn run_continuous_listening(
     #[cfg(target_os = "linux")] user_activated: &mut bool,
     #[cfg(target_os = "macos")] output_changed: impl Fn() -> bool,
 ) -> Result<ListenExit> {
-    // On macOS the voice-processed mic can hear a new command during a reply.
-    // Standby still handles only its existing local controls.
-    let suppress_playback = |standby| {
-        (standby || !cfg!(target_os = "macos")) && speech_guard.suppress_commands()
-    };
+    let suppress_playback = |standby| deaf_to_user(standby, speech_guard);
     let is_playback_echo = |heard: &str, is_stop| {
-        !cfg!(target_os = "macos") && speech_guard.is_likely_self_echo(heard, is_stop)
+        !HEARS_OVER_VOICE && speech_guard.is_likely_self_echo(heard, is_stop)
     };
     #[cfg(windows)]
     echo_gate.resume();
@@ -1109,6 +1105,8 @@ fn run_continuous_listening(
                     }
                 } else if !heard.is_empty() && heard != last_partial {
                     crate::speak::stop_speaking();
+                    #[cfg(windows)]
+                    speech_guard.cancel_on_barge_in();
                     #[cfg(target_os = "linux")]
                     let previous = std::mem::take(&mut last_partial);
                     last_partial = heard.to_string();
@@ -1372,6 +1370,8 @@ fn run_continuous_listening(
                 if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) {
                     buadive_core::heard::heard(Heard::Words(&chosen_raw));
                     crate::speak::stop_speaking();
+                    #[cfg(windows)]
+                    speech_guard.cancel_on_barge_in();
                 } else {
                     crate::speak::release();
                 }
@@ -1837,6 +1837,25 @@ enum MonitorAction {
     Silence,
     Hide,
     Wake(String),
+}
+
+/// The voice of the app is told apart from the user's: by the cleaned microphone of macOS, and on Windows
+/// by what the speakers play and the words that are being read.
+const HEARS_OVER_VOICE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Whether only "quiet" and "hide" count now, because the app is talking. With the microphone on, the user
+/// can talk over it at any time.
+fn deaf_to_user(standby: bool, speech_guard: &SpeechFeedbackGuard) -> bool {
+    (standby || !HEARS_OVER_VOICE) && speech_guard.suppress_commands()
+}
+
+#[test]
+fn the_user_can_talk_over_the_voice_while_the_microphone_is_on() {
+    let guard = SpeechFeedbackGuard::new(buadive_core::VoiceFeedbackMode::Conversational);
+    assert!(!deaf_to_user(false, &guard) && !deaf_to_user(true, &guard));
+    guard.begin_utterance("Here are five national parks.", 2000);
+    assert_eq!(deaf_to_user(false, &guard), !HEARS_OVER_VOICE);
+    assert!(deaf_to_user(true, &guard), "with the microphone off nothing but \"quiet\" counts");
 }
 
 fn local_control(text: &str) -> Option<MonitorAction> {

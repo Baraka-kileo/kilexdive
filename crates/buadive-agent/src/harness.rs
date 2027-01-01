@@ -599,6 +599,15 @@ impl AgentHarness {
         self.live_status.write().cancel_paused_task(id)
     }
 
+    /// Words of the app itself, such as "Kept", where answers in the bar are. They are not read aloud.
+    pub fn tell(&self, words: &str) -> bool {
+        let mut st = self.live_status.write();
+        if st.running { return false; }
+        st.publish_reply(words);
+        (st.output_quiet, st.succeeded) = (true, true);
+        true
+    }
+
     pub fn set_status_text(&self, text: impl Into<String>) {
         self.live_status.write().status_text = text.into();
     }
@@ -925,7 +934,7 @@ impl AgentHarness {
         };
         // Notes about the last job would only be in the way of another one.
         if new_job {
-            buadive_cursor::clear_marks();
+            buadive_cursor::marks_are_old();
         }
         // "Continue" means the last job, so that request becomes the goal again.
         let resumed_goal = resume
@@ -1456,7 +1465,7 @@ impl AgentHarness {
                         log("Dropped a request without anything to do", &input.text);
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_marks();
+                        buadive_cursor::marks_are_old();
                     }
                     Change::Interrupt(next) => {
                         // D4.2: Never stash a destructive, completed, closed-app, or stale task onto the paused stack!
@@ -1500,7 +1509,7 @@ impl AgentHarness {
                         task_created_at = Instant::now();
                         input = next;
                         task_record.start_job(&input);
-                        buadive_cursor::clear_marks();
+                        buadive_cursor::marks_are_old();
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
@@ -1544,7 +1553,7 @@ impl AgentHarness {
                             task_record.remember_words(&input);
                         } else {
                             task_record.start_job(&input);
-                            buadive_cursor::clear_marks();
+                            buadive_cursor::marks_are_old();
                         }
                     }
                 }
@@ -8081,7 +8090,7 @@ impl AgentHarness {
                 }
                 if agenda::is_discard(&ev.text) {
                     task.start_job(ev);
-                    buadive_cursor::clear_marks();
+                    buadive_cursor::marks_are_old();
                 } else {
                     task.remember_words(ev);
                 }

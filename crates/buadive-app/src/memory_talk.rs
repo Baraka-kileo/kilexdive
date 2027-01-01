@@ -1,6 +1,6 @@
 //! Shows what was saved in the memory, with "Undo" and "Change", and asks "Always do this?" after a job.
 use buadive_core::mine::{self, Ask, Change};
-use buadive_cursor::{bubble_answer, bubble_area, bubble_open, show_answer, show_bubble, Bubble, Near};
+use buadive_cursor::{bubble_answer, bubble_area, bubble_open, show_bubble, Bubble, Near};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ async fn saved(change: Change, open_window: &AtomicBool) {
     match press(format!("Saved: {}", change.words()), ["Undo", "Change"], SEEN, 1).await.as_deref() {
         Some("Undo") => {
             let words = mine::undo(&change).err().unwrap_or_else(|| "It is not saved any more.".into());
-            show_answer(&words, Near::Mouse);
+            crate::notch::tell(&words);
         }
         Some("Change") => {
             mine::edit(match &change { Change::Rule { new, .. } => &new.id, Change::Command(_) => mine::COMMANDS, _ => "" });
@@ -63,14 +63,14 @@ pub async fn take(ask: Ask, open_window: Arc<AtomicBool>) {
             while bubble_area().is_some() && began.elapsed() < QUESTION { tokio::time::sleep(Duration::from_millis(300)).await; }
             if bubble_area().is_some() { return; }
             match press(format!("Always do this? {}", ask.words()), ["Always", "Only now"], QUESTION, 2).await.as_deref() {
-                Some("Always") => if let Err(why) = save(*ask) { show_answer(&why, Near::Mouse) },
+                Some("Always") => if let Err(why) = save(*ask) { crate::notch::tell(&why) },
                 Some("Only now") => mine::declined(&ask),
                 _ => {}
             }
         }
         ask => match save(ask) {
             Ok(change) => saved(change, &open_window).await,
-            Err(why) => show_answer(&why, Near::Mouse),
+            Err(why) => crate::notch::tell(&why),
         },
     }
 }

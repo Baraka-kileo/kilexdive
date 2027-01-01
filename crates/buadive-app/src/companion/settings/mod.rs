@@ -282,7 +282,7 @@ fn look(s: &CompanionState, k: &Kit) -> El {
                 s.commit_config(true);
             })),
             beside("See an example", "A pretend answer appears on your screen.", button(Kind::Plain, Some(&I_PLAY), "Show it", "look-example", |_| {
-                buadive_cursor::show_caption(LOOK_SAMPLE, buadive_cursor::reading_time(LOOK_SAMPLE));
+                if !crate::notch::tell_elsewhere(LOOK_SAMPLE) { buadive_cursor::show_caption(LOOK_SAMPLE, buadive_cursor::reading_time(LOOK_SAMPLE)); }
             })),
         ]),
         group([
@@ -329,7 +329,7 @@ fn language_of(model: SpeechModel) -> &'static str {
         SpeechModel::Cohere2Q6 => "14 languages, fewer mistakes",
         SpeechModel::Cohere2Q8 => "14 languages, fewest mistakes",
         SpeechModel::Moonshine => "English, older",
-        SpeechModel::TinyAsrEnglish => "English, small",
+        SpeechModel::TinyAsrEnglish => "English, small, more mistakes",
         SpeechModel::WhisperBengali => "Bengali",
         SpeechModel::IndicFlexBengali => "Bengali, second choice",
         SpeechModel::TinyAsrBengali => "Bengali, small",
@@ -356,6 +356,8 @@ pub(super) fn languages(s: &CompanionState) -> El {
     let better = SpeechModel::cohere_for_memory(buadive_core::hardware::installed_memory_gib().unwrap_or(0));
     col().w_full().gap(8.).child(names).children((s.speech_model == SpeechModel::Cohere2Nano && better != SpeechModel::Cohere2Nano)
         .then(|| quiet(format!("Your computer is strong enough for \u{201c}{}\u{201d}.", language_of(better))).wrap()))
+        .children(matches!(s.speech_model, SpeechModel::TinyAsrEnglish | SpeechModel::TinyAsrBengali | SpeechModel::TinyAsrTurkish)
+            .then(|| quiet("This is the smallest one. It hears names and long sentences wrong more often. A bigger one understands you better.").wrap()))
 }
 
 /// Something that is being downloaded.
@@ -460,7 +462,7 @@ fn voice(s: &CompanionState, k: &Kit) -> El {
         match &s.speech_pack {
             SpeechPack::Ready => {}
             SpeechPack::Installing(percent) => speaking.push(coming("Small and quick voice", *percent)),
-            SpeechPack::Missing => speaking.push(beside("Small and quick voice", "One English voice. It can hear you say \u{201c}quiet\u{201d} while it speaks.", button(Kind::Plain, None, "Download, 86 MB", "install-piper", |s| s.install_speech_pack()))),
+            SpeechPack::Missing => speaking.push(beside("Small and quick voice", "One English voice. You can talk over it.", button(Kind::Plain, None, "Download, 86 MB", "install-piper", |s| s.install_speech_pack()))),
             SpeechPack::Failed(why) => speaking.push(beside("Small and quick voice", why, button(Kind::Plain, None, "Try again", "install-piper", |s| s.install_speech_pack()))),
         }
         speaking.push(beside("Speed", "Let go to hear it.", row().items_center().gap(12.).child(say(format!("{:.2}×", v.speaking_rate), 13.5, 560., text_primary()))

@@ -136,6 +136,7 @@ pub fn show_notes(mut notes: Vec<Note>, append: bool) -> Result<usize> {
         return Err(anyhow!("A note needs a visible item and a few words"));
     }
     let count = notes.len();
+    crate::annotate::drawing();
     send(Command::Show(notes, append))?;
     Ok(count)
 }
@@ -148,6 +149,7 @@ pub fn show_guide(mut notes: Vec<Note>, look: Guiding) -> Result<UnboundedReceiv
         return Err(anyhow!("There is nothing to mark"));
     }
     let (tell, touches) = unbounded_channel();
+    crate::annotate::drawing();
     send(Command::Guide(notes, Guide { tell, look }))?;
     Ok(touches)
 }

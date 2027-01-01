@@ -391,6 +391,11 @@ impl ToolExecutor {
         frame_follows_keys: bool,
         snapshot_is_current: bool,
     ) -> Result<ExecutedAction> {
+        // Looking, remembering and waiting change nothing, so older marks can still be read.
+        if !matches!(tool, "wait" | "watch_dom" | "inspect" | "read_page" | "list_windows" | "list_apps" | "list_files" | "memory_search"
+            | "memory_read" | "memory_save" | "screenshot" | "research" | "done" | "note" | "draw" | "annotate_screen" | "highlight" | "show_numbers") {
+            buadive_cursor::leave_old_marks();
+        }
         let independent = cfg.pointer_independent_mode;
         let check_cancel = || -> Result<()> {
             anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");

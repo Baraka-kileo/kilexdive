@@ -301,7 +301,7 @@ fn model_list(s: &CompanionState, k: &Kit, card: El) -> El {
         for m in models.into_iter().take(40) {
             let on = kind == s.cfg_snapshot.provider && m.id == s.cfg_snapshot.model;
             let (kind, id) = (kind.clone(), m.id.clone());
-            list = list.child(ticked(format!("pick-{}-{}", kind.id(), m.id), &m.name, "", on).on_press(move |s: &mut CompanionState| { s.choose_model(&kind, &id); s.p.picker = None; }));
+            list = list.child(ticked(format!("pick-{}-{}", kind.id(), m.id), &m.name, best_for(&m.id, &m.name), on).on_press(move |s: &mut CompanionState| { s.choose_model(&kind, &id); s.p.picker = None; }));
         }
     }
     if !found { list = list.child(el().px(11.).py(12.).child(quiet("No model has that name."))); }
@@ -310,6 +310,27 @@ fn model_list(s: &CompanionState, k: &Kit, card: El) -> El {
     card.w(348.).shrink().min_h(0.).child(el().w_full().px(6.).child(find)).child(el().w_full().h(1.).fill(border_subtle())).child(list).child(el().w_full().h(1.).fill(border_subtle()))
         .children((efforts.len() > 1).then(|| col().w_full().px(12.).pt(10.).pb(4.).gap(7.).child(say(i18n::say("Thinking"), 12.5, 480., text_dim())).child(settings::thinking(s, efforts))))
         .child(el().w_full().px(6.).py(5.).child(more))
+}
+
+/// What a model is good for, in a few words. Goes by the usual names of sizes, so that it also works for new
+/// models of any AI. Nothing for a name that does not tell.
+fn best_for(id: &str, name: &str) -> &'static str {
+    let all = format!("{id} {name}").to_lowercase();
+    let parts: Vec<&str> = all.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |names: &[&str]| parts.iter().any(|p| names.contains(p));
+    if has(&["haiku", "mini", "nano", "lite", "flash", "small", "tiny", "instant", "hydrogen", "helium", "spark"]) { "Best for quick, small jobs" }
+    else if has(&["opus", "pro", "max", "ultra", "large", "astra", "carbon", "reasoner", "fable"]) { "Best for hard and long jobs" }
+    else if has(&["sonnet", "medium", "terra", "neon", "plus"]) { "Best for most jobs" }
+    else { "" }
+}
+
+#[test]
+fn a_model_says_what_it_is_best_for() {
+    for (id, want) in [("claude-opus-5-6", "hard"), ("claude-sonnet-5-6", "most"), ("claude-haiku-5-5", "quick"), ("gpt-6.3-astra", "hard"), ("gpt-5.4-mini", "quick"),
+        ("gemini-helium", "quick"), ("gemini-neon", "most"), ("deepseek-v4.1-flash-free", "quick"), ("o3-pro", "hard")] {
+        assert!(best_for(id, id).contains(want), "{id}");
+    }
+    assert!(best_for("default", "Default").is_empty() && best_for("prometheus", "Prometheus").is_empty(), "no guess");
 }
 
 /* ---------- a task as a talk ---------- */
@@ -377,13 +398,16 @@ pub(super) fn picture_of_work(cfg: &AppConfig) -> Option<Option<rune::Pixels>> {
     Some(Some(rune::Pixels::from_rgba(shot.width, shot.height, shot.bgra)))
 }
 
+/// With "Timeline" the steps are there until they are folded. The other looks keep them folded.
+fn shows_steps(s: &CompanionState) -> bool { s.p.unfolded != (s.cfg_snapshot.chat_style == 0) }
+
 fn fold(s: &CompanionState, words: El, key: &'static str) -> El {
     row().key(key).min_h(38.).px(8.).gap(8.).items_center().radius(10.).hover(bg_surface()).role("button").label("Show or hide the steps")
-        .on_press(|s: &mut CompanionState| s.p.unfolded = !s.p.unfolded).child(words).child(icon(if s.p.unfolded { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
+        .on_press(|s: &mut CompanionState| s.p.unfolded = !s.p.unfolded).child(words).child(icon(if shows_steps(s) { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
 }
 
 fn work(s: &CompanionState, t: &Task, now: &str) -> El {
-    let steps = || s.p.unfolded.then(|| timeline_of(s, t, Some(now)));
+    let steps = || shows_steps(s).then(|| timeline_of(s, t, Some(now)));
     let count = match t.steps.len() { 0 => String::new(), 1 => "1 step".into(), n => format!("{n} steps") };
     match s.cfg_snapshot.chat_style {
         1 => {
@@ -394,9 +418,10 @@ fn work(s: &CompanionState, t: &Task, now: &str) -> El {
             col().w_full().gap(6.).items_start()
                 .child(col().w_full().radius(18.).clip_rounded(18.).fill(bg_surface()).child(picture)
                     .child(row().w_full().px(16.).py(13.).gap(12.).items_center().child(spinner(16.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet(count))))
-                .child(fold(s, say(if s.p.unfolded { "Hide the steps" } else { "Show the steps" }, 14., 460., text_muted()), "work-fold")).children(steps())
+                .child(fold(s, say(if shows_steps(s) { "Hide the steps" } else { "Show the steps" }, 14., 460., text_muted()), "work-fold")).children(steps())
         }
         2 => col().w_full().items_start().child(fold(s, row().gap(11.).items_center().shrink().min_w(0.).child(spinner(16.)).child(alive(now, 15.).truncate().shrink().min_w(0.)).child(quiet(count)), "work-fold")).children(steps()),
+        // While it works, the timeline is always there.
         _ => timeline_of(s, t, Some(now)),
     }
 }
@@ -420,7 +445,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
         };
         inside = inside.child(row().w_full().children(head));
         for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
-        if s.p.unfolded && !t.steps.is_empty() { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+        if shows_steps(s) && !t.steps.is_empty() { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
         if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(12.).child(answer_of(&t.answer))); }
         if t.ok.is_some() { inside = inside.child(actions(s, t, live)); }
         if !live {

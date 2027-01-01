@@ -2629,7 +2629,7 @@ impl CompanionState {
         self.voice_ui.listening = false;
         let screen = screen.strip_suffix("-light").map_or(screen, |name| { self.cfg_snapshot.theme = "light".into(); name });
         match screen {
-            "activity" => { self.tab = ActiveTab::Activity; self.p.task_open = Some("example-2".into()); self.p.unfolded = true; }
+            "activity" => { self.tab = ActiveTab::Activity; self.p.task_open = Some("example-2".into()); }
             "search" => self.tab = ActiveTab::Activity,
             "slim" => self.cfg_snapshot.slim_menu = true,
             "model-picker" => self.p.picker = Some("ask-model"),
@@ -3605,9 +3605,11 @@ mod tests {
             rt.update(|s, _| { s.live_status.running = false; s.p.now.as_mut().unwrap().ok = Some(true); });
             rt.frame(0.1);
             assert!(rt.find("job-stop").is_none());
+            // With "Timeline" the steps of a finished task are there at once.
+            assert_eq!(rt.find("step-0").is_some(), look == 0, "{look}");
             rt.click("work-fold");
             rt.frame(0.2);
-            assert!(rt.state.p.unfolded);
+            assert_eq!(rt.find("step-0").is_some(), look != 0, "{look}");
 
             let mut state = CompanionState::preview_demo();
             (state.tab, state.settings_page, state.cfg_snapshot.settings_layout) = (ActiveTab::Settings, settings::LOOK, look);

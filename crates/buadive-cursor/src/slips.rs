@@ -161,6 +161,13 @@ pub(crate) fn keep_answer(text: &str, place: Option<Bounds>) -> Result<(), Strin
     Ok(())
 }
 
+/// Keeps the answer that is shown in the bar.
+pub fn keep_from_bar(text: &str, pin: bool) -> Result<(), String> {
+    let id = keep(text, &crate::panel::front_title(), None, "Kept")?;
+    if pin { put_in_view(&id); }
+    Ok(())
+}
+
 /// Does what was said about notes. Returns words to show, if the notes themselves do not say it.
 pub fn carry_out(ask: Ask) -> String {
     let no_words = |done: Result<(), String>| done.err().unwrap_or_default();

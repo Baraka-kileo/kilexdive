@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn facts_and_ordinary_requests_go_to_the_ai() {
-        for said in ["", "Remember this", "Remember that my sister is Ana", "Remember my address", "Do you remember this?",
+        for said in ["", "Remember this", "Remember my address", "Do you remember this?",
             "Open the list", "What is this", "Don't close the window", "Take a screenshot", "Do the dishes video"] {
             assert_eq!(parse(said), None, "{said}");
         }

@@ -734,7 +734,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(9)).await;
                             if !idle.status().running {
-                                buadive_cursor::show_answer(&words, buadive_cursor::Near::Mouse);
+                                notch::tell(&words);
                             }
                         });
                     }
@@ -760,7 +760,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             if timed.status().running || !timed_voice.ui_state().partial_transcript.trim().is_empty() { continue; }
             let Some(due) = buadive_core::shortcuts::take_due(chrono::Local::now()) else { continue };
             let stopped = timed_hub.cancel_epoch();
-            buadive_cursor::show_answer(&format!("**{}** starts now.\nEsc stops it.", due.name), buadive_cursor::Near::Mouse);
+            notch::tell(&format!("**{}** starts now.\nEsc stops it.", due.name));
             tokio::time::sleep(Duration::from_secs(4)).await;
             if timed_hub.cancel_epoch() == stopped {
                 let count = due.name.split_whitespace().count();

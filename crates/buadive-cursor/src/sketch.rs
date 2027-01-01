@@ -107,6 +107,7 @@ pub fn show_sketches(sketches: Vec<Sketch>) -> Result<usize> {
         return Err(anyhow!("A sketch needs a visible target and something to draw or write"));
     }
     sketches.truncate(MAX_SKETCHES);
+    crate::annotate::drawing();
     let count = sketches.len();
     if SENDER.get().is_none() {
         let (tx, rx) = mpsc::channel();

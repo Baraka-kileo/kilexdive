@@ -30,7 +30,7 @@ pub mod typography;
 mod window_shape;
 pub use window_shape::{maximise_and_settle, window_shape, WindowShape};
 
-pub use annotate::{clear_marks, clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{leave_old_marks, marks_are_old, times_drawn, clear_marks, clear_screen_annotations, remove_screen_annotations, show_screen_annotations, AnnotationItem};
 pub use apps::{shortcut_program, AppCatalog, FileEntry, InstalledApp};
 pub use bubble::{
     bubble_answer, bubble_area, bubble_open, clear_bubbles, fits_bubble, hide_bubble, on_bubble_change, show_answer, show_bubble,

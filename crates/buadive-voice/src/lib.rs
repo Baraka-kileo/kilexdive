@@ -33,7 +33,7 @@ pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};
 pub use speak::{
-    end_draft, get_ready, get_ready_when, is_speaking, play_sample, set_natural_voice, set_speaking_rate, speak, speak_draft,
+    end_draft, get_ready, get_ready_when, is_speaking, other_voice_begins, other_voice_ends, play_sample, set_natural_voice, set_speaking_rate, speak, speak_draft,
     speak_reply, stop_speaking, Engine, Flow, NaturalSetup, NaturalVoice,
 };
 pub use speaker::{extract_voice_embedding, SpeakerProfile, SpeakerVerdict, SpeakerVerifier};

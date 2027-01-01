@@ -5,6 +5,7 @@ use crate::panel::{monitor_at, pump_messages, Panel};
 use fontdue::Font;
 use crate::typography::{draw_text_at, inter, measure_text};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use tiny_skia::{
@@ -127,6 +128,7 @@ pub fn show_with_pointer(
     if items.is_empty() {
         return Err(anyhow!("annotate_screen requires at least one annotation item"));
     }
+    drawing();
     let count = items.len();
     let tx = overlay_tx()?;
     let ink = cursor.map_or_else(Vec::new, |cursor| {
@@ -148,9 +150,36 @@ pub fn remove_screen_annotations(items: Vec<AnnotationItem>) {
     }
 }
 
+/// The marks on the screen belong to a job before this one.
+static OLD: AtomicBool = AtomicBool::new(false);
+/// How often something was marked or drawn.
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Another request began. It may be a word that was heard wrong, so what is on the screen stays until the
+/// app really does something for it.
+pub fn marks_are_old() {
+    OLD.store(true, Ordering::SeqCst);
+}
+
+/// The app does something for the new request, so the marks of the one before go.
+pub fn leave_old_marks() {
+    if OLD.load(Ordering::SeqCst) { clear_marks(); }
+}
+
+/// Something new comes on the screen.
+pub(crate) fn drawing() {
+    leave_old_marks();
+    DRAWN.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn times_drawn() -> u64 {
+    DRAWN.load(Ordering::SeqCst)
+}
+
 /// Takes away what was only there to be read once: notes and highlights, but no drawing that the user
 /// asked for.
 pub fn clear_marks() {
+    OLD.store(false, Ordering::SeqCst);
     crate::notes::clear_notes();
     if let Some(tx) = OVERLAY.get() {
         let _ = tx.send(AnnotateCmd::Clear);

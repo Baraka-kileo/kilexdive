@@ -368,6 +368,15 @@ pub(crate) fn in_the_air() -> Option<String> {
     said.ended.is_none_or(|end| end.elapsed() <= TAIL).then(|| said.text.clone())
 }
 
+/// Another voice of the app reads this now, so that the microphone knows it from the user's words.
+pub fn other_voice_begins(text: &str) {
+    *SAID.lock() = Some(Said { text: text.to_owned(), ended: None });
+}
+
+pub fn other_voice_ends() {
+    silent_now();
+}
+
 fn now_saying(text: &str) {
     let before = in_the_air().map_or(String::new(), |before| before + " ");
     *SAID.lock() = Some(Said { text: before + text, ended: None });

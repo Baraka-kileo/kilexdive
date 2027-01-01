@@ -35,7 +35,7 @@ pub fn spawn(
                 other => buadive_core::later::carry_out(other),
             };
             if !words.is_empty() {
-                buadive_cursor::show_answer(&words, buadive_cursor::Near::Mouse);
+                crate::notch::tell(&words);
             }
             if let Some(job) = job {
                 let job = format!("New task: {job}");

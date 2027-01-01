@@ -403,15 +403,21 @@ impl Mine {
     }
 }
 
+/// "Send an email to Sam" of "Send an email to Sam about the report".
+fn before_topic(goal: &str) -> &str {
+    goal.find(" about ").map_or(goal, |at| &goal[..at])
+}
+
 /// "Reply to an email" without whom and about what.
 fn plain_name(goal: &str) -> String {
-    big(&words(goal).into_iter().map(|w| w.0).filter(|w| EMPTY.contains(&w.as_str()) && !["please", "now", "just", "so"].contains(&w.as_str()) || meaning(w).starts_with('=') || WORK.contains(&w.as_str()))
+    big(&words(before_topic(goal)).into_iter().map(|w| w.0).filter(|w| EMPTY.contains(&w.as_str()) && !["please", "now", "just", "so"].contains(&w.as_str()) || meaning(w).starts_with('=') || WORK.contains(&w.as_str()))
         .collect::<Vec<_>>().join(" "))
 }
 
 /// What kind of job it is, without its names and topics. Empty if that cannot be told.
 pub fn kind_of(goal: &str) -> BTreeSet<String> {
-    let kind: BTreeSet<String> = words(goal).into_iter().filter(|w| meaning(&w.0).starts_with('=') || WORK.iter().any(|k| stem(k) == stem(&w.0))).map(|w| meaning(&w.0)).collect();
+    // "About the report" is the topic of an email and not another kind of job.
+    let kind: BTreeSet<String> = words(before_topic(goal)).into_iter().filter(|w| meaning(&w.0).starts_with('=') || WORK.iter().any(|k| stem(k) == stem(&w.0))).map(|w| meaning(&w.0)).collect();
     if kind.len() >= 2 { kind } else { BTreeSet::new() }
 }
 

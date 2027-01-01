@@ -20,6 +20,8 @@ const TEXT: f32 = 15.;
 const SMALL: f32 = 13.;
 const LINE: f32 = 19.;
 const SIDE: f32 = 16.;
+/// The row with "Keep" and "Pin" below an answer in the bar.
+const SAVE: f32 = 28.;
 const STOP_W: f32 = 30.;
 const MIC_W: f32 = 26.;
 /// How long a line stays before the next one may take its place during a job.
@@ -181,7 +183,7 @@ pub(super) fn layout(rows: &NotchRows<'_>, regular: Option<&Font>, bold: Option<
     if rows.show_compact_output && !rows.asking {
         output.1 = wrap_text_lines(rows.output.trim(), regular, SMALL, MAX_W - SIDE * 2. - 52., 5);
         if !output.1.is_empty() {
-            h += output.1.len() as f32 * LINE + 14.;
+            h += output.1.len() as f32 * LINE + 14. + SAVE;
         }
     }
     Layout { size: [if small { SMALL_W } else { MAX_W }, h], mood, text, kind, progress, stop, listening: rows.listening, loader: rows.loader, list, output }
@@ -200,6 +202,12 @@ impl Layout {
         (w - 56., self.output.0 + 4., w - 12., self.output.0 + 24.)
     }
 
+    /// "Keep" and "Pin" below the words.
+    fn save_areas(&self) -> [(NotchHit, &'static str, Area); 2] {
+        let top = self.output.0 + self.output.1.len() as f32 * LINE + 9.;
+        [(NotchHit::Keep, "Keep", (SIDE, top, SIDE + 50., top + 22.)), (NotchHit::Pin, "Pin", (SIDE + 62., top, SIDE + 106., top + 22.))]
+    }
+
     /// What is at a point, in units, while the notch has this size.
     pub fn hit(&self, [w, h]: [f32; 2], x: f32, y: f32) -> NotchHit {
         if !(0. ..=w).contains(&x) || !(0. ..=h).contains(&y) {
@@ -216,6 +224,9 @@ impl Layout {
         let inside = |a: &Area| x >= a.0 - 3. && x <= a.2 + 3. && y >= a.1 - 3. && y <= a.3 + 3.;
         if !self.output.1.is_empty() && inside(&self.hide_area(w)) {
             return NotchHit::HideOutput;
+        }
+        if !self.output.1.is_empty() && let Some(found) = self.save_areas().iter().find(|a| inside(&a.2)) {
+            return found.0;
         }
         NotchHit::Body
     }
@@ -399,6 +410,11 @@ pub(super) fn paint(
         fill(&mut frame, hide, 7., Color::from_rgba8(255, 255, 255, fade(if over { 70. } else { 36. })));
         let wide = measure_text("Hide", 11., bold);
         write(&mut frame, bold, "Hide", 11., (hide.0 + hide.2 - wide) * 0.5, hide.1 + 14., (230, 236, 236), 1.);
+        for (hit, name, area) in layout.save_areas() {
+            fill(&mut frame, area, 7., Color::from_rgba8(255, 255, 255, fade(if hovered == hit { 70. } else { 36. })));
+            let wide = measure_text(name, 11., bold);
+            write(&mut frame, bold, name, 11., (area.0 + area.2 - wide) * 0.5, area.1 + 15., (230, 236, 236), 1.);
+        }
         for (i, line) in layout.output.1.iter().enumerate() {
             write(&mut frame, regular, line, SMALL, SIDE, layout.output.0 + i as f32 * LINE + 17., (240, 244, 244), 1.);
         }
@@ -616,6 +632,10 @@ mod tests {
         let hide = reply.hide_area(reply.size[0]);
         assert_eq!(reply.hit(reply.size, hide.0 + 10., hide.1 + 10.), NotchHit::HideOutput);
         assert!(!reply.stop);
+        for (hit, name, a) in reply.save_areas() {
+            assert_eq!(reply.hit(reply.size, (a.0 + a.2) / 2., (a.1 + a.3) / 2.), hit, "{name}");
+            assert!(a.3 <= reply.size[1] && a.1 >= reply.output.0 + reply.output.1.len() as f32 * LINE, "{name} is below the words and inside the bar");
+        }
     }
 
     #[test]
