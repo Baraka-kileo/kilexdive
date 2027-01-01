@@ -2118,7 +2118,6 @@ fn run_color(success: Option<bool>) -> Color {
 
 const LOOK_SAMPLE: &str = "# Your answers look like this\n- **Short** points, one per line\n- The **important words** stand out\n- It goes away by itself, or press Esc";
 
-#[cfg(target_os = "linux")]
 fn toggle_row(title: &str, note: &str, on: bool, key: &'static str, act: impl Fn(&mut CompanionState) + 'static, k: &Kit) -> El {
     parts::switch(title, note, on, key, act, k)
 }

@@ -100,7 +100,7 @@ async fn run(goal: &str, say: Option<(usize, &str)>, answer: impl Fn(usize, &str
     cfg.byok.openai_api_key = "test-key".into();
     cfg.animate_cursor = false;
     cfg.network_health_monitoring = false;
-    providers.for_account(cfg.account_id(&cfg.provider)).mark_ready(&cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort, 15);
+    providers.for_account(cfg.account_id(&cfg.provider)).mark_ready(&cfg.provider, cfg.api(), &cfg.model, cfg.reasoning_effort, cfg.codex_fast_enabled(), 15);
     let mut rx = hub.subscribe();
     let goal = SteerEvent::voice_final(goal, goal.split_whitespace().count()).in_session(7).in_utterance(1);
     let out = tokio::time::timeout(Duration::from_secs(90), harness.run_with_events(goal, cfg, None, None, &mut rx)).await.unwrap().unwrap();
