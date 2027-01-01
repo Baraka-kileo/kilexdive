@@ -186,7 +186,7 @@ pub(super) fn dialog(s: &CompanionState, k: &Kit) -> Option<El> {
         let answer = TextArea::new(&s.mem.answer).width(None).auto_grow(4, 9).return_inserts_newline(true).placeholder("Paste it here").on_edit(|s: &mut CompanionState| &mut s.mem.answer).label("Paste the answer").build(k);
         card.child(h2("Bring my memory"))
             .child(say(i18n::say("1. Copy this text and paste it into ChatGPT, Claude or Gemini."), 14., 470., text_primary()).wrap())
-            .child(el().w_full().px(15.).py(12.).radius(13.).fill(bg_elevated()).child(quiet(mine::BRING).wrap()))
+            .child(col().w_full().px(15.).py(12.).radius(13.).fill(bg_elevated()).child(quiet(mine::BRING).w_full().min_w(0.).wrap()))
             .child(row().child(button(Kind::Plain, Some(&I_COPY), "Copy the text", "bring-copy", |s| s.copy_text(mine::BRING, "the text"))))
             .child(say(i18n::say("2. Paste its answer here."), 14., 470., text_primary()).wrap()).child(answer)
             .child(end("Next", "bring-next", |s| {
