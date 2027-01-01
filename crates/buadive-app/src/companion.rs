@@ -131,6 +131,13 @@ fn link() -> Color {
     if is_dark() { accent().mix(Color::srgb(0xFFFFFF), 0.25) } else { Color::srgb_u8(r, g, b) }
 }
 
+/// What the model can do that is nearest to what is wanted. Of two that are as near, the one that thinks more.
+fn nearest_effort(can: &[ReasoningEffort], wanted: ReasoningEffort) -> ReasoningEffort {
+    const ORDER: [ReasoningEffort; 5] = [ReasoningEffort::None, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh];
+    let rank = |e: &ReasoningEffort| ORDER.iter().position(|x| x == e).unwrap_or(0) as i32;
+    can.iter().copied().min_by_key(|e| ((rank(e) - rank(&wanted)).abs(), -rank(e))).unwrap_or(wanted)
+}
+
 static PICTURE_BUSY: AtomicBool = AtomicBool::new(false);
 /// The window should open on the page with all notes.
 pub static OPEN_NOTES: AtomicBool = AtomicBool::new(false);
@@ -1124,12 +1131,23 @@ impl CompanionState {
         self.prewarm_selected_provider();
     }
 
+    /// The speed card that fits what is set, also for a model that cannot think as much as the card says.
+    fn speed_card(&self) -> Option<usize> {
+        let now = &self.cfg_snapshot;
+        now.speed().or_else(|| {
+            let can = settings::efforts_of(self);
+            [1, 0, 2].into_iter().find(|&card| {
+                let mut with = now.clone();
+                with.set_speed(card);
+                with.reasoning_effort = nearest_effort(&can, with.reasoning_effort);
+                (with.reasoning_effort, with.realtime_mode, with.speculative_thought_nav) == (now.reasoning_effort, now.realtime_mode, now.speculative_thought_nav)
+            })
+        })
+    }
+
     fn fit_effort(&mut self) {
         let can = settings::efforts_of(self);
-        let now = self.cfg_snapshot.reasoning_effort;
-        if can.is_empty() || can.contains(&now) { return; }
-        let rank = |e: &ReasoningEffort| [ReasoningEffort::None, ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High, ReasoningEffort::XHigh].iter().position(|x| x == e).unwrap_or(0) as i32;
-        if let Some(near) = can.iter().min_by_key(|e| (rank(e) - rank(&now)).abs()) { self.cfg_snapshot.reasoning_effort = *near; }
+        self.cfg_snapshot.reasoning_effort = nearest_effort(&can, self.cfg_snapshot.reasoning_effort);
     }
 
     /// Uses this model from now on, and its AI too if that is another one.
@@ -3471,6 +3489,28 @@ mod tests {
         rt.click("speed-1");
         assert_eq!(rt.state.cfg_snapshot.speed(), Some(1));
         assert!(!rt.state.cfg_snapshot.realtime_mode);
+    }
+
+    #[test]
+    fn a_speed_shows_as_chosen_on_every_model_of_every_ai() {
+        let mut state = CompanionState::preview_demo();
+        for kind in ProviderKind::all().iter() {
+            for model in chat::models_of(&state, kind) {
+                state.cfg_snapshot.provider = kind.clone();
+                state.cfg_snapshot.model = model.id.clone();
+                for card in 0..3 {
+                    state.cfg_snapshot.set_speed(card);
+                    state.fit_effort();
+                    let shown = state.speed_card();
+                    assert!(shown.is_some(), "{} {} {card}", kind.id(), model.id);
+                    assert_eq!(shown == Some(2), card == 2, "{} {}", kind.id(), model.id);
+                }
+            }
+        }
+        use ReasoningEffort::*;
+        assert_eq!(nearest_effort(&[None, Medium], Low), Medium);
+        assert_eq!(nearest_effort(&[None, Low, Medium], High), Medium);
+        assert_eq!(nearest_effort(&[], High), High);
     }
 
     #[test]

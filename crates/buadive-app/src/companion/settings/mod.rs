@@ -656,7 +656,7 @@ fn waits(title: &str, why: &str) -> El { beside(title, why, el()).opacity(0.6) }
 
 fn ai(s: &CompanionState, k: &Kit) -> El {
     let c = &s.cfg_snapshot;
-    let speed = c.speed();
+    let speed = s.speed_card();
     let cards = row().w_full().gap(10.).children(SPEEDS.iter().enumerate().map(|(i, (name, note))| wide(format!("speed-{i}"), i18n::say(name), i18n::say(note), speed == Some(i), move |s: &mut CompanionState| s.choose_speed(i))));
     let mut more = Vec::new();
     let efforts = efforts_of(s);

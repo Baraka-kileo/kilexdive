@@ -1120,30 +1120,6 @@ impl AppConfig {
         }
     }
 
-    /// Toggles the master Ultra-Fast preset across all low-latency settings at once.
-    pub fn set_ultra_fast_mode(&mut self, enabled: bool) {
-        self.ultra_fast_mode = enabled;
-        if enabled {
-            self.reasoning_effort = ReasoningEffort::None;
-            self.realtime_mode = true;
-            self.cli_isolation = true;
-            self.speculative_thought_nav = true;
-            self.local_reflex_enabled = true;
-            self.onejev_enabled = true;
-            if self.provider == ProviderKind::Codex {
-                self.codex_fast = true;
-            }
-        } else {
-            self.realtime_mode = false;
-            self.speculative_thought_nav = false;
-            self.local_reflex_enabled = false;
-            self.onejev_enabled = false;
-            if self.reasoning_effort == ReasoningEffort::None {
-                self.reasoning_effort = ReasoningEffort::Low;
-            }
-        }
-    }
-
     pub fn cli_isolation_enabled(&self) -> bool {
         self.provider.supports_cli_isolation() && self.cli_isolation
     }
@@ -1386,6 +1362,29 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_speed_changes_only_how_fast_it_works() {
+        let before = AppConfig::default();
+        let mut cfg = before.clone();
+        for card in [0, 1, 2, 1] {
+            cfg.set_speed(card);
+            assert_eq!(cfg.speed(), Some(card));
+            assert_eq!(cfg.ultra_fast_mode, card == 2);
+            // What costs more of a plan, asks the user, or is a helper stays as it was.
+            assert_eq!((cfg.codex_fast, cfg.cli_isolation, cfg.local_reflex_enabled, cfg.confirm_dialog_enabled), (before.codex_fast, before.cli_isolation, before.local_reflex_enabled, before.confirm_dialog_enabled));
+        }
+        cfg.realtime_mode = true;
+        assert_eq!(cfg.speed(), None);
+    }
+
+    #[test]
+    fn settings_of_an_older_version_get_the_new_looks_by_default() {
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        for new in ["chat_style", "settings_layout", "slim_menu"] { assert!(old.as_object_mut().unwrap().remove(new).is_some(), "{new}"); }
+        let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!((cfg.chat_style, cfg.settings_layout, cfg.slim_menu), (0, 0, false));
+    }
 
     #[test]
     fn cohere_size_follows_memory() {

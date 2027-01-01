@@ -8122,6 +8122,13 @@ fn presses_what_is_chosen(tool: &str, args: &serde_json::Value) -> bool {
     tool == "hotkey" && args["keys"].as_str().is_some_and(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return" | "space"))
 }
 
+#[test]
+fn only_enter_and_space_press_what_is_chosen() {
+    for keys in ["enter", "Return", " SPACE "] { assert!(presses_what_is_chosen("hotkey", &serde_json::json!({"keys": keys})), "{keys}"); }
+    for keys in ["ctrl+c", "tab", "down"] { assert!(!presses_what_is_chosen("hotkey", &serde_json::json!({"keys": keys})), "{keys}"); }
+    assert!(!presses_what_is_chosen("type_text", &serde_json::json!({"keys": "enter"})));
+}
+
 enum PendingSpeechWake {
     Event(SteerEvent),
     Cancelled,

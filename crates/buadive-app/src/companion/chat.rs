@@ -186,7 +186,7 @@ fn big_box(s: &CompanionState, k: &Kit) -> El {
                 s.goal_edit.focused = true;
             });
         }).child(icon(&I_PLUS, 19.).color(text_muted()));
-    let speed = s.cfg_snapshot.speed().map_or("My own mix", |n| SPEEDS[n].0);
+    let speed = s.speed_card().map_or("My own mix", |n| SPEEDS[n].0);
     col().w_full().max_w(720.).radius(26.).fill(bg_field()).border(1., border_subtle()).shadow(6., 24., Color::srgb(0).alpha(0.12))
         .child(el().w_full().px(12.).pt(8.).child(words_field(s, k, "Say it or type it", 46.)))
         .child(row().w_full().px(9.).pb(9.).pt(2.).gap(2.).items_center()
@@ -268,7 +268,7 @@ fn ticked(key: String, name: &str, note: &str, on: bool) -> El {
 }
 
 fn speed_list(s: &CompanionState, card: El) -> El {
-    let now = s.cfg_snapshot.speed();
+    let now = s.speed_card();
     card.w(268.).px(6.).py(6.).children(SPEEDS.iter().enumerate().map(|(i, (name, note))| {
         ticked(format!("pick-speed-{i}"), i18n::say(name), i18n::say(note), now == Some(i)).on_press(move |s: &mut CompanionState| { s.choose_speed(i); s.p.picker = None; })
     }))
