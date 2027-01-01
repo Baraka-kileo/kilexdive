@@ -415,6 +415,7 @@ impl AgentHarness {
             }),
             recent_actions: saved.recent_actions,
             success: saved.success,
+            stopped: false,
             summary: saved.summary,
             steps_taken: 0,
             pending_tasks: Vec::new(),
