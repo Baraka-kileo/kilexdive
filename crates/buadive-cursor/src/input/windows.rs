@@ -983,6 +983,7 @@ pub fn type_unicode_text(text: &str) -> Result<()> {
     // The Windows 11 Notepad repeats or loses letters that come faster than this.
     let pace_ms = if char_count <= 80 { 8 } else { 5 };
     for ch in text.chars() {
+        anyhow::ensure!(!crate::hands::bar_has_keys(), "Stopped writing, because the user is writing in the bar. Wait, then look at the field again");
         if ch == '\n' {
             send_inputs(&[vk_input(VK_RETURN, false), vk_input(VK_RETURN, true)])?;
             std::thread::sleep(Duration::from_millis(pace_ms));
@@ -1050,6 +1051,7 @@ fn parse_hotkey_vks(combo: &str) -> Result<Vec<VIRTUAL_KEY>> {
 /// hold pacing so OpenGL/Vulkan apps like Blender (`GHOST_SystemWin32`), games, Excalidraw,
 /// and Chromium register every shortcut cleanly!
 pub fn send_hotkey(combo: &str) -> Result<()> {
+    anyhow::ensure!(!crate::hands::bar_has_keys(), "No key was pressed, because the user is writing in the bar. Wait, then look again");
     let vks = parse_hotkey_vks(combo)?;
     // Windows ignores this one when a program presses it.
     if vks == [VK_LWIN, VIRTUAL_KEY(b'L'.into())] {

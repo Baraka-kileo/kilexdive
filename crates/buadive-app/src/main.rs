@@ -555,9 +555,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let warm_cfg = cfg.read().clone();
     let reflex_warm = harness.local_reflex.clone();
     rt.spawn(async move {
-        if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
-            tracing::info!("Promoted verified Dive-Vision-0.8B v2.5 pack to versioned filenames");
-        }
+        let _ = crate::install::migrate_legacy_vision_pack_if_current().await;
         if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
             if let Err(e) = reflex_warm.warm_up().await {
                 tracing::debug!("Local Reflex background warm-up skipped: {e:#}");

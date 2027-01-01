@@ -321,6 +321,7 @@ pub fn dismiss_output() {
 fn start_typing(hwnd: Window) {
     if let Some(st) = state_slot().lock().as_mut() {
         st.typing = true;
+        buadive_cursor::writing_in_bar(true);
         start_animation(hwnd, st);
     }
     platform::activate_focus(hwnd);
@@ -381,6 +382,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
         return;
     }
     st.typing = false;
+    buadive_cursor::writing_in_bar(false);
     let hub = st.shared.hub.clone();
     let session = std::mem::replace(&mut st.text_session, buadive_voice::next_session());
     drop(guard);
@@ -404,6 +406,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
 pub(super) fn handle_notch_kill_focus(hwnd: Window) {
     if let Some(st) = state_slot().lock().as_mut().filter(|st| st.typing) {
         st.typing = false;
+        buadive_cursor::writing_in_bar(false);
         start_animation(hwnd, st);
     }
 }

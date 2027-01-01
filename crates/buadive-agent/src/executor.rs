@@ -786,7 +786,7 @@ impl ToolExecutor {
                         settle_ms = 45;
                     } else if is_self_target_query(&target_low) {
                         return Err(anyhow!(
-                            "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
+                            "Never switch to Doable's own window; target the user's browser tab or app instead"
                         ));
                     } else if let Some(url) = fallback_url {
                         let link = crate::links::check(url)?;
@@ -873,7 +873,7 @@ impl ToolExecutor {
                 let app_low = app.to_ascii_lowercase();
                 if is_self_target_query(&app_low) {
                     return Err(anyhow!(
-                        "BUA Dive is already running as the overlay agent — never launch or focus BUA Dive's own window; target the user's app or browser instead"
+                        "Doable is already running as the overlay agent — never launch or focus Doable's own window; target the user's app or browser instead"
                     ));
                 }
                 let (key, names) = self.app_key(app);
@@ -1126,7 +1126,7 @@ impl ToolExecutor {
 
                 if target_opt.is_none() && is_self_target_query(&title_q) && !is_minimize_or_close {
                     return Err(anyhow!(
-                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
+                        "Cannot focus/open Doable's own window — focus the user's browser or target app instead"
                     ));
                 }
 

@@ -169,6 +169,7 @@ impl AgentHarness {
     pub(crate) async fn replay(
         &self, saved: &Shortcut, run_id: &str, at: usize, cfg: &AppConfig, snap: &mut Option<UiSnapshot>,
         hands: &mut buadive_cursor::Hands, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+        not_for_us: &(dyn Fn(&SteerEvent) -> bool + Sync),
     ) -> (usize, End) {
         let mut done: Vec<String> = Vec::new();
         for (i, step) in saved.steps.iter().enumerate() {
@@ -221,10 +222,17 @@ impl AgentHarness {
                 self.executor.execute_observed(&step.tool, &args, snap.as_ref(), cfg, look, Some(self.hub.clone())).await
                     .map(|a| Did::Step(Box::new(a))).map_err(|e| format!("\"{}\" did not work: {e:#}.", label(step)))
             };
+            // Somebody else in the room, or a television, does not stop it.
+            let words = async {
+                loop {
+                    let ev = next_words(steer_rx).await?;
+                    if !not_for_us(&ev) { return Some(ev); }
+                }
+            };
             let result = tokio::select! {
                 biased;
                 _ = self.hub.cancelled() => None,
-                Some(ev) = next_words(steer_rx) => {
+                Some(ev) = words => {
                     let _ = buadive_cursor::emergency_release_all_inputs();
                     return (done.len(), End::Heard(ev));
                 }

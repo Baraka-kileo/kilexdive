@@ -50,6 +50,8 @@ static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 static HELD_CHORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The microphone was off before the keys were held, so letting go turns it off again. It stays on for a question.
+static HOLD_STARTED_MIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn chord_down(chord: u32, down: impl Fn(i32) -> bool) -> bool {
     let mods = chord & 0xffff;
@@ -433,7 +435,9 @@ unsafe extern "system" fn notch_wnd_proc(
                     {
                         HELD_CHORD.store(lparam.0 as u32, Ordering::Relaxed);
                         if let Some(st) = state_slot().lock().as_mut() {
-                            if !st.shared.voice.is_listening() {
+                            let off = !st.shared.voice.is_listening();
+                            HOLD_STARTED_MIC.store(off, Ordering::Relaxed);
+                            if off {
                                 st.shared.voice.start_listening();
                                 st.shared.hub.send(buadive_core::SteerEvent::prepare_session(""));
                             }
@@ -567,7 +571,7 @@ unsafe extern "system" fn notch_wnd_proc(
                     HELD_CHORD.store(0, Ordering::Relaxed);
                     let _ = unsafe { KillTimer(hwnd, TIMER_HOLD_ID) };
                     if let Some(st) = state_slot().lock().as_mut() {
-                        st.shared.voice.finish_listening();
+                        if HOLD_STARTED_MIC.load(Ordering::Relaxed) { st.shared.voice.finish_listening(); }
                         st.mic_until = None;
                         start_animation(hwnd, st);
                     }

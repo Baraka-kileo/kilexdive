@@ -144,7 +144,7 @@ impl AppCatalog {
         }
         if is_self_app_name(q) {
             return Err(anyhow!(
-                "BUA Dive is already running as your overlay agent; do not launch or focus BUA Dive's own window"
+                "Doable is already running as your overlay agent; do not launch or focus Doable's own window"
             ));
         }
 

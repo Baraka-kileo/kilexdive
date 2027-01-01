@@ -247,7 +247,6 @@ type Bands = [f32; BANDS];
 
 struct Past {
     /// Powers of the microphone, of what is left without the speakers, and of the speakers.
-    mic: Bands,
     rest: Bands,
     speakers: Bands,
     /// The same as logarithms.
@@ -420,7 +419,6 @@ impl EchoGate {
             log_mic: log(&mic),
             log_rest: log(&rest),
             log_speakers: log(&speakers),
-            mic,
             rest,
             speakers,
             only_speakers: false,

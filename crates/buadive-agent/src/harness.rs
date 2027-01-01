@@ -1488,8 +1488,9 @@ impl AgentHarness {
                             });
                             // At most 2, so that nothing old comes back by surprise.
                             pending.retain(|old| old.status.is_pending());
-                            while pending.len() > 2 {
-                                pending.remove(0);
+                            while pending.iter().filter(|old| !old.queued).count() > 2 {
+                                let Some(at) = pending.iter().position(|old| !old.queued) else { break };
+                                pending.remove(at);
                             }
                         }
                         // Switching to an explicit detour invalidates inherited edit/send bindings!
@@ -1519,7 +1520,7 @@ impl AgentHarness {
                                 }
                             } else {
                                 pending.retain(|old| {
-                                    let keep = old.created_at.elapsed() <= PAUSED_FOR
+                                    let keep = old.queued || old.created_at.elapsed() <= PAUSED_FOR
                                         && !agenda::is_ephemeral_paused_goal(&old.input.text)
                                         && !agenda::retires_closed_app(&old.input.text, &next.text);
                                     if !keep {
@@ -1682,7 +1683,7 @@ impl AgentHarness {
                     steps_taken += 1;
                     let step = offset + steps_taken;
                     let began = Instant::now();
-                    let (count, end) = self.replay(&saved, &run_id, step, &cfg, &mut last_snap, &mut hands, steer_rx).await;
+                    let (count, end) = self.replay(&saved, &run_id, step, &cfg, &mut last_snap, &mut hands, steer_rx, &|ev| self.set_aside(&input, &task_record, ev)).await;
                     total_actions_count += count;
                     local_actions_count += count;
                     exec_gate.note_dom_refreshed();
@@ -1753,6 +1754,11 @@ impl AgentHarness {
 
             // A model picked in settings takes over the running task, with the whole session.
             if let Some(settings) = self.live_settings.as_ref().map(|read| read()) {
+                // How careful it is, and what it may look at or move, count from this moment.
+                cfg.confirm_dialog_enabled = settings.confirm_dialog_enabled;
+                cfg.excluded_apps.clone_from(&settings.excluded_apps);
+                cfg.wait_for_my_hands = settings.wait_for_my_hands;
+                cfg.pointer_independent_mode = settings.pointer_independent_mode;
                 if chosen.as_ref() != Some(&model_choice(&settings)) {
                     chosen = Some(model_choice(&settings));
                     switched_mid_task = true;
@@ -2065,6 +2071,12 @@ impl AgentHarness {
                                     }
                                     crate::numbers::NumberVoiceCommand::Invalid => unreachable!(),
                                 };
+                                if !self.agrees(&cfg, tool, &args, last_snap.as_ref()).await {
+                                    final_success = false;
+                                    verification_state = VerificationState::Blocked;
+                                    final_summary = "I did not do it.".into();
+                                    break;
+                                }
                                 local_actions_count += 1;
                                 self.live_status.write().begin_tool(tool, &args);
                                 match self
@@ -2546,6 +2558,16 @@ impl AgentHarness {
                     } else { (None, None) };
                     #[cfg(not(target_os = "linux"))]
                     let (bound, current): (Option<WindowBinding>, Option<WindowBinding>) = (None, None);
+                    // Enter and Space send a message or press a button, so look at what has the keys now.
+                    if presses_what_is_chosen(tool, &args) {
+                        let now = tokio::time::timeout(Duration::from_millis(800), self.executor.uia.snapshot_foreground(VIEW_NODES)).await;
+                        if let Some(now) = now.ok().and_then(Result::ok) { last_snap = Some(now); }
+                    }
+                    if !self.agrees(&cfg, tool, &args, last_snap.as_ref()).await {
+                        final_summary = "I did not do it.".into();
+                        verification_state = VerificationState::Blocked;
+                        break 'planning;
+                    }
                     let local_intent_gen = self.hub.intent_generation();
                     let local_rev = exec_gate.next_plan_revision();
                     let local_key = ActionKey {
@@ -3433,16 +3455,6 @@ impl AgentHarness {
             // The recent actions may already be in this request, then [DONE] is left out.
             let mut actions_sent = !recent_actions.is_empty() && recovery_note.starts_with("[RESUMED TASK]");
             let goal_lower = input.text.to_ascii_lowercase();
-            if ["as soon as", "the moment", "when ", "once ", "if ", "before ", "until ", "while ", "i confirm", "i'll ", "i will "]
-                .iter().any(|phrase| goal_lower.contains(phrase))
-            {
-                turn_prompt.push_str("[LIVE] Identify the event and its row. Prepare everything first, then send ONE batch that waits for the event and then acts, so no extra turn comes between them. Watch words that appear only when it happens, never the static menu or instructions (wait_for_exact only for unique standalone text). If you cannot name them, wait {\"until_change\":true,\"ms\":30000} returns what changed. First note every candidate's starting state (read_page lists it): only a later change is the announced event. So if the goal announces a change without naming the exact item (\"once a window shows Open\"), whatever is already in that state at your first look is not it, even if its history shows a recent change: leave it alone and wait for another one to change. Likewise a detail the user says they will confirm or post has not arrived while the only one there is provisional, pending or missing: stay where it will appear and wait {\"until_change\":true,\"ms\":30000} instead of searching elsewhere or guessing, reopening a popup or drawer that does not update. Never cancel or commit on a provisional value. For visual cues get a fresh frame. Never infer readiness from a timer. Track each target independently, including exclusions and deadlines.\n");
-            }
-            if ["rebook", "reschedule", "appointment", "booking", "reservation"]
-                .iter().any(|phrase| goal_lower.contains(phrase))
-            {
-                turn_prompt.push_str("[FORM] Before cancelling or replacing an existing booking, retrieve and retain its deadline, exact requested interval, target records and eligibility from the referenced source, and every detail the new form needs from the old one (contact, place, service), so you fill it in one pass. If missing, inspect details before committing. Preserve valid fields. Verify the replacement matches every constraint, not just that a confirmation exists.\n");
-            }
             let spoken = cfg!(target_os = "linux")
                 && matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
             #[cfg(target_os = "linux")]
@@ -3558,6 +3570,18 @@ impl AgentHarness {
             let window = last_snap.as_ref().map_or("", |s| s.window.title.as_str());
             if needs_session {
                 told_guides.clear();
+            }
+            if !told_guides.contains(&LIVE_NOTE) && ["as soon as", "the moment", "when ", "once ", "if ", "before ", "until ", "while ", "i confirm", "i'll ", "i will "]
+                .iter().any(|phrase| goal_lower.contains(phrase))
+            {
+                told_guides.push(LIVE_NOTE);
+                turn_prompt.push_str("[LIVE] Identify the event and its row. Prepare everything first, then send ONE batch that waits for the event and then acts, so no extra turn comes between them. Watch words that appear only when it happens, never the static menu or instructions (wait_for_exact only for unique standalone text). If you cannot name them, wait {\"until_change\":true,\"ms\":30000} returns what changed. First note every candidate's starting state (read_page lists it): only a later change is the announced event. So if the goal announces a change without naming the exact item (\"once a window shows Open\"), whatever is already in that state at your first look is not it, even if its history shows a recent change: leave it alone and wait for another one to change. Likewise a detail the user says they will confirm or post has not arrived while the only one there is provisional, pending or missing: stay where it will appear and wait {\"until_change\":true,\"ms\":30000} instead of searching elsewhere or guessing, reopening a popup or drawer that does not update. Never cancel or commit on a provisional value. For visual cues get a fresh frame. Never infer readiness from a timer. Track each target independently, including exclusions and deadlines.\n");
+            }
+            if !told_guides.contains(&FORM_NOTE) && ["rebook", "reschedule", "appointment", "booking", "reservation"]
+                .iter().any(|phrase| goal_lower.contains(phrase))
+            {
+                told_guides.push(FORM_NOTE);
+                turn_prompt.push_str("[FORM] Before cancelling or replacing an existing booking, retrieve and retain its deadline, exact requested interval, target records and eligibility from the referenced source, and every detail the new form needs from the old one (contact, place, service), so you fill it in one pass. If missing, inspect details before committing. Preserve valid fields. Verify the replacement matches every constraint, not just that a confirmation exists.\n");
             }
             turn_prompt.push_str(&crate::prompt::guides(&input.text, window, cfg.shows_answers_on_screen(), &mut told_guides));
             if input.text.to_lowercase().contains("krillion")
@@ -3875,7 +3899,11 @@ impl AgentHarness {
                                             }
                                             buadive_providers::ReflexDecision::Actions { steps: reflex_steps, done_summary } => {
                                                 let mut all_ok = true;
+                                                let mut refused = false;
                                                 let mut last_out = String::new();
+                                                while cfg.wait_for_my_hands && hands.are_busy() && !self.hub.is_cancelled() {
+                                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                                }
                                                 for sa in reflex_steps {
                                                     let question = self.question_for(&cfg, &sa.step.tool, &sa.step.args, last_snap.as_ref())
                                                         .or_else(|| (sa.is_consequential && cfg.confirm_dialog_enabled)
@@ -3884,6 +3912,8 @@ impl AgentHarness {
                                                         let consent = self.ask_first(&question, &sa.step, last_snap.as_ref(), cfg.confirm_dialog_enabled).await;
                                                         if consent != Some(Consent::Yes) {
                                                             all_ok = false;
+                                                            // While they still talk it is not a no. The AI takes in the new words.
+                                                            refused = consent != Some(Consent::Talking);
                                                             final_summary = "I did not do it.".into();
                                                             break;
                                                         }
@@ -3951,8 +3981,21 @@ impl AgentHarness {
                                                     final_summary = done_summary.unwrap_or_else(|| {
                                                         if last_out.is_empty() { "Done".into() } else { last_out }
                                                     });
+                                                    if !pending.is_empty() {
+                                                        transition = Some(Change::Finished);
+                                                        continue 'planning;
+                                                    }
                                                     break;
                                                 }
+                                                hands.rest();
+                                                if refused {
+                                                    final_success = false;
+                                                    verification_state = VerificationState::Blocked;
+                                                    break 'planning;
+                                                }
+                                                // The AI goes on from what was done. The request above does not know it yet.
+                                                if recovery_note.is_empty() { recovery_note = "Look at the screen and go on from there.".into(); }
+                                                continue 'planning;
                                             }
                                             buadive_providers::ReflexDecision::Confirm(sa) => {
                                                 let question = self.question_for(&cfg, &sa.step.tool, &sa.step.args, last_snap.as_ref())
@@ -4070,8 +4113,7 @@ impl AgentHarness {
             }
             let codex_complex_turn = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
                 && (!pending_images.is_empty() || (input.is_final && codex_needs_low_reasoning(&input.text)));
-            let adaptive_effort_bump = !self.fixed_effort && cfg.ultra_fast_mode
-                && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
+            let adaptive_effort_bump = !self.fixed_effort && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
                 && (recovery_effort_turns > 0 || codex_complex_turn);
             let turn_effort = if adaptive_effort_bump {
                 let reason_tag = if recovery_effort_turns > 0 {
@@ -7724,7 +7766,7 @@ impl AgentHarness {
         if let Some(new) = self.ear.lock().last_mut() {
             (new.words, new.ours) = (Some(words.clone()), None);
         }
-        let (ear, hub, providers, ev) = (Arc::clone(&self.ear), self.hub.clone(), self.providers.for_account(cfg.account_id(&cfg.provider)), ev.clone());
+        let (ear, hub, providers, ev) = (Arc::clone(&self.ear), self.hub.clone(), self.providers.for_account(cfg.account_id(&cfg.provider)).with_cli_isolation(cfg.cli_isolation_enabled()), ev.clone());
         let (epoch, lesson) = (hub.cancel_epoch(), crate::lesson::listens());
         tokio::spawn(async move {
             let heard = buadive_providers::Heard { doing, said_last, words: ev.text.clone() };
@@ -7849,15 +7891,23 @@ impl AgentHarness {
         let label = self.executor.approval_label(tool, args, snap);
         let full_control = !cfg.confirm_dialog_enabled;
         let mut shown = args.clone();
-        if let Some(label) = &label && tool == "click" && shown.is_object() {
+        let pressed = matches!(tool, "click" | "click_number");
+        if let Some(label) = &label && pressed && shown.is_object() {
             shown["name"] = label.as_str().into();
         }
         let must = buadive_providers::needs_a_yes(tool, args, full_control)
-            || buadive_providers::needs_a_yes(tool, &shown, full_control);
+            || buadive_providers::needs_a_yes(if pressed { "click" } else { tool }, &shown, full_control);
         match label {
             Some(label) if must || !full_control => Some(label),
             _ => must.then(|| crate::executor::action_caption(tool, args)),
         }
+    }
+
+    /// Whether a command that runs without the AI may go on. It asks for the same things as a step of the AI.
+    async fn agrees(&self, cfg: &AppConfig, tool: &str, args: &serde_json::Value, snap: Option<&UiSnapshot>) -> bool {
+        let Some(label) = self.question_for(cfg, tool, args, snap) else { return true };
+        let step = PlannedStep { tool: tool.into(), args: args.clone() };
+        self.ask_first(&label, &step, snap, cfg.confirm_dialog_enabled).await.is_none_or(|c| c == Consent::Yes)
     }
 
     /// Asks the user with the one question card. `None` if nothing can ask.
@@ -8061,6 +8111,15 @@ pub(crate) async fn next_words(rx: &mut tokio::sync::broadcast::Receiver<SteerEv
             _ => {}
         }
     }
+}
+
+/// Places in the list of guides that were told, far away from those of `prompt::guides`.
+const LIVE_NOTE: usize = 1000;
+const FORM_NOTE: usize = 1001;
+
+/// Keys that do whatever the chosen control does.
+fn presses_what_is_chosen(tool: &str, args: &serde_json::Value) -> bool {
+    tool == "hotkey" && args["keys"].as_str().is_some_and(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "enter" | "return" | "space"))
 }
 
 enum PendingSpeechWake {

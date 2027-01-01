@@ -289,8 +289,7 @@ impl Scene {
         taken.extend(crate::slips::areas());
         taken.extend(crate::caption::area());
         // The notch, which is left out of captures.
-        let (centre, half) = ((screen.0 + screen.2) / 2, (208. * unit) as i32);
-        taken.push((centre - half, screen.1, centre + half, screen.1 + (48. * unit) as i32));
+        taken.push(crate::slips::bar_room(screen, (208. * unit) as i32, (48. * unit) as i32));
         // Only the part of the thing that is on this screen. Beside something huge there is no room.
         let shown = thing.map(|(l, t, r, b)| (l.max(screen.0), t.max(screen.1), r.min(screen.2), b.min(screen.3)))
             .filter(|(l, t, r, b)| r > l && b > t && (r - l) as i64 * (b - t) as i64 * 2 < (screen.2 - screen.0) as i64 * (screen.3 - screen.1) as i64);

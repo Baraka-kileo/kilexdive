@@ -800,7 +800,7 @@ impl Shown {
             ticked: now, came: now, going: false, covering, aside: Aside::default(),
             glass: Glass::behind((x, y, x + size.0, y + size.1)), looked: now, changed: false, body: None,
             open: if stay.is_some() { height } else { LINE + PAD.1 * 2. }, landing: None, drawn: -1,
-            read: Duration::ZERO, rested: Duration::ZERO, home: ((left + right) / 2, top + (24. * unit) as i32),
+            read: Duration::ZERO, rested: Duration::ZERO, home: crate::slips::beside_bar((left, top, right, bottom), (24. * unit) as i32),
             waits: stay.is_some() && WAITS.swap(false, Ordering::Relaxed), work: Work::default(), on_button: false,
         })
     }
@@ -1085,8 +1085,7 @@ fn place(screen: Bounds, (w, h): (i32, i32), unit: f32, not: Option<Bounds>) -> 
     let mut busy = crate::notes::areas();
     busy.extend(crate::slips::areas());
     // The notch is left out of the picture, so its place looks empty.
-    let (centre, half) = ((left + right) / 2, (208. * unit) as i32);
-    busy.push((centre - half, top, centre + half, top + (crate::placement::NOTCH as f32 * unit) as i32));
+    busy.push(crate::slips::bar_room(screen, (208. * unit) as i32, (crate::placement::NOTCH as f32 * unit) as i32));
     busy.extend(crate::bubble::bubble_area());
     busy.extend(not);
     if let Some((x, y)) = crate::input::cursor_pos() {

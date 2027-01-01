@@ -86,12 +86,12 @@ pub fn ensure_not_confirm_dialog(target_hwnd: isize) -> Result<()> {
     }
     if target_hwnd != 0 && target_hwnd == active {
         return Err(anyhow!(
-            "Blocked: synthetic input cannot target BUA Dive's active Confirm dialog."
+            "Blocked: synthetic input cannot target Doable's active Confirm dialog."
         ));
     }
     if crate::screenshot::foreground_hwnd() == Some(active) {
         return Err(anyhow!(
-            "Blocked: synthetic input paused while BUA Dive's Confirm dialog is awaiting human approval."
+            "Blocked: synthetic input paused while Doable's Confirm dialog is awaiting human approval."
         ));
     }
     Ok(())

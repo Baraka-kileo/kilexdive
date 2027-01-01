@@ -388,7 +388,9 @@ fn run_with_config(
     }
 
     // Auto-start true always-listening mode as soon as local STT is ready!
-    if engine.is_some() && cfg.always_listening {
+    // Only once: a changed setting loads everything again, and must not turn the microphone on.
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if engine.is_some() && cfg.always_listening && !STARTED.swap(true, Ordering::SeqCst) {
         listening_flag.store(true, Ordering::SeqCst);
     }
 
@@ -1143,10 +1145,7 @@ fn run_continuous_listening(
                     }
                     if stop {
                         if !cfg!(target_os = "linux") || speech_epoch == hub.cancel_epoch() {
-                            #[cfg(target_os = "linux")]
                             tracing::info!("Voice cancel keyword detected");
-                            #[cfg(not(target_os = "linux"))]
-                            tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                             hub.request_cancel();
                         }
                     } else if steering {
@@ -1230,12 +1229,10 @@ fn run_continuous_listening(
                                         break;
                                     }
                                     tracing::info!(
-                                        "Voice steer ({} words, {:?}, rev={}): full={:?} delta={:?}",
+                                        "Voice steer ({} words, {:?}, rev={})",
                                         word_count,
                                         signal,
-                                        steerer.revision(),
-                                        full,
-                                        delta
+                                        steerer.revision()
                                     );
                                     let mut ev = SteerEvent::voice_partial(full, delta, word_count)
                                         .in_session(session)
@@ -1418,8 +1415,8 @@ fn run_continuous_listening(
                     #[cfg(not(target_os = "linux"))]
                     {
                         tracing::info!(
-                            "Voice utterance finalized: {:?} (speaker={:?}, echo={})",
-                            chosen,
+                            "Voice utterance finalized: {} words (speaker={:?}, echo={})",
+                            chosen.split_whitespace().count(),
                             spk,
                             echo
                         );

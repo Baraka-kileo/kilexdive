@@ -7,6 +7,18 @@ const MOVED: i32 = 40;
 /// How long their hands must be still before the job goes on.
 pub const QUIET: Duration = Duration::from_secs(2);
 
+/// The user writes in our bar.
+static IN_BAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn writing_in_bar(on: bool) {
+    IN_BAR.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// The keys belong to the user now. A box that was left open stops nothing for long.
+pub(crate) fn bar_has_keys() -> bool {
+    IN_BAR.load(std::sync::atomic::Ordering::Acquire) && platform::idle() < Duration::from_secs(8)
+}
+
 #[derive(Debug, Default)]
 pub struct Hands {
     /// Where the pointer was after our last step.
@@ -52,6 +64,7 @@ impl Hands {
 
     /// Whether the user moved the mouse or typed since the last `rest`, and still did a moment ago.
     pub fn are_busy(&mut self) -> bool {
+        if bar_has_keys() { return true; }
         // The first step of a job never waits.
         let Some(anchor) = self.anchor else {
             self.rest();

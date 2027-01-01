@@ -1084,6 +1084,30 @@ impl AppConfig {
         self.provider == ProviderKind::Codex && self.codex_fast
     }
 
+    /// The card under "Speed" that fits what is set: 0 careful, 1 balanced, 2 fast. `None` for a mix of the user's own.
+    pub fn speed(&self) -> Option<usize> {
+        let quick = self.realtime_mode || self.speculative_thought_nav;
+        match self.reasoning_effort {
+            ReasoningEffort::High | ReasoningEffort::XHigh if !quick => Some(0),
+            ReasoningEffort::Low if !quick => Some(1),
+            ReasoningEffort::None if self.realtime_mode && self.speculative_thought_nav => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Changes only how fast it works. What costs more of a plan, and the small models, stay as they are.
+    pub fn set_speed(&mut self, card: usize) {
+        let fast = card == 2;
+        self.reasoning_effort = match card { 0 => ReasoningEffort::High, 1 => ReasoningEffort::Low, _ => ReasoningEffort::None };
+        self.ultra_fast_mode = fast;
+        self.realtime_mode = fast;
+        self.speculative_thought_nav = fast;
+        if fast {
+            // Without this nothing can open early.
+            self.streaming_execution = true;
+        }
+    }
+
     /// Toggles the master Ultra-Fast preset across all low-latency settings at once.
     pub fn set_ultra_fast_mode(&mut self, enabled: bool) {
         self.ultra_fast_mode = enabled;

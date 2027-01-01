@@ -2441,6 +2441,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     (cfg.hide_notch, cfg.speech_only_notch)
                 };
                 let mut notch_hidden = notch_visibility();
+                let mut asks_first = pulse_deps.config.read().confirm_dialog_enabled;
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     // The face on Home blinks now and then.
@@ -2479,6 +2480,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                             s.cfg_snapshot.hide_notch = hidden.0;
                             s.cfg_snapshot.speech_only_notch = hidden.1;
                         });
+                    }
+                    // So can a question on the screen, with "Full control".
+                    let asks = pulse_deps.config.read().confirm_dialog_enabled;
+                    if std::mem::replace(&mut asks_first, asks) != asks {
+                        pulse_handle.update(move |s, _| s.cfg_snapshot.confirm_dialog_enabled = asks);
                     }
                     #[cfg(target_os = "linux")]
                     let needs_pulse = {

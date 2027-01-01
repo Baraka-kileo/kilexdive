@@ -361,7 +361,7 @@ async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCas
         }
         let began = Instant::now();
         let mut later = harness.hub.subscribe();
-        let (count, end) = harness.replay(&saved, "saved-job-test", 1, cfg, &mut snap, &mut buadive_cursor::Hands::default(), &mut later).await;
+        let (count, end) = harness.replay(&saved, "saved-job-test", 1, cfg, &mut snap, &mut buadive_cursor::Hands::default(), &mut later, &|_| false).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let st = window.state();
         let written = st.submitted_text == "hello there" && st.turbo_enabled;

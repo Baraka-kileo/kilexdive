@@ -402,8 +402,7 @@ impl Screen {
             .unwrap_or_else(|_| vec![128; (cols * rows * 4) as usize]);
         let mut busy: Vec<Bounds> = crate::caption::area().into_iter().chain(crate::bubble::bubble_area()).collect();
         // The notch, which is left out of captures.
-        let (centre, half) = ((left + right) / 2, (260. * unit) as i32);
-        busy.push((centre - half, top, centre + half, top + (NOTCH as f32 * unit) as i32));
+        busy.push(crate::slips::bar_room((left, top, right, bottom), (260. * unit) as i32, (NOTCH as f32 * unit) as i32));
         if let Some((x, y)) = crate::input::cursor_pos() {
             busy.push((x - 12, y - 12, x + 30, y + 36));
         }

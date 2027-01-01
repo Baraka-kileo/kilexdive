@@ -59,9 +59,17 @@ fn run(rx: mpsc::Receiver<Option<String>>) {
             let Some(image) = render(&history, width) else {
                 break;
             };
+            // Notes lie in the same corner. The messages go above them.
+            let (x, high) = (right - width - 16, image.height() as i32);
+            let mut y = bottom - high - 64;
+            let mut notes = crate::slips::areas();
+            notes.sort_by_key(|n| -n.3);
+            for n in notes.into_iter().filter(|n| n.2 > x && n.0 < right) {
+                if n.1 < y + high && n.3 > y { y = n.1 - high - 10; }
+            }
             panel.present(
-                right - width - 16,
-                (bottom - image.height() as i32 - 64).max(top),
+                x,
+                y.max(top),
                 &image,
                 1.,
             );

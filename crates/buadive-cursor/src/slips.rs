@@ -95,6 +95,30 @@ pub fn notch_at(place: Option<(Bounds, f32)>) {
     }
 }
 
+/// Whether the bar is in the lower half of its screen.
+fn is_low(bar: Bounds) -> bool {
+    monitor_at((bar.0 + bar.2) / 2, (bar.1 + bar.3) / 2).is_some_and(|m| bar.1 + bar.3 > m.1 + m.3)
+}
+
+/// The part of a screen that belongs to the bar: at the top, or around it when it is at the bottom.
+pub(crate) fn bar_room(screen: Bounds, half: i32, high: i32) -> Bounds {
+    let (left, top, right, bottom) = screen;
+    let centre = (left + right) / 2;
+    match *NOTCH.lock() {
+        Some((bar, _)) if bar.0 < right && bar.2 > left && is_low(bar) => (centre - half, bar.1.min(bottom - high), centre + half, bottom),
+        _ => (centre - half, top, centre + half, top + high),
+    }
+}
+
+/// Just beside the bar, on the side of the work.
+pub(crate) fn beside_bar(screen: Bounds, away: i32) -> (i32, i32) {
+    let centre = (screen.0 + screen.2) / 2;
+    match *NOTCH.lock() {
+        Some((bar, _)) if bar.0 < screen.2 && bar.2 > screen.0 && is_low(bar) => (centre, bar.1 - away / 2),
+        _ => (centre, screen.1 + away),
+    }
+}
+
 /// Whether a click would land on a note now, because the user's mouse is on it.
 static TAKES: AtomicBool = AtomicBool::new(false);
 /// Until when notes take no clicks at all, because one of ours is on its way.
@@ -413,7 +437,9 @@ impl Top {
         let (l, t, r, b) = (notch.0 as f32, notch.1 as f32, notch.2 as f32, notch.3 as f32);
         let row = (b - t).min(42. * scale);
         let side = row.min(34. * scale);
-        let y = t + (row - side) * 0.5;
+        let low = is_low(notch);
+        // A bar at the bottom grows upwards, so its lowest line stays where it is.
+        let y = if low { b - row } else { t } + (row - side) * 0.5;
         match &self.mode {
             Mode::Gone => [r - side, y, side, side],
             Mode::Drop => [r + APART * scale, y, side, side],
@@ -423,7 +449,8 @@ impl Top {
                 let screen = monitor_at((notch.0 + notch.2) / 2, notch.1).unwrap_or(notch);
                 let edge = 8. * scale;
                 let x = ((l + r - w * scale) * 0.5).min(screen.2 as f32 - edge - w * scale).max(screen.0 as f32 + edge);
-                [x, b + APART * scale, w * scale, h * scale]
+                let y = if low { (t - (APART + h) * scale).max(screen.1 as f32 + edge) } else { b + APART * scale };
+                [x, y, w * scale, h * scale]
             }
         }
     }
@@ -679,8 +706,9 @@ impl Desk {
             Mode::Open => {
                 let away: Vec<Note> = listed.into_iter().filter(|n| !self.slips.iter().any(|s| s.id == n.id && s.leaving.is_none())).collect();
                 let (notch, ..) = home();
-                let low = monitor_at((notch.0 + notch.2) / 2, notch.1).map_or(900, |m| m.3);
-                sheet_of(&away, (((low - notch.3) as f32 / scale) - 70.).clamp(200., TALLEST), scale)
+                let screen = monitor_at((notch.0 + notch.2) / 2, notch.1).unwrap_or((0, 0, 1600, 900));
+                let room = if is_low(notch) { notch.1 - screen.1 } else { screen.3 - notch.3 };
+                sheet_of(&away, ((room as f32 / scale) - 70.).clamp(200., TALLEST), scale)
             }
             Mode::Remind(id) => self.notes.iter().find(|n| &n.id == id).and_then(|n| reminder_of(n, scale)),
             _ => None,
@@ -1048,6 +1076,16 @@ mod tests {
         // A slow frame does not throw it away.
         for _ in 0..40 { spring(&mut at, &mut speed, 0., 0.05); }
         assert!(at.abs() < 1., "{at}");
+    }
+
+    #[test]
+    fn what_hangs_on_the_bar_stays_on_the_screen() {
+        let screen = crate::panel::active_monitor();
+        let centre = (screen.0 + screen.2) / 2;
+        for (bar, low) in [((centre - 60, screen.1 + 6, centre + 60, screen.1 + 32), false), ((centre - 60, screen.3 - 80, centre + 60, screen.3 - 54), true)] {
+            if monitor_at(centre, bar.1).is_none() { return; }
+            assert_eq!(is_low(bar), low);
+        }
     }
 
     /// Real windows on the build computer. It writes to the notes file, so it only runs there.

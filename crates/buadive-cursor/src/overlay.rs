@@ -198,11 +198,11 @@ fn travel(far: f32) -> f32 {
     (80. + 30. * (1. + far / 24.).log2()) / 1.3
 }
 
-/// Just below the notch.
+/// Just beside the notch.
 fn home() -> (f32, f32) {
-    let (left, top, right, _) = active_monitor();
-    let (x, y) = ((left + right) / 2, top + 20);
-    (x as f32, top as f32 + 40. * unit_at(x, y))
+    let screen = active_monitor();
+    let (x, y) = crate::slips::beside_bar(screen, (40. * unit_at((screen.0 + screen.2) / 2, screen.1 + 20)) as i32);
+    (x as f32, y as f32)
 }
 
 struct Motion {

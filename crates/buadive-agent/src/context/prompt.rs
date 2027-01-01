@@ -5,27 +5,9 @@ const CONTROLS: &str = r#"You plan actions for a Windows UI Automation renderer.
 {"steps":[{"tool":"click","args":{"id":"e1"}}]}
 Available tools: type_text {id,text,clear,press_enter}, click {id}, toggle {id}, select {id}, hotkey {keys}, scroll {id,direction,amount}, inspect {}, done {summary}. Replace sample IDs with current IDs. Include done last for a deterministic batch. If a control is missing, inspect once. Never repeat an action already completed. Do not submit, send or finish on partial speech. Report a blocker truthfully if stuck."#;
 
-const ADDENDUM_PAINT: &str = r#"[APP GUIDE: MS PAINT]
-BUILD -> VERIFY -> POLISH: Click {"name":"Pencil"} + Black swatch -> ONE draw_strokes call with watertight closed geometry sharing exact vertices (smooth:false for straight architecture, smooth:true for curves) -> click {"name":"Fill"} grouped by color (click swatch ONCE then all interior centers of that color). Never append done to a drawing batch; inspect the automatic 360p verification screenshot first."#;
-
-const ADDENDUM_CANVAS: &str = r#"[APP GUIDE: EXCALIDRAW / CANVAS]
-Use editable native shapes (aligned rectangles, ellipses, straight line segments with smooth:false). Excalidraw single-key tool shortcuts work 100% reliably even when toolbar buttons are off-tree: `1`=Selection, `2`=Rectangle, `4`=Ellipse, `5`=Arrow, `6`=Line, `8`=Text, `Escape`=exit text/deselect. Excalidraw returns to Selection after each shape, so choose the tool before every `drag`. To label a box cleanly, press `8`, click the box center, `type_text`, then `hotkey("escape")`. Clear+draw in one sweep: [click(canvas), hotkey("ctrl+a"), hotkey("delete"), ...]. Use exact [RECENT CANVAS SHAPES] L/R/center coords for connectors. Draw enclosing frames with transparent fill or Send to back (Ctrl+Shift+[). To paste an image file from Downloads: clipboard_copy_files(as_image:true) -> focus -> ctrl+v. Never append done before visual verification."#;
-
-const ADDENDUM_BLENDER: &str = r#"[APP GUIDE: BLENDER]
-Dismiss splash with hotkey("escape"). Orbit with drag(button:"middle",dx,dy); pan with shift+middle; zoom with ctrl+middle. To build a detailed colored 3D model in 1 turn: hotkey("escape") -> hotkey("ctrl+pageup") (Scripting) -> hotkey("alt+n",x,y) -> clipboard_write(bpy script with Principled BSDF materials, paste:true) -> hotkey("alt+p",x,y) -> hotkey("ctrl+pagedown") (Layout) -> hotkey("z") -> hotkey("2") (Material Preview) -> hotkey("home")."#;
-
-const ADDENDUM_DOCS: &str = r#"[APP GUIDE: GOOGLE DOCS]
-New blank doc: open_url("https://docs.new"), click canvas (y=doc_top+420). Paste bulk text via clipboard_write(paste:true) instead of char-by-char typing. Before pasting a copied URL, confirm via clipboard_read if unsure that it's the requested video/page (not a homepage). Once DOM shows "Document status: Saving" or "Saved" after Ctrl+V, the paste succeeded — NEVER paste repeatedly! Download PDF in 1 batch: [click("File"), wait(250), hotkey("d"), wait(250), hotkey("p"), wait(1800), list_files(path:"Downloads",query:".pdf",sort:"newest")]."#;
-
-const ADDENDUM_WHATSAPP: &str = r#"[APP GUIDE: WHATSAPP WEB]
-Switch with switch_tab(target:"whatsapp",fallback_url:"https://web.whatsapp.com/"). If waiting for WhatsApp Web to load, use wait_for:"Chat list|Search or start a new chat" (never "WhatsApp chats"). Never click bottom-left btn "You" profile icon! Scan visible chat rows first (e.g. "(You)"), else click "Search or start a new chat". Send downloaded file cleanly in 1 batch: [click(chat_id), wait(250), clipboard_copy_files(paths,paste:true), wait(wait_for:"Add a caption",ms:5000), click(name:"Send")]."#;
-
-const ADDENDUM_GAMES: &str = r#"[APP GUIDE: TIMED GAMES]
-Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), wait(wait_for_button:"DESCEND ▼|SURFACE ▲",ms:7500), click(one_of:"DESCEND ▼|SURFACE ▲"), wait(wait_for:"Your answer|Come back tomorrow|Share results",ms:6500)]. Chess: [click(from), click(to), wait(until_change:true,ms:3500)]; verify checkmate before reporting winner."#;
-
 /// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
 /// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
-const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
+const SYSTEM_PROMPT: &str = r#"You are Doable, an ultra-fast native Windows desktop automation agent.
 You control the user's Windows PC via Windows UI Automation (UIA) DOM elements.
 
 ANSWER FORMAT
@@ -275,32 +257,6 @@ pub fn core_system_prompt() -> &'static str {
     system_prompt()
 }
 
-/// Returns concise lazy app-specific guidance ONLY when the foreground app or user goal matches,
-/// keeping routine desktop turns free of Paint/Blender/Docs/Game prompt bloat.
-pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String {
-    let hay = format!("{} {} {}", proc_name, win_title, goal).to_ascii_lowercase();
-    let mut parts: Vec<&'static str> = Vec::new();
-    if hay.contains("mspaint") || hay.contains("ms paint") || hay.contains("paint") {
-        parts.push(ADDENDUM_PAINT);
-    }
-    if hay.contains("excalidraw") || hay.contains("figma") || hay.contains("miro") || hay.contains("draw.io") || hay.contains("canvas") {
-        parts.push(ADDENDUM_CANVAS);
-    }
-    if hay.contains("blender") || hay.contains("3d model") {
-        parts.push(ADDENDUM_BLENDER);
-    }
-    if hay.contains("google docs") || hay.contains("docs.google") || hay.contains("docs.new") || hay.contains("essay") {
-        parts.push(ADDENDUM_DOCS);
-    }
-    if hay.contains("whatsapp") {
-        parts.push(ADDENDUM_WHATSAPP);
-    }
-    if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
-        parts.push(ADDENDUM_GAMES);
-    }
-    parts.join("\n")
-}
-
 pub fn controls_prompt() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| localized(CONTROLS, &[("Windows UI Automation renderer", "macOS Accessibility renderer")]));
     &TEXT
@@ -420,6 +376,8 @@ mod job_rules_tests {
         }
         // Every line costs tokens on every request. Take one out when adding one.
         assert!(SYSTEM_PROMPT.chars().count() <= 13182);
+        // What is added to it costs the same.
+        assert!(system_prompt().chars().count() <= 13600, "{}", system_prompt().chars().count());
         for (from, _) in SYSTEM_ON_MAC.iter().take(6) {
             assert!(SYSTEM_PROMPT.contains(from), "no longer in the prompt: {from}");
         }

@@ -259,7 +259,7 @@ pub(crate) fn switched(from: &str, to: &str, transcript: &Transcript) -> String 
 
 pub(crate) fn restored(saved_at: i64, transcript: &Transcript) -> String {
     format!(
-        "[RESTORED SESSION]\nBUA Dive restarted. This is the session saved {}. Use it for follow-ups only; never replay, submit or resume from it alone, and check live targets.\n{}\n",
+        "[RESTORED SESSION]\nDoable restarted. This is the session saved {}. Use it for follow-ups only; never replay, submit or resume from it alone, and check live targets.\n{}\n",
         age(saved_at),
         transcript.render(10_000, true)
     )

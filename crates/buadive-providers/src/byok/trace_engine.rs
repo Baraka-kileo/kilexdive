@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const CLIENT_NAME: &str = "BUA Dive";
+const CLIENT_NAME: &str = "Doable";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// How long Trace Engine gets to start after it is opened.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -283,7 +283,7 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         assert!(seen[0].starts_with("POST /oauth/device_authorization "));
-        assert!(seen[0].ends_with(r#"{"client_name":"BUA Dive"}"#));
+        assert!(seen[0].ends_with(r#"{"client_name":"Doable"}"#));
         assert!(seen[1].starts_with("POST /oauth/token "));
         assert!(seen[1].contains("dev-1") && seen[1].contains(DEVICE_GRANT));
         assert!(!seen[1].to_ascii_lowercase().contains("origin:"));
