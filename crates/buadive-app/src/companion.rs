@@ -3254,7 +3254,7 @@ mod tests {
             state.permissions = settings::permissions::Permissions::preview(allowed);
             let mut rt = preview_runtime(state, size, 1.);
             rt.frame(0.);
-            rt.click("section-5");
+            rt.click("section-6");
             rt.frame(0.1);
             assert!(rt.find("permission-ScreenCapture").is_some());
             assert_eq!(rt.find("permission-reset-ScreenCapture").is_some(), !allowed);

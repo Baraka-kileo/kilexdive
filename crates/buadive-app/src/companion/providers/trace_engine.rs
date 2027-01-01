@@ -195,7 +195,7 @@ mod tests {
     fn nothing_is_saved_after_cancelling_or_leaving() {
         let leave: [fn(&mut rune::Runtime<CompanionState>); 6] = [
             |rt| rt.click("cancel-trace-engine"),
-            |rt| rt.click("section-1"),
+            |rt| rt.click("section-2"),
             |rt| rt.state.tab = ActiveTab::Timeline,
             |rt| rt.state.cfg_snapshot.provider = ProviderKind::GeminiByok,
             |rt| rt.state.setup_page = Some(0),
