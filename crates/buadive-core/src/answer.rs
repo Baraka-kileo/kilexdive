@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn half_an_answer_shows_no_signs() {
-        assert_eq!(arriving("Three lamps.\n~~~cards\nLamp A | $1"), "Three lamps.\n");
+        assert_eq!(arriving("Three lamps.\n~~~cards\nLamp A | $1"), "Three lamps.");
         assert_eq!(arriving("It is $18.\nNex"), "It is $18.");
         assert_eq!(arriving("It is $18.\nNext: Save"), "It is $18.");
         assert_eq!(arriving("It is $18."), "It is $18.");

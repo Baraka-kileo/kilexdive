@@ -357,7 +357,13 @@ async fn saved_job_tests(harness: &AgentHarness, cfg: &AppConfig) -> Vec<TestCas
         let mut snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
         if already_on {
             let _ = harness.executor.execute("toggle", &serde_json::json!({"name": "Enable Turbo"}), snap.as_ref(), cfg).await;
-            snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
+            // The switch tells that it is on a moment later, and only then does this test begin.
+            for _ in 0..20 {
+                snap = harness.executor.uia.snapshot_window(window.hwnd, 40).await.ok();
+                let on = |s: &buadive_uia::UiSnapshot| s.find_node(None, Some("Enable Turbo")).and_then(|n| n.state.as_deref()).is_some_and(|s| s.split(',').any(|s| s == "checked"));
+                if snap.as_ref().is_some_and(on) { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         let began = Instant::now();
         let mut later = harness.hub.subscribe();

@@ -15,3 +15,9 @@ Card pictures: the page's own picture, only if our search led to that page; othe
 strict filter, and the card says which site the picture is from.
 
 Later, as its own task: a locked page for an answer that no ready style fits.
+
+## Learned
+
+- Bing keeps what it marks "explicit" on its own addresses, also with the strict filter. Only `mm.bing.net` is used.
+- Three cards of 228 fit beside each other on Home. At 230 the third one drops to the next row.
+- The AT-SPI state of a switch arrives a moment after the click. The live test waits for it.

@@ -81,7 +81,7 @@ fn picture_card(s: &CompanionState, n: usize, card: &Card) -> El {
         _ => None,
     };
     let lines = [(card.note.clone(), text_muted()), (site(&card.url), text_dim()), (from.unwrap_or_default(), text_dim())];
-    let all = col().key(format!("card-{n}")).w(230.).radius(16.).clip_rounded(16.).fill(bg_surface()).border(1., border_subtle()).child(top)
+    let all = col().key(format!("card-{n}")).w(228.).radius(16.).clip_rounded(16.).fill(bg_surface()).border(1., border_subtle()).child(top)
         .child(col().w_full().px(13.).pt(10.).pb(12.).gap(2.).child(col().w_full().min_w(0.).child(say(card.name.clone(), 14.5, 580., text_primary()).wrap()))
             .children(lines.into_iter().filter(|(l, _)| !l.is_empty()).map(|(l, color)| col().w_full().min_w(0.).child(say(l, 13., 440., color).wrap()))));
     if card.url.is_empty() { return all; }

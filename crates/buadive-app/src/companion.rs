@@ -2749,7 +2749,7 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     state.show_example(screen);
     let w_pt = 1180.0f32;
     // Long pages are shown whole.
-    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
+    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn" | "answer") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
     let scale = 1.5f32;
     let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
         Ok(value) => {
