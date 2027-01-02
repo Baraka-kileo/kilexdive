@@ -38,8 +38,11 @@ impl Task {
     /// It ended with a question to the user, so it did not fail.
     pub fn asks(&self) -> bool { self.ok == Some(false) && self.answer.trim_end().ends_with('?') }
 
+    /// It was stopped, and the answer says no more than that.
+    pub fn only_stopped(&self) -> bool { self.ok == Some(false) && self.answer.trim().trim_end_matches('.').eq_ignore_ascii_case("cancelled by user") }
+
     /// The user only told a rule. It is in the memory, and there is no work to look back at.
-    fn only_told_a_rule(&self) -> bool { !self.done.is_empty() && self.done.iter().all(|d| d.tool == "memory_save") }
+    pub fn only_told_a_rule(&self) -> bool { !self.done.is_empty() && self.done.iter().all(|d| d.tool == "memory_save") }
 }
 
 const MOST: usize = 200;

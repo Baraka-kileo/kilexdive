@@ -12,10 +12,11 @@ use rune::{Align, Side};
 impl CompanionState {
     pub(super) fn new_task(&mut self) {
         self.tab = ActiveTab::Home;
-        (self.p.sure, self.p.picker, self.p.folded) = (None, None, false);
-        self.p.folds.clear();
+        (self.p.sure, self.p.picker) = (None, None);
         // A task that runs stays in view: it can be changed there, or stopped.
         if !self.live_status.running { self.p.watching = false; }
+        self.p.talk_from = Utc::now();
+        self.p.before.clear();
         self.goal_edit.focused = true;
     }
 
@@ -27,9 +28,9 @@ impl CompanionState {
 
     pub(super) fn open_task(&mut self, id: &str) {
         self.tab = ActiveTab::Activity;
-        (self.p.task_open, self.p.sure, self.p.picker, self.p.folded, self.details) = (Some(id.to_owned()), None, None, false, false);
-        self.p.folds.clear();
-        self.p.shots.clear();
+        (self.p.task_open, self.p.sure, self.p.picker, self.details) = (Some(id.to_owned()), None, None, false);
+        // What is in view on Home stays, unless many pictures have come together.
+        if self.p.shots.len() > 200 { self.p.shots.clear(); }
         self.load_shots(Some(id));
         self.load_cards(Some(id));
     }
@@ -356,14 +357,20 @@ pub(super) fn done_of(step: &Step) -> Done {
 }
 
 fn path_of(t: &Task) -> Vec<Done> {
-    if t.done.is_empty() { t.steps.iter().map(done_of).collect() } else { t.done.clone() }
+    if !t.done.is_empty() { return t.done.clone(); }
+    let old: Vec<Done> = t.steps.iter().filter(|s| !s.ai).map(done_of).collect();
+    if !old.is_empty() { return old; }
+    if t.ok.is_none() { return old; }
+    // Nothing was done on the computer. That is a step too, so no message is without its path.
+    let (tool, words) = if t.ok == Some(true) { ("ai", "Answered you. Nothing was changed on the computer") } else if t.asks() { ("ai", "Asked you something") } else { ("stop", "Stopped before the first step") };
+    vec![Done { id: String::new(), tool: tool.into(), say: i18n::say(words).to_string(), app: String::new(), ms: t.ms, ok: true }]
 }
 
 fn tool_sign(tool: &str) -> &'static Icon {
     match tool {
         "open_url" | "research" => &I_GLOBE, "open_app" | "switch_tab" | "window_control" | "list_apps" | "list_windows" => &I_WINDOW, "open_path" | "read_file" | "list_files" | "recycle_files" => &I_FOLDER,
         "type_text" | "set_value" | "clipboard_write" => &I_TYPE, "hotkey" => &I_KEY, "scroll" => &I_DOWN, "toggle" => &I_GEAR, "screenshot" | "inspect" | "read_page" | "snippet" => &I_EYE,
-        "draw" | "draw_strokes" | "note" | "highlight" | "annotate_screen" => &I_PEN, "ai" | "memory_save" | "memory_search" | "memory_read" => &I_BRAIN, _ => &I_TAP,
+        "draw" | "draw_strokes" | "note" | "highlight" | "annotate_screen" => &I_PEN, "ai" | "memory_save" | "memory_search" | "memory_read" => &I_BRAIN, "stop" => &I_STOP, _ => &I_TAP,
     }
 }
 
@@ -405,15 +412,16 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
     let mut all = col().w_full();
     for (n, part) in parts.iter().enumerate() {
         let more = &part[1..];
-        // While it works, the newest part shows by itself what is done.
-        let open = !more.is_empty() && s.p.folds.get(&n).copied().unwrap_or(now.is_some() && n + 1 == parts.len());
+        // Everything is open, except in a very long path. There, the newest part is, while it works.
+        let open = !more.is_empty() && s.p.folds.get(&(t.id.clone(), n)).copied().unwrap_or(steps.len() <= 24 || now.is_some() && n + 1 == parts.len());
         let whole: u64 = part.iter().map(|d| d.ms).sum();
         let about = about_step(&part[0], if open { part[0].ms } else { whole });
         let words = col().grow(1.).shrink().min_w(0.).child(say(part[0].say.clone(), 15., 500., if part[0].ok { text_primary() } else { bad() }).wrap()).children((!about.is_empty()).then(|| quiet(about)));
+        let of = (t.id.clone(), n);
         let mut head = row().key(format!("step-{n}")).w_full().min_h(40.).px(8.).py(3.).gap(12.).items_center().radius(10.).child(words);
         if !more.is_empty() {
             head = head.child(say(format!("{} more", more.len()), 13., 430., text_dim())).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
-                .hover(bg_surface()).role("button").label(part[0].say.clone()).on_press(move |s: &mut CompanionState| { s.p.folds.insert(n, !open); });
+                .hover(bg_surface()).role("button").label(part[0].say.clone()).on_press(move |s: &mut CompanionState| { s.p.folds.insert(of.clone(), !open); });
         }
         // Folded, it shows how this part ended.
         let seen = if open { &part[..1] } else { part };
@@ -423,7 +431,7 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
             row().w_full().min_h(34.).py(3.).gap(10.).items_center().child(icon(tool_sign(&one.tool), 15.).color(if one.ok { text_dim() } else { bad() }))
                 .child(say(one.say.clone(), 14., 430., text_muted()).shrink().min_w(0.).wrap()).child(el().grow(1.)).children((!about.is_empty()).then(|| quiet(about))).children(shot(s, &one.id, 72.))
         })));
-        let sign = icon(tool_sign(&part[0].tool), 17.).color(if part.iter().all(|d| d.ok) { good() } else { text_muted() });
+        let sign = icon(tool_sign(&part[0].tool), 17.).color(if part.iter().all(|d| d.ok) && !matches!(part[0].tool.as_str(), "ai" | "stop") { good() } else { text_muted() });
         all = all.child(path(n, sign, col().w_full().pb(10.).child(row().w_full().gap(10.).items_start().child(head.shrink().min_w(0.)).children(small)).children(tools)));
     }
     if let Some(now) = now {
@@ -530,22 +538,33 @@ impl CompanionState {
     /// Brings the pictures of a task, or of the one on Home, without holding up the window.
     pub(super) fn load_shots(&mut self, task: Option<&str>) {
         let Some(app) = self.app_handle.clone() else { return };
-        let of = match task { Some(id) => self.p.tasks.iter().find(|t| t.id == id), None => self.p.now.as_ref() };
-        let ids: Vec<String> = of.map(|t| t.done.iter().map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect()).unwrap_or_default();
+        let of: Vec<&Task> = match task { Some(id) => self.p.tasks.iter().filter(|t| t.id == id).collect(), None => self.p.now.iter().chain(self.p.before.iter().rev()).collect() };
+        // Old ones may have no picture any more. They are not looked for again and again.
+        let ids: Vec<String> = of.iter().flat_map(|t| &t.done).take(120).map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect();
+        let ids: Vec<String> = if task.is_some() { ids } else { ids.into_iter().filter(|id| !self.p.no_shot.contains(id)).collect() };
         if ids.is_empty() { return; }
         std::thread::spawn(move || {
-            let found: Vec<(String, rune::Pixels)> = ids.into_iter().filter_map(|id| Some((id.clone(), pixels_of(&buadive_core::done::read_picture(&id)?, SMALL_SHOT)?))).collect();
-            if !found.is_empty() { app.update(move |s, _| s.p.shots.extend(found)); }
+            let (mut found, mut none) = (Vec::new(), Vec::new());
+            for id in ids {
+                match buadive_core::done::read_picture(&id).and_then(|jpeg| pixels_of(&jpeg, SMALL_SHOT)) { Some(p) => found.push((id, p)), None => none.push(id) }
+            }
+            if found.is_empty() && none.is_empty() { return; }
+            app.update(move |s, _| {
+                s.p.shots.extend(found);
+                // The picture of a running job may still be on its way to the disk.
+                if !s.live_status.running { s.p.no_shot.extend(none); }
+            });
         });
     }
 }
 
-/// The steps are there until they are folded.
-fn shows_steps(s: &CompanionState) -> bool { !s.p.folded }
+/// The steps are there until this one task is closed by hand.
+fn shows_steps(s: &CompanionState, t: &Task) -> bool { !s.p.closed.contains(&t.id) }
 
-fn fold(s: &CompanionState, words: El, key: &'static str) -> El {
+fn fold(s: &CompanionState, t: &Task, words: El, key: &'static str) -> El {
+    let (open, id) = (shows_steps(s, t), t.id.clone());
     row().key(key).min_h(38.).px(8.).gap(8.).items_center().radius(10.).hover(bg_surface()).role("button").label("Show or hide the steps")
-        .on_press(|s: &mut CompanionState| s.p.folded = !s.p.folded).child(words).child(icon(if !s.p.folded { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
+        .on_press(move |s: &mut CompanionState| if !s.p.closed.remove(&id) { s.p.closed.insert(id.clone()); }).child(words).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
 }
 
 /// While it works: the live picture of the window, and below it the path so far.
@@ -572,21 +591,22 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let goal = if running && !s.live_status.goal.trim().is_empty() { &s.live_status.goal } else { &t.goal };
     let now = if s.live_status.tool_text.trim().is_empty() { &s.live_status.status_text } else { &s.live_status.tool_text };
     let now = if now.trim().is_empty() { "Thinking" } else { now.trim() };
-    let mut inside = col().w_full()
-        .child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
+    let mut inside = col().w_full();
+    // All that was said before in this chat is above, each with its path and its reply.
+    if live { for old in &s.p.before { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); } }
+    inside = inside.child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
     if live { inside = inside.child(col().w_full().gap(10.).pb(14.).children(notices(s))); }
     if running {
         inside = inside.child(work(s, t, now));
     } else {
         let head = match t.ok {
             None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive("One moment", 15.))),
-            _ if t.steps.is_empty() && t.done.is_empty() => (t.ok != Some(true) && !t.asks()).then(|| el().px(8.).py(8.).child(say("It stopped here", 14.5, 560., bad()))),
-            ok => Some(fold(s, say(format!("{} {}", if ok == Some(true) || t.asks() { "Worked for" } else { "Stopped after" }, took(t.ms)), 14.5, 460., if ok == Some(true) || t.asks() { text_muted() } else { bad() }), "work-fold")),
+            ok => Some(fold(s, t, say(format!("{} {}{}", if ok == Some(true) || t.asks() { "Worked for" } else { "Stopped after" }, took(t.ms), match t.done.len() { 0 | 1 => String::new(), n => format!(" · {n} {}", i18n::say("steps")) }), 14.5, 460., if ok == Some(true) || t.asks() { text_muted() } else { bad() }), "work-fold")),
         };
         inside = inside.child(row().w_full().children(head));
         for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
-        if shows_steps(s) && !(t.steps.is_empty() && t.done.is_empty()) { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
-        if !t.answer.trim().is_empty() { inside = inside.child(el().w_full().px(8.).pt(14.).child(col().w_full().gap(8.).children(done_line(t)).child(answer_of(s, &t.answer)))); }
+        if t.ok.is_some() && shows_steps(s, t) { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+        if !t.answer.trim().is_empty() && !t.only_stopped() { inside = inside.child(el().w_full().px(8.).pt(14.).child(col().w_full().gap(8.).children(done_line(t)).child(answer_of(s, &t.answer)))); }
         let sources = buadive_core::done::sources(&t.answer, &t.done);
         if !sources.is_empty() {
             inside = inside.child(row().w_full().flex_wrap().px(8.).pt(12.).gap(7.).items_center().child(quiet("Sources")).children(sources.into_iter().map(|site| row().h(26.).px(10.).items_center().radius(8.).fill(bg_surface()).child(say(site, 12.5, 470., text_muted())))));
@@ -602,15 +622,35 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let dock = row().w_full().max_w(740.).pl(12.).pr(8.).py(7.).gap(3.).items_center().radius(27.).fill(bg_field()).border(1., border_subtle()).shadow(6., 24., Color::srgb(0).alpha(0.12))
         .child(el().grow(1.).shrink().min_w(0.).child(words_field(s, k, if running { "Add something, or change it" } else { "What next?" }, 38.))).child(talk_button(s)).child(end);
     col().w_full().grow(1.).shrink().min_h(0.).items_center()
-        .child(sheet(if live { "page-job" } else { "page-task" }, 796., inside))
+        .child(chat_sheet(if live { format!("page-job-{}", t.id) } else { "page-task".into() }, live && !s.p.before.is_empty(), 796., inside))
         .child(col().w_full().items_center().px(28.).pt(6.).pb(if running { 12. } else { 20. }).gap(7.).child(dock)
             .children(running.then(|| say(i18n::say("You can keep using your computer. Press Esc to stop."), 12.5, 430., text_dim()))))
+}
+
+fn said_before(s: &CompanionState, t: &Task) -> El {
+    let good = t.ok == Some(true) || t.asks();
+    let head = format!("{} {}{}", if good { "Worked for" } else { "Stopped after" }, took(t.ms), match t.done.len() { 0 | 1 => String::new(), n => format!(" · {n} {}", i18n::say("steps")) });
+    let mut all = col().w_full().child(row().w_full().justify_end().pl(90.).pb(18.).child(asked(&t.goal)))
+        .child(row().w_full().child(fold(s, t, say(head, 14.5, 460., if good { text_muted() } else { bad() }), "work-fold")));
+    if shows_steps(s, t) { all = all.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+    if !t.answer.trim().is_empty() && !t.only_stopped() {
+        let words = copied(t);
+        all = all.child(el().w_full().px(8.).pt(12.).child(answer_of(s, &t.answer)))
+            .child(row().w_full().pt(6.).child(button(Kind::Bare, Some(&I_COPY), "Copy", "job-copy", move |s| s.copy_text(&words, "the answer"))));
+    }
+    all
+}
+
+/// The page of a chat. With more than one message it opens at the newest and stays there while it grows.
+fn chat_sheet(key: String, at_end: bool, wide: f32, inside: El) -> El {
+    col().key(key).w_full().grow(1.).shrink().min_h(0.).items_center().scroll(if at_end { rune::ScrollSpec::stick_bottom() } else { rune::ScrollSpec::default() })
+        .child(inside.w_full().max_w(wide).px(34.).pt(30.).pb(44.))
 }
 
 /// What can be done with the answer.
 fn actions(s: &CompanionState, t: &Task, live: bool) -> El {
     let (words, note, save, again) = (copied(t), (copied(t), t.goal.clone()), t.id.clone(), t.goal.clone());
-    let answered = !t.answer.trim().is_empty();
+    let answered = !t.answer.trim().is_empty() && !t.only_stopped();
     row().w_full().flex_wrap().gap(2.).pt(10.)
         .children(answered.then(|| button(Kind::Bare, Some(&I_COPY), "Copy", "job-copy", move |s| s.copy_text(&words, "the answer"))))
         .children(answered.then(|| button(Kind::Bare, Some(&I_NOTE), "Keep", "job-keep", move |s| {
@@ -619,7 +659,7 @@ fn actions(s: &CompanionState, t: &Task, live: bool) -> El {
         })))
         .children((t.ok == Some(true) && !t.steps.is_empty() && !shortcuts_has(s, &t.goal)).then(|| button(Kind::Bare, Some(&I_BOLT), "Make a shortcut", "job-save", move |s| s.begin_shortcut(Some(save.clone())))))
         .child(button(Kind::Bare, Some(&I_AGAIN), if t.ok == Some(true) { "Do it again" } else { "Try again" }, "task-again", move |s| { s.tab = ActiveTab::Home; s.send(&again); }))
-        .children((!live).then(|| delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.tasks = activity::list(); s.p.task_open = None; })))
+        .children((!live).then(|| delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.before.retain(|t| t.id != *id); s.p.tasks = activity::list(); s.p.task_open = None; })))
 }
 
 /// A task of before, or the page where all of them can be searched.

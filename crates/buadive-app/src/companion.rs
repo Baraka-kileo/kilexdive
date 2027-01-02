@@ -1585,6 +1585,8 @@ impl CompanionState {
                 }
                 if let Err(e) = buadive_core::mine::forget_jobs() { tracing::warn!("{e}"); }
                 self.runs.clear();
+                self.p.before.clear();
+                self.p.talk_from = chrono::Utc::now();
                 self.selected_run_id = None;
                 self.pending_clear_recent.clear();
                 self.toast = Some(
@@ -2671,6 +2673,18 @@ impl CompanionState {
                 self.live_status.goal = "Open my morning pages".into();
                 self.live_status.tool_text = "Opening the calendar".into();
             }
+            "chat" => {
+                self.tab = ActiveTab::Home;
+                self.p.watching = true;
+                let mut asked = self.p.tasks[2].clone();
+                (asked.goal, asked.ok, asked.ms, asked.steps, asked.done) = ("Which one has the longest battery?".into(), Some(true), 3900, Vec::new(), Vec::new());
+                asked.answer = "Model B has the longest battery, with 40 hours. Model A comes next with 30 hours, and it is also lighter. Model C has only 22 hours, but it charges fully in one hour. If you often travel, Model B is the better choice of the three.".into();
+                self.p.before = vec![self.p.tasks[1].clone(), asked];
+                let mut stopped = self.p.tasks[3].clone();
+                (stopped.goal, stopped.ok, stopped.ms, stopped.steps, stopped.done, stopped.answer) = ("Put it in the".into(), Some(false), 1400, Vec::new(), Vec::new(), "Cancelled by user.".into());
+                self.p.before.push(stopped);
+                self.p.now = Some(self.p.tasks[0].clone());
+            }
             "answer" | "answer-links" => {
                 self.tab = ActiveTab::Home;
                 self.p.watching = true;
@@ -2686,7 +2700,7 @@ impl CompanionState {
                     task.answer = "The maker's own site has it for free.\n- It needs 1.2 GB\n- It works on Windows 11\n~~~links\nExample Game | Free, 1.2 GB | https://game.example/download\n~~~\n| | Free | Full |\n|---|---|---|\n| Price | $0 | $12 |\n| Levels | 10 | 80 |\nWhich one do you want?".into();
                     task.ok = Some(false);
                 }
-                self.p.folded = true;
+                self.p.closed.insert(task.id.clone());
                 self.p.now = Some(task);
             }
             "welcome" => self.setup_page = Some(0),
@@ -2749,7 +2763,7 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     state.show_example(screen);
     let w_pt = 1180.0f32;
     // Long pages are shown whole.
-    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn" | "answer") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
+    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn" | "answer" | "chat") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
     let scale = 1.5f32;
     let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
         Ok(value) => {
@@ -3616,6 +3630,27 @@ mod tests {
         rt.update(|s, tx| assert!(handle_key_capture(s, &Key::Escape.into(), tx)));
         rt.frame(0.8);
         assert!(rt.state.p.picker.is_none());
+    }
+
+    #[test]
+    fn a_chat_keeps_every_message_with_its_path() {
+        let mut state = CompanionState::preview_demo();
+        state.show_example("chat");
+        let old: Vec<String> = state.p.before.iter().map(|t| t.id.clone()).collect();
+        let mut rt = preview_runtime(state, (1140., 1500.), 1.);
+        rt.frame(0.);
+        for id in &old { assert!(rt.find(&format!("talk-{id}")).is_some(), "{id}"); }
+        rt.update(|s, _| {
+            // Newer ones of this chat are kept in their order, and a long pause begins a new chat.
+            let now = s.p.tasks[0].clone();
+            let at = |minutes: i64, id: &str| buadive_core::activity::Task { id: id.into(), at: now.at - chrono::Duration::minutes(minutes), ..s.p.tasks[0].clone() };
+            let from = now.at - chrono::Duration::days(1);
+            let ids = |all: Vec<buadive_core::activity::Task>| pages::said_since(from, Some(&now), all.into_iter()).into_iter().map(|t| t.id).collect::<Vec<_>>();
+            assert_eq!(ids(vec![at(5, "b"), at(20, "a"), at(5, "b"), at(200, "old")]), ["a", "b"]);
+            assert!(pages::said_since(now.at, Some(&now), vec![at(5, "b")].into_iter()).is_empty(), "New task begins with an empty page");
+            s.new_task();
+            assert!(s.p.before.is_empty());
+        });
     }
 
     #[test]

@@ -103,6 +103,33 @@ fn heading(line: &str) -> Option<String> {
     (!head.is_empty() && head.chars().count() <= 120).then_some(head)
 }
 
+/// A long line as its first sentence and short paragraphs after it. A short line stays as it is.
+pub fn split_up(line: &str) -> Vec<String> {
+    let line = line.trim();
+    if line.chars().count() < 130 { return vec![line.to_owned()]; }
+    let mut sentences: Vec<&str> = Vec::new();
+    let (mut from, mut last) = (0, ' ');
+    let all: Vec<(usize, char)> = line.char_indices().collect();
+    for (n, &(at, c)) in all.iter().enumerate() {
+        let ends = matches!(last, '.' | '!' | '?') && c == ' ' && all.get(n + 1).is_some_and(|(_, next)| next.is_uppercase() || next.is_numeric() || "\"“'([".contains(*next));
+        // "Mr. Juma", "J. Nyerere" and "1. Open it" go on.
+        let word = line[from..at].rsplit(' ').next().unwrap_or("").trim_end_matches('.');
+        if ends && !(last == '.' && (word.chars().count() < 2 || word.chars().all(|c| c.is_ascii_digit()) && word.len() < 3 || ["Mr", "Mrs", "Ms", "Dr", "St", "vs", "No", "e.g", "i.e"].contains(&word))) {
+            sentences.push(line[from..at].trim());
+            from = at;
+        }
+        last = c;
+    }
+    sentences.push(line[from..].trim());
+    let mut out = vec![sentences.remove(0).to_owned()];
+    let mut fresh = true;
+    for s in sentences {
+        let part = out.last_mut().expect("the first is there");
+        if fresh || part.chars().count() + s.chars().count() > 190 { out.push(s.to_owned()); fresh = false; } else { part.push(' '); part.push_str(s); }
+    }
+    out
+}
+
 /// "[the report](https://site.example/x)" as "the report (site.example)".
 pub fn without_addresses(line: &str) -> String {
     let mut out = String::new();
@@ -193,6 +220,16 @@ mod tests {
         assert!(words.contains("~~~bars\nA: 18"), "the card on the screen draws this itself");
         assert_eq!(in_words("No cards here."), "No cards here.");
         assert_eq!(without_addresses("See [the report](https://www.site.example/x?y=1) and [b"), "See the report (site.example) and [b");
+    }
+
+    #[test]
+    fn long_words_become_short_paragraphs() {
+        assert_eq!(split_up("It is open. All done."), ["It is open. All done."]);
+        let long = "The best place is Kariakoo market. Mr. Juma sells them from 1. May on, and the price is 3.50 there. You can also go to Mlimani City. It is clean but costs more. The bus takes 20 minutes, and a taxi about half of that time.";
+        let parts = split_up(long);
+        assert_eq!(parts[0], "The best place is Kariakoo market.");
+        assert!(parts.len() > 2 && parts[1].starts_with("Mr. Juma sells them from 1. May on"), "{parts:?}");
+        assert_eq!(parts.join(" "), long, "not a word is lost");
     }
 
     #[test]

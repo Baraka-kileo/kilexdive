@@ -15,10 +15,11 @@ fn open_page(url: &str) {
     std::thread::spawn(move || if let Err(e) = buadive_cursor::AppCatalog::open_url(&url) { tracing::warn!("The page did not open: {e}"); });
 }
 
-fn lines_of(words: &str) -> El {
+fn lines_of(words: &str, lead: bool) -> El {
     let line = |text: String| col().w_full().min_w(0.).child(say(text, 15.5, 440., text_primary()).wrap());
-    let mut all = col().w_full().gap(5.);
+    let mut all = col().w_full().gap(6.);
     let mut whole: Vec<String> = Vec::new();
+    let mut begins = true;
     for raw in words.lines() {
         let text = raw.trim();
         if let Some(item) = ["- ", "* ", "• "].iter().find_map(|sign| text.strip_prefix(sign)) {
@@ -26,8 +27,20 @@ fn lines_of(words: &str) -> El {
             all = all.child(row().w_full().gap(11.).items_start().child(el().w(5.).pt(9.).child(el().size(5., 5.).radius(2.5).fill(text_muted())))
                 .child(col().grow(1.).shrink().min_w(0.).child(say(plain(&answer::without_addresses(item)), 15.5, 440., text_primary()).wrap())));
         } else {
-            whole.push(plain(&answer::without_addresses(text)));
+            let parts = answer::split_up(&plain(&answer::without_addresses(text)));
+            if parts.len() == 1 {
+                begins &= text.is_empty();
+                whole.extend(parts);
+                continue;
+            }
+            if !whole.is_empty() { all = all.child(line(std::mem::take(&mut whole).join("\n"))); }
+            for (n, part) in parts.into_iter().enumerate() {
+                // The first sentence is the answer, the rest explains it.
+                let first = lead && n == 0 && part.chars().count() <= 160 && std::mem::take(&mut begins);
+                all = all.child(col().w_full().min_w(0.).pb(6.).child(if first { say(part, 17., 600., text_primary()) } else { say(part, 15.5, 440., text_primary()) }.wrap()));
+            }
         }
+        begins = false;
     }
     if !whole.is_empty() { all = all.child(line(whole.join("\n").trim().to_owned())); }
     all
@@ -60,7 +73,7 @@ fn drawing(text: &str) -> Option<Drawing> {
 
 fn art(text: &str) -> El {
     let Some((picture, wide, tall)) = drawing(text) else {
-        return lines_of(&text.lines().filter(|l| !l.trim_start().starts_with("~~~")).collect::<Vec<_>>().join("\n"));
+        return lines_of(&text.lines().filter(|l| !l.trim_start().starts_with("~~~")).collect::<Vec<_>>().join("\n"), false);
     };
     row().key("answer-drawing").w_full().justify_center().px(20.).py(18.).radius(16.).fill(bg_surface())
         .child(el().size(wide * 1.2, tall * 1.2).pixels_fit(&picture, rune::SurfaceFit::Fit))
@@ -106,7 +119,7 @@ pub(super) fn answer_of(s: &CompanionState, text: &str) -> El {
     for (n, part) in answer::parts(text).into_iter().enumerate() {
         all = all.child(match part {
             Part::Heading(words) => col().w_full().min_w(0.).pt(if n == 0 { 0. } else { 6. }).child(say(words, if n == 0 { 21. } else { 16.5 }, 620., text_primary()).wrap()),
-            Part::Words(words) => lines_of(&words),
+            Part::Words(words) => lines_of(&words, n == 0),
             Part::Table(rows) => table(rows),
             Part::Art(text) => art(&text),
             Part::Cards(cards) => row().w_full().flex_wrap().gap(12.).items_stretch().children(cards.iter().map(|c| { card += 1; picture_card(s, card, c) })),

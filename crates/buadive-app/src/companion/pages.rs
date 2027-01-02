@@ -43,9 +43,14 @@ pub(super) struct Pages {
     pub more_voices: bool,
     /// The newest picture of the work, only while it runs. It is never saved.
     pub picture: Option<rune::Pixels>,
-    /// The steps of the task in view are hidden, and which of its parts were opened or closed by hand.
-    pub folded: bool,
-    pub folds: std::collections::HashMap<usize, bool>,
+    /// Tasks whose path was closed by hand, and which parts of a path were opened or closed.
+    pub closed: std::collections::HashSet<String>,
+    pub folds: std::collections::HashMap<(String, usize), bool>,
+    /// The chat on Home: since when, and what was said before the newest message. The oldest first.
+    pub talk_from: DateTime<Utc>,
+    pub before: Vec<Task>,
+    /// Steps without a picture.
+    pub no_shot: std::collections::HashSet<String>,
     /// Kept pictures of parts of the screen: how many and their size.
     pub cuttings: (usize, u64),
     pub note_new: TextEdit,
@@ -68,7 +73,7 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, show: 0,
-            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folded: false, folds: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, closed: Default::default(), folds: Default::default(), talk_from: Utc::now(), before: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
             shots: Default::default(), large: None, large_shot: None, cards: Default::default(), cards_asked: Default::default(), step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }
@@ -137,6 +142,18 @@ fn plan_words(plan: Option<Plan>) -> Option<String> {
     Some(format!("{days} at {:02}:{:02}", plan.hour, plan.minute))
 }
 
+/// The messages before the newest one in this chat, the oldest first. After an hour of quiet a new chat begins.
+pub(super) fn said_since(from: DateTime<Utc>, now: Option<&Task>, all: impl Iterator<Item = Task>) -> Vec<Task> {
+    let Some(now) = now else { return Vec::new() };
+    let mut old: Vec<Task> = all.filter(|t| t.ok.is_some() && t.at >= from && t.at <= now.at && t.id != now.id && !t.goal.is_empty() && !t.only_told_a_rule()).collect();
+    old.sort_by(|a, b| b.at.cmp(&a.at));
+    old.dedup_by(|a, b| a.id == b.id);
+    let mut next = now.at;
+    let mut kept: Vec<Task> = old.into_iter().take_while(|t| { let near = next - t.at < chrono::Duration::hours(1); next = t.at; near }).take(20).collect();
+    kept.reverse();
+    kept
+}
+
 impl CompanionState {
     /// Does this now, as if the user had typed it.
     pub(super) fn send(&mut self, words: &str) {
@@ -153,16 +170,20 @@ impl CompanionState {
         let new = now.as_ref().is_some_and(|t| self.p.now.as_ref().is_none_or(|old| old.id != t.id) && Utc::now() - t.at < chrono::Duration::minutes(1));
         if running { self.p.picker = None; }
         // The steps of an old task that is being read stay open.
-        if new { self.p.picture = None; if self.tab == ActiveTab::Home { self.p.folded = false; self.p.folds.clear(); } }
+        if new { self.p.picture = None; }
         self.p.now = now;
         self.p.watching |= running || new;
-        if self.tab == ActiveTab::Home { self.load_shots(None); if !running { self.load_cards(None); } }
         // Previews and tests have no profile to keep anything in.
         if !running && self.deps.is_some() {
             for run in &self.runs { activity::keep(run); }
             self.p.tasks = activity::list();
             self.p.shortcuts = shortcuts::list();
         }
+        if self.deps.is_some() {
+            let same_run = self.runs.last().map(activity::tasks_of).unwrap_or_default();
+            self.p.before = said_since(self.p.talk_from, self.p.now.as_ref(), self.p.tasks.iter().cloned().chain(same_run));
+        }
+        if self.tab == ActiveTab::Home { self.load_shots(None); if !running { self.load_cards(None); } }
     }
 
     fn task(&self, id: &str) -> Option<&Task> {
