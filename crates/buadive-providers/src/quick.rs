@@ -536,7 +536,7 @@ mod tests {
         quick.answered(QuickBrain::Included, Duration::from_millis(900));
         let line = quick.report(&cfg);
         assert!(line.contains("asked for 3 requests, pressed 1 buttons") && line.ends_with("Last answer: Claude Haiku 5.5 in 0.9 s."), "{line}");
-        let other = AppConfig { provider: ProviderKind::Codex, ..AppConfig::default() };
+        let other = AppConfig { provider: ProviderKind::Codex, quick_brain: QuickBrain::Included, ..AppConfig::default() };
         assert!(QuickClient::default().report(&other).starts_with("Not in use"));
     }
 
