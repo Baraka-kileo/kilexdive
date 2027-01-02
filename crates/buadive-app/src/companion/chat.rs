@@ -364,7 +364,7 @@ fn path_of(t: &Task) -> Vec<Done> {
     if t.ok.is_none() { return old; }
     // Nothing was done on the computer. That is a step too, so no message is without its path.
     let (tool, words) = if t.ok == Some(true) { ("ai", "Answered you. Nothing was changed on the computer") } else if t.asks() { ("ai", "Asked you something") } else { ("stop", "Stopped before the first step") };
-    vec![Done { id: String::new(), tool: tool.into(), say: i18n::say(words).to_string(), app: String::new(), ms: t.ms, ok: true }]
+    vec![Done { id: String::new(), tool: tool.into(), say: i18n::say(words).to_string(), app: String::new(), ms: 0, ok: true }]
 }
 
 fn tool_sign(tool: &str) -> &'static Icon {
@@ -453,7 +453,7 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
     }
     if let Some(now) = now {
         // The window as it is now belongs to the step that is being done.
-        let live = s.p.picture.as_ref().map(|picture| el().key("live-picture").size(380., 214.).radius(12.).clip_rounded(12.).fill(bg_code()).border(1.5, accent()).pixels_fit(picture, rune::SurfaceFit::Fit));
+        let live = s.p.picture.as_ref().map(|picture| el().key("live-picture").size(380., 214.).radius(12.).clip_rounded(12.).fill(bg_code()).pixels_fit(picture, rune::SurfaceFit::Fit));
         all = all.child(path(parts.len(), dot(accent()), col().w_full().gap(9.).child(col().w_full().min_w(0.).pt(3.).child(alive(now, 14.5).wrap())).children(live)));
     }
     all
@@ -623,7 +623,10 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     // All that was said before in this chat is above, each with its path and its reply.
     if live { for old in &s.p.earlier { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); } }
     inside = inside.child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
-    if live { inside = inside.child(col().w_full().gap(10.).pb(14.).children(notices(s))); }
+    if live {
+        let told: Vec<El> = notices(s).into_iter().collect();
+        if !told.is_empty() { inside = inside.child(col().w_full().gap(10.).pb(14.).children(told)); }
+    }
     if running {
         inside = inside.child(work(s, t, now));
     } else {
@@ -713,9 +716,11 @@ pub(super) fn past(s: &CompanionState, k: &Kit) -> El {
 
 #[test]
 fn what_was_done_in_one_place_is_one_part() {
-    let one = |tool: &str| Done { id: String::new(), tool: tool.into(), say: String::new(), app: String::new(), ms: 0, ok: true };
+    let one = |tool: &str| Done { id: String::new(), tool: tool.into(), say: tool.into(), app: String::new(), ms: 0, ok: true };
     let all = ["click", "open_url", "click", "type_text", "open_app", "switch_tab", "click"].map(one);
     assert_eq!(parts_of(&all).iter().map(|p| p.len()).collect::<Vec<_>>(), [1, 3, 1, 2]);
+    // The same place opened again is still one line.
+    assert_eq!(parts_of(&["open_url", "click", "open_url", "click"].map(one)).len(), 1);
     assert!(parts_of(&[]).is_empty());
 }
 
