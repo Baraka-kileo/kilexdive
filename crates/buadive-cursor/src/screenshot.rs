@@ -177,7 +177,7 @@ fn resolve_scope_bounds(scope: ScreenshotScope) -> (Option<isize>, i32, i32, i32
             .map(|r| (r.left, r.top, r.width(), r.height())).unwrap_or_else(primary_screen);
         return (win.map(|w| w.hwnd), bounds.0, bounds.1, bounds.2, bounds.3);
     }
-    let fg = foreground_hwnd();
+    let fg = buadive_uia::behind().map(|w| w.hwnd).or_else(foreground_hwnd);
     let (target, (left, top, width, height)) = match scope {
         ScreenshotScope::Window => match fg.and_then(|h| Some((h, window_rect(h)?))) {
             Some((hwnd, rect)) => (Some(hwnd), rect),

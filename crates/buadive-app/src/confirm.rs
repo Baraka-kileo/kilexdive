@@ -1,13 +1,11 @@
-//! The yes or no before something is sent, paid or deleted: a bubble beside the button that will be
-//! pressed, or at the mouse. Our own clicks and keys cannot answer it (see `show_guarded_bubble`). The user
+//! The yes or no before something is sent, paid or deleted: a bubble at the bar at the top, also
+//! while the bar is hidden. Our own clicks and keys cannot answer it (see `show_guarded_bubble`). The user
 //! presses a button or says yes or no. Esc and "Stop" mean no.
 
 use buadive_agent::ask::Ask;
 use buadive_core::SteeringHub;
 use buadive_voice::VoiceEngine;
 use std::time::{Duration, Instant};
-
-const FULL_CONTROL: &str = "Stop asking";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmOutcome {
@@ -159,16 +157,10 @@ impl SpokenAnswer {
     }
 }
 
-/// The buttons, and what a press on each means.
-fn choices(ask: &Ask) -> Vec<(String, ConfirmOutcome)> {
-    // The first label comes from the screen, so it may not look like one of the others.
-    let clash = ["no", "stop asking"].iter().any(|l| ask.yes.trim().eq_ignore_ascii_case(l));
-    let yes = if clash || ask.yes.trim().is_empty() { "Yes".to_string() } else { ask.yes.clone() };
-    let mut list = vec![(yes, ConfirmOutcome::Approved), ("No".into(), ConfirmOutcome::Denied)];
-    if !ask.always {
-        list.push((FULL_CONTROL.into(), ConfirmOutcome::BypassAll));
-    }
-    list
+/// The buttons, and what a press on each means. They are the same for every question: what it is about stands in
+/// the question. Asking less is chosen in Settings, or said.
+fn choices() -> [(String, ConfirmOutcome); 2] {
+    [("Yes".into(), ConfirmOutcome::Approved), ("No".into(), ConfirmOutcome::Denied)]
 }
 
 /// Listens for the answer while it is asked, also when the microphone was off.
@@ -209,7 +201,7 @@ fn confirm_script(ask: &Ask, labels: &[String]) -> String {
 #[cfg(target_os = "macos")]
 pub fn request_human_confirmation_live(ask: &Ask, voice: Option<VoiceEngine>, _hub: Option<SteeringHub>) -> ConfirmOutcome {
     let _listening = voice.map(Listening::start);
-    let choices = choices(ask);
+    let choices = choices();
     let labels: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
     match std::process::Command::new("/usr/bin/osascript").args(["-e", &confirm_script(ask, &labels)]).output() {
         Ok(o) if o.status.success() => {
@@ -235,7 +227,7 @@ impl Drop for Guarded {
 pub fn request_human_confirmation_live(ask: &Ask, voice: Option<VoiceEngine>, hub: Option<SteeringHub>) -> ConfirmOutcome {
     use std::{io::Write, process::Stdio};
     let listening = voice.map(Listening::start);
-    let choices = choices(ask);
+    let choices = choices();
     // Every button has its own number. "No" is the default, and everything else counts as "No" too.
     let buttons: String = choices.iter().enumerate().rev()
         .map(|(i, c)| format!("dialog.add_button({:?}, {})\n", c.0, 20 + i))
@@ -289,10 +281,10 @@ pub fn request_human_confirmation_live(ask: &Ask, voice: Option<VoiceEngine>, hu
     use buadive_cursor::{bubble_answer, bubble_open, hide_bubble, show_guarded_bubble, Bubble, Near};
     let listening = voice.map(Listening::start);
     let hears = listening.as_ref().is_some_and(|l| l.1);
-    let choices = choices(ask);
+    let choices = choices();
     let id = show_guarded_bubble(Bubble {
         text: if hears { format!("{}\nSay yes or no.", ask.question) } else { ask.question.clone() },
-        near: ask.near.map_or(Near::Mouse, |(l, t, r, b)| Near::Thing(l, t, r, b)),
+        near: Near::Bar,
         buttons: choices.iter().map(|c| c.0.clone()).collect(),
         stay: None,
     });
@@ -325,12 +317,8 @@ mod tests {
     }
 
     #[test]
-    fn a_confirm_button_from_the_screen_cannot_pose_as_another_one() {
-        let labels = |a: &Ask| choices(a).into_iter().map(|c| c.0).collect::<Vec<_>>();
-        assert_eq!(labels(&ask("Send", false)), ["Send", "No", "Stop asking"]);
-        assert_eq!(labels(&ask("Pay now", true)), ["Pay now", "No"]);
-        assert_eq!(labels(&ask("stop asking", false))[0], "Yes");
-        assert_eq!(labels(&ask("No", false))[0], "Yes");
+    fn every_question_has_the_same_two_buttons() {
+        assert_eq!(choices(), [("Yes".to_string(), ConfirmOutcome::Approved), ("No".to_string(), ConfirmOutcome::Denied)]);
     }
 
     #[test]

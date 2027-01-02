@@ -107,7 +107,14 @@ pub(crate) fn question_labels(reply: &str) -> Vec<String> {
         crate::eyes::ASK_CAMERA => return vec!["Use camera".into(), "Not now".into()],
         _ => {}
     }
-    let Some(text) = reply.trim().strip_suffix('?') else { return Vec::new() };
+    let reply = reply.trim();
+    let Some(text) = reply.strip_suffix('?') else {
+        // "May I use your mouse? Say yes, and keep your hand off it." is a yes or no too.
+        let Some((asked, rest)) = reply.rsplit_once('?') else { return Vec::new() };
+        let says_how = ["say ", "just say", "answer ", "reply "].iter().any(|s| rest.trim().to_lowercase().starts_with(s)) && rest.chars().count() <= 120;
+        let labels = if says_how { question_labels(&format!("{asked}?")) } else { Vec::new() };
+        return labels;
+    };
     let start = [". ", "! ", "? ", ": ", "; ", "\n"]
         .iter()
         .filter_map(|end| text.rfind(end).map(|at| at + end.len()))
@@ -120,7 +127,7 @@ pub(crate) fn question_labels(reply: &str) -> Vec<String> {
     let yes_no = YES_NO.iter().any(|lead| after(ask, lead).is_some());
     let plain = ask.strip_suffix(" or not").map_or(ask, |rest| rest.trim_end_matches(','));
     if !plain.contains(" or ") {
-        return if yes_no { vec!["Yes".into(), "Not yet".into()] } else { Vec::new() };
+        return if yes_no { vec!["Yes".into(), "No".into()] } else { Vec::new() };
     }
     let list = BEFORE_CHOICES.iter().find_map(|lead| after(plain, lead)).unwrap_or(plain);
     let choices: Vec<&str> = list
@@ -276,8 +283,9 @@ mod tests {
 
     #[test]
     fn questions_get_fitting_buttons() {
-        for text in ["Shall I open it?", "The mail is ready. Send it to Ana?", "Use the blue one?", "Want me to save it or not?"] {
-            assert_eq!(question_labels(text), ["Yes", "Not yet"], "{text}");
+        for text in ["Shall I open it?", "The mail is ready. Send it to Ana?", "Use the blue one?", "Want me to save it or not?",
+            "Writing with the pen needs your mouse. May I use it for a short while? Say yes, and don't touch it while I write."] {
+            assert_eq!(question_labels(text), ["Yes", "No"], "{text}");
         }
         for (text, labels) in [
             ("Friday or Saturday?", vec!["Friday", "Saturday"]),

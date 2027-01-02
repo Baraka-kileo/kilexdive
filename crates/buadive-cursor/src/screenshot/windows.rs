@@ -83,7 +83,15 @@ fn capture_scaled(
     out_h: i32,
     smooth: bool,
 ) -> Result<Vec<u8>> {
-    let target_hwnd = target_hwnd.map(as_hwnd);
+    // The window behind ours is covered, so it draws itself. Only then is ours not in the picture.
+    let behind = buadive_uia::behind().filter(|w| {
+        let r = w.rect;
+        target_hwnd.map_or(left >= r.left && top >= r.top && left + width <= r.right && top + height <= r.bottom, |h| h == w.hwnd)
+    });
+    let inside = behind.as_ref().map_or((0, 0), |w| (left - w.rect.left, top - w.rect.top));
+    let whole = behind.as_ref().map_or((width, height), |w| (w.rect.width(), w.rect.height()));
+    let covered = behind.is_some();
+    let target_hwnd = behind.map(|w| w.hwnd).or(target_hwnd).map(as_hwnd);
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.is_invalid() {
@@ -117,7 +125,7 @@ fn capture_scaled(
 
         // Fast primary path: direct DWM desktop StretchBlt straight into the tiny target DIB!
         // Works for Chromium, Electron, WinUI 3, UWP, AND OpenGL/Vulkan 3D viewports (Blender)!
-        if !is_minimized {
+        if !is_minimized && !covered {
             captured = StretchBlt(
                 dst_dc,
                 0,
@@ -138,12 +146,12 @@ fn capture_scaled(
         if !captured {
             if let Some(hwnd) = target_hwnd {
                 let src_dc = CreateCompatibleDC(screen_dc);
-                let src_bmp = CreateCompatibleBitmap(screen_dc, width, height);
+                let src_bmp = CreateCompatibleBitmap(screen_dc, whole.0, whole.1);
                 if !src_dc.is_invalid() && !src_bmp.is_invalid() {
                     let old_src = SelectObject(src_dc, src_bmp);
                     if PrintWindow(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
                         captured = StretchBlt(
-                            dst_dc, 0, 0, out_w, out_h, src_dc, 0, 0, width, height, SRCCOPY,
+                            dst_dc, 0, 0, out_w, out_h, src_dc, inside.0, inside.1, width, height, SRCCOPY,
                         )
                         .as_bool();
                     }
@@ -159,7 +167,7 @@ fn capture_scaled(
         }
 
         // Final safety fallback via BitBlt if StretchBlt wasn't supported on an exotic display driver
-        if !captured && out_w == width && out_h == height {
+        if !captured && !covered && out_w == width && out_h == height {
             captured = BitBlt(dst_dc, 0, 0, width, height, screen_dc, left, top, SRCCOPY).is_ok();
         }
 
@@ -198,6 +206,10 @@ fn capture_scaled(
 
         if !captured || lines == 0 {
             return Err(anyhow!("StretchBlt / PrintWindow / GetDIBits capture failed"));
+        }
+        // Some windows draw nothing while they are covered. An empty picture would be read as an empty page.
+        if covered && pixels.chunks_exact(4).all(|p| p[..3] == pixels[..3]) {
+            return Err(anyhow!("The window behind did not draw itself"));
         }
         Ok(pixels)
     }

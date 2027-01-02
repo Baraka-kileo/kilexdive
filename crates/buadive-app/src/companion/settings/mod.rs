@@ -797,7 +797,7 @@ fn quick_helper(s: &CompanionState, k: &Kit) -> El {
             .child(button(Kind::Plain, None, if s.quick_testing { "Testing…" } else { "Test it" }, "quick-test", |s| s.test_quick_brain()))
             .child(quiet(report).wrap().grow(1.).shrink().min_w(0.)));
     }
-    setting("Quick helper", "A small, fast AI. It presses simple buttons, and ignores talk that is not meant for it.", inside)
+    setting("Quick helper", "A small, fast AI. It presses simple buttons, and ignores talk that is not meant for it. It can guess wrong.", inside)
 }
 
 /// A small screen with the bar that far from its top.

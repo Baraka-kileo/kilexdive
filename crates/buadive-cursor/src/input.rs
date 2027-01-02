@@ -141,7 +141,7 @@ impl EaseCurve {
 pub fn ensure_foreground_pointer_allowed(pointer_independent_mode: bool, action: &str) -> Result<()> {
     if pointer_independent_mode {
         return Err(anyhow!(
-            "Pointer-independent mode is enabled: '{}' requires moving the real pointer. To allow it, turn off Keep my mouse free in Settings > Controls.",
+            "Pointer-independent mode is enabled: '{}' requires moving the real pointer, and the user wants their mouse left alone. If only the mouse can do this, ask them: \"May I use your mouse for this?\" with \"need\":\"answer\".",
             action
         ));
     }

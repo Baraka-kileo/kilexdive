@@ -10,7 +10,9 @@ const QUESTION: Duration = Duration::from_secs(30);
 
 /// Shows one bubble and waits for its button, or for the same word spoken.
 async fn press(text: String, buttons: [&str; 2], stay: Duration, kind: u8) -> Option<String> {
-    let id = show_bubble(Bubble { text, near: Near::Mouse, buttons: buttons.map(str::to_owned).to_vec(), stay: Some(stay) });
+    // A yes or no comes from the bar. What was saved is only told.
+    let near = if kind == 2 { Near::Bar } else { Near::Mouse };
+    let id = show_bubble(Bubble { text, near, buttons: buttons.map(str::to_owned).to_vec(), stay: Some(stay) });
     mine::waits_for(kind);
     let heard = loop {
         if let Some(said) = mine::take_answer() {
@@ -62,9 +64,9 @@ pub async fn take(ask: Ask, open_window: Arc<AtomicBool>) {
             tokio::time::sleep(Duration::from_millis(1500)).await;
             while bubble_area().is_some() && began.elapsed() < QUESTION { tokio::time::sleep(Duration::from_millis(300)).await; }
             if bubble_area().is_some() { return; }
-            match press(format!("Always do this? {}", ask.words()), ["Always", "Only now"], QUESTION, 2).await.as_deref() {
-                Some("Always") => if let Err(why) = save(*ask) { crate::notch::tell(&why) },
-                Some("Only now") => mine::declined(&ask),
+            match press(format!("Always do this? {}", ask.words()), ["Yes", "No"], QUESTION, 2).await.as_deref() {
+                Some("Yes" | "Always") => if let Err(why) = save(*ask) { crate::notch::tell(&why) },
+                Some("No" | "Only now") => mine::declined(&ask),
                 _ => {}
             }
         }

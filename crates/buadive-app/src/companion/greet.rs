@@ -83,7 +83,7 @@ mod tests {
 
     fn at(month: u32, day: u32, hour: u32) -> DateTime<Local> { Local.with_ymd_and_hms(2027, month, day, hour, 30, 0).unwrap() }
     fn task(before: DateTime<Local>, minutes: i64, ok: bool, ms: u64) -> Task {
-        Task { id: String::new(), at: (before - chrono::Duration::minutes(minutes)).with_timezone(&chrono::Utc), goal: String::new(), ok: Some(ok), ms, answer: String::new(), steps: Vec::new(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), done: Vec::new() }
+        Task { id: String::new(), at: (before - chrono::Duration::minutes(minutes)).with_timezone(&chrono::Utc), goal: String::new(), ok: Some(ok), ms, answer: String::new(), steps: Vec::new(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), chat: String::new(), done: Vec::new() }
     }
 
     #[test]

@@ -2,6 +2,7 @@ pub mod activity;
 pub mod answer;
 pub mod app_command;
 pub mod app_notes;
+pub mod chats;
 pub mod config;
 pub mod done;
 pub mod hardware;

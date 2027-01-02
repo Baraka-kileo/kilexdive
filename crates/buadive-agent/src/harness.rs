@@ -718,6 +718,7 @@ impl AgentHarness {
             fn drop(&mut self) {
                 #[cfg(target_os = "linux")]
                 self.hub.set_task_active(false);
+                buadive_uia::set_behind(None);
                 if let Some(ref c) = self.cursor {
                     c.working(false);
                 }
@@ -865,8 +866,13 @@ impl AgentHarness {
             if buadive_uia::is_self_window(&snap.window) {
                 // Our own window is never what a request is about.
                 let theirs = window_in_use(&snap.open_windows, buadive_cursor::cursor_pos());
-                if theirs.is_some_and(|w| self.executor.focus_hwnd(w.hwnd).is_ok()) {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                // While they write in the chat it stays open, and the window behind it is only looked at.
+                // It comes forward for the first step that clicks or types there.
+                buadive_uia::set_behind(theirs.map(|w| w.hwnd));
+                let stays = buadive_uia::behind().is_some();
+                if !stays { buadive_uia::set_behind(None); }
+                if stays || theirs.is_some_and(|w| self.executor.focus_hwnd(w.hwnd).is_ok()) {
+                    if !stays { tokio::time::sleep(Duration::from_millis(80)).await; }
                     last_snap = tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => None,
@@ -1130,9 +1136,15 @@ impl AgentHarness {
         let mut prior_history: Vec<SessionTurn> = resume
             .map(|p| p.history.clone())
             .unwrap_or_default();
+        // They went on in an old chat. The AI was in another one, so it hears what was said there.
+        let back = buadive_core::chats::take_back(input.session);
+        let chat_before = back.as_ref().map(|said| said.iter().fold(String::from("[THIS CHAT BEFORE] The user went back to an older chat. \"it\", \"that\" and \"continue\" mean what is said here, not the newest job:\n"),
+            |all, (asked, answered)| format!("{all}User: \"{asked}\"\nYou: {answered}\n"))).unwrap_or_default();
+        prior_history.extend(back.into_iter().flatten().map(|(goal, summary)| SessionTurn { goal, summary }));
         let mut total_history_turns: usize = resume
             .map(|p| p.total_history_turns.max(p.history.len()))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(prior_history.len());
         let mut compacted_memory: Option<CompactedMemory> = resume
             .filter(same_chain)
             .and_then(|p| p.compacted.clone())
@@ -1219,7 +1231,7 @@ impl AgentHarness {
         let mut waits = 0usize;
         let mut round = 0usize;
         let mut retry_attempts = 0u8;
-        let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
+        let leave_the_mouse = cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
         let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
             &cfg.provider,
@@ -1766,13 +1778,19 @@ impl AgentHarness {
                 logged_goal.clone_from(&input.text);
             }
 
+            // Asking for a pen or a drawing lends the mouse to this job. The setting stays as it is.
+            let lent = pinned_hwnd.is_none() && crate::pen::may_use_the_mouse(
+                &task_record.whole_request().unwrap_or_else(|| input.text.clone()),
+                prior_history.last().map_or("", |turn| turn.summary.as_str()),
+                last_snap.as_ref().map_or("", |s| s.window.process_name.as_str()));
+            cfg.pointer_independent_mode = leave_the_mouse && !lent;
             // A model picked in settings takes over the running task, with the whole session.
             if let Some(settings) = self.live_settings.as_ref().map(|read| read()) {
                 // How careful it is, and what it may look at or move, count from this moment.
                 cfg.confirm_dialog_enabled = settings.confirm_dialog_enabled;
                 cfg.excluded_apps.clone_from(&settings.excluded_apps);
                 cfg.wait_for_my_hands = settings.wait_for_my_hands;
-                cfg.pointer_independent_mode = settings.pointer_independent_mode;
+                cfg.pointer_independent_mode = settings.pointer_independent_mode && !lent;
                 if chosen.as_ref() != Some(&model_choice(&settings)) {
                     chosen = Some(model_choice(&settings));
                     switched_mid_task = true;
@@ -3517,9 +3535,9 @@ impl AgentHarness {
                 }
             }
             if cfg!(windows) && cfg.pointer_independent_mode {
-                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If a control requires the mouse, report the limitation instead of retrying.\n");
+                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If only the mouse can do it, plan no strokes: ask first with {\"done\":\"May I use your mouse for this?\",\"need\":\"answer\"}.\n");
             }
-            if linux_independent {
+            if cfg!(target_os = "linux") && cfg.pointer_independent_mode {
                 turn_prompt.push_str("Use named controls when available. For visual targets use click with screen x,y alone. Linux can use an independent touch tap on supported native Hyprland windows without moving the mouse. Avoid dragging, drawing and hover gestures. If a tap is unavailable, do not repeat it or guess using Tab, Enter or Find.\n");
             }
             #[cfg(target_os = "linux")]
@@ -3634,7 +3652,8 @@ impl AgentHarness {
             if needs_session && !strong_plan.is_empty() {
                 turn_prompt.push_str(&format!("[PLAN FROM A STRONGER MODEL]: {strong_plan}\n"));
             }
-            if round == 1 && already_told && !handed_over {
+            if round == 1 { turn_prompt.push_str(&chat_before); }
+            if round == 1 && already_told && !handed_over && chat_before.is_empty() {
                 turn_prompt.push_str(&newest_block(&prior_history, &recent_actions));
             } else if (round == 1 || needs_session) && !handed_over {
                 compacted_memory = compacted_memory.filter(|c| c.is_fresh_for_generation(self.hub.intent_generation()));
@@ -4466,7 +4485,7 @@ impl AgentHarness {
             // It sees no pictures, so what the user circled or shows is not for it.
             let quick_ask = (pinned_hwnd.is_none() && req.images.is_empty() && last_action_report.is_empty() && !continuous_mode
                 && task_record.steps().1 < 2 && !input.text.contains(CORRECTION_MARK) && providers.quick.is_on(&cfg))
-                .then(|| crate::quick::ask(&input, last_snap.as_ref()?)).flatten();
+                .then(|| crate::quick::ask(&input, last_snap.as_ref()?, prior_history.last().map_or("", |t| t.summary.as_str()))).flatten();
             let mut quick_waiting = quick_ask.is_some();
             let quick_pick = async {
                 match &quick_ask {
@@ -8355,6 +8374,7 @@ pub(crate) fn cannot_be_undone(step: &PlannedStep) -> bool {
 }
 
 fn foreground_hwnd() -> Option<isize> {
+    if let Some(behind) = buadive_uia::behind() { return Some(behind.hwnd); }
     buadive_cursor::foreground_window_rect().map(|w| w.0)
 }
 

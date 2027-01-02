@@ -100,6 +100,7 @@ Tick a task only when its "Done when" was really checked. S is small, M is mediu
 - [ ] [71. What the user found in versions 36 and 37](tasks/71-second-try.md) (M, after 70)
 - [x] [72. A styled reply, next steps, sharper pictures](tasks/72-replies.md) (L, after 71)
 - [x] [73. The path inside the chat](tasks/73-path.md) (M, after 72)
+- [x] [74. One chat, the pen, and questions at the top](tasks/74-chats.md) (L, after 73)
 
 ## Behind the plan
 - [Working preview of the look](reference/feel-preview.html): download and open in a browser

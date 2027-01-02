@@ -26,6 +26,9 @@ pub struct Task {
     /// What could be done next. At most two.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
+    /// The first task of its chat. Empty for one of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat: String,
     /// The steps in plain words, to learn from. They are not kept here.
     #[serde(skip)]
     pub how: Vec<String>,
@@ -35,6 +38,9 @@ pub struct Task {
 pub const USED_RULE: &str = "Used your rule";
 
 impl Task {
+    /// The chat it belongs to.
+    pub fn chat(&self) -> &str { if self.chat.is_empty() { &self.id } else { &self.chat } }
+
     /// It ended with a question to the user, so it did not fail.
     pub fn asks(&self) -> bool { self.ok == Some(false) && self.answer.trim_end().ends_with('?') }
 
@@ -84,11 +90,13 @@ pub fn tasks_of(run: &RunTrace) -> Vec<Task> {
         let ms = (part.last().map_or(part[0].timestamp, |e| e.timestamp) - part[0].timestamp).num_milliseconds().max(0) as u64;
         let steps = steps_from(part, &goal, &answer);
         let rules = part.iter().filter(|e| e.title == USED_RULE).map(|e| e.content.clone()).collect();
-        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, next: part.iter().filter(|e| e.title == crate::answer::NEXT).flat_map(|e| e.content.lines().map(str::to_owned)).collect(), how: crate::mine::steps_of(part), done: done_in(part) }
+        Task { id: format!("{}-{n}", run.run_id), at: part[0].timestamp, goal, ok, ms, answer: answer.chars().take(LONGEST).collect(), steps, rules, chat: String::new(), next: part.iter().filter(|e| e.title == crate::answer::NEXT).flat_map(|e| e.content.lines().map(str::to_owned)).collect(), how: crate::mine::steps_of(part), done: done_in(part) }
     }).collect()
 }
 
 static LIST: Mutex<Option<Vec<Task>>> = Mutex::new(None);
+/// Deleted ones, which the newest run may still hold. They do not come back.
+static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn file() -> PathBuf {
     crate::paths::config_root().join("BUADive-Computer").join("activity.json")
@@ -108,7 +116,8 @@ pub fn keep(run: &RunTrace) -> bool {
     let done: Vec<Task> = tasks_of(run).into_iter().filter(|t| t.ok.is_some() && !t.goal.is_empty() && !t.only_told_a_rule()).collect();
     with(|l| {
         let before = l.len();
-        let done: Vec<Task> = done.into_iter().filter(|task| !l.iter().any(|old| old.id == task.id)).collect();
+        let done: Vec<Task> = done.into_iter().filter(|task| !l.iter().any(|old| old.id == task.id) && !GONE.lock().contains(&task.id))
+            .map(|mut task| { task.chat = crate::chats::of(&task); task }).collect();
         crate::mine::learn(&done, l);
         l.extend(done);
         let new = l.len() != before;
@@ -119,7 +128,14 @@ pub fn keep(run: &RunTrace) -> bool {
 }
 
 pub fn remove(id: &str) {
+    GONE.lock().push(id.to_owned());
     with(|l| { for old in l.iter().filter(|t| t.id == id) { delete_of(&old.done); } l.retain(|t| t.id != id); save(l); });
+}
+
+/// Deletes a whole chat.
+pub fn remove_chat(chat: &str) {
+    let ids: Vec<String> = with(|l| l.iter().filter(|t| t.chat() == chat).map(|t| t.id.clone()).collect());
+    for id in ids { remove(&id); }
 }
 
 pub fn clear() {

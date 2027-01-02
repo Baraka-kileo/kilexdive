@@ -220,9 +220,10 @@ fn default_false() -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuickBrain {
+    /// It knows only the words and the buttons, not what was said before, so nobody has it without asking.
+    #[default]
     Off,
     /// A small model of the subscription in use, where it has one.
-    #[default]
     Included,
     Google,
     Jev,
@@ -896,6 +897,9 @@ pub struct AppConfig {
     /// Who presses simple buttons while the main AI still thinks.
     #[serde(default)]
     pub quick_brain: QuickBrain,
+    /// It was on for everybody before, and guessed wrong. It was switched off once, and is the user's choice since.
+    #[serde(default)]
+    pub quick_is_a_choice: bool,
     #[serde(default, skip_serializing)]
     pub quick_google_key: String,
     #[serde(default, skip_serializing)]
@@ -1044,6 +1048,7 @@ impl Default for AppConfig {
             dom_event_steering: true,
             dom_debounce_ms: 85,
             quick_brain: QuickBrain::default(),
+            quick_is_a_choice: true,
             quick_google_key: String::new(),
             quick_jev_key: String::new(),
             wait_for_my_hands: true,
@@ -1217,11 +1222,18 @@ impl AppConfig {
         crate::paths::config_root().join("BUADive-Computer").join("config.json")
     }
 
+    fn make_the_small_ai_a_choice(&mut self) {
+        if !std::mem::replace(&mut self.quick_is_a_choice, true) && self.quick_brain == QuickBrain::Included {
+            self.quick_brain = QuickBrain::Off;
+        }
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = credentials::decode(&raw, &credentials::SystemStore) {
                 cfg.normalize_model_variant();
+                cfg.make_the_small_ai_a_choice();
                 // Retire the original 24-round default for existing installations.
                 if cfg.max_steps == 24 { cfg.max_steps = 0; }
                 // Nobody can turn this off any more, so nobody may be left without it.
@@ -1773,4 +1785,19 @@ pub fn is_excluded_app(excluded: &[String], process_name: &str, window_title: &s
         }
     }
     false
+}
+
+#[test]
+fn the_small_ai_is_off_until_the_user_picks_it() {
+    assert_eq!(AppConfig::default().quick_brain, QuickBrain::Off);
+    // What an older version saved for everybody.
+    let mut old = AppConfig { quick_brain: QuickBrain::Included, quick_is_a_choice: false, ..AppConfig::default() };
+    old.make_the_small_ai_a_choice();
+    assert_eq!(old.quick_brain, QuickBrain::Off);
+    old.quick_brain = QuickBrain::Included;
+    old.make_the_small_ai_a_choice();
+    assert_eq!(old.quick_brain, QuickBrain::Included, "picked since");
+    let mut own = AppConfig { quick_brain: QuickBrain::Google, quick_is_a_choice: false, ..AppConfig::default() };
+    own.make_the_small_ai_a_choice();
+    assert_eq!(own.quick_brain, QuickBrain::Google, "chosen by the user before");
 }

@@ -379,9 +379,10 @@ impl Stage {
     }
 
     /// A button in the bubble was pressed.
-    async fn pressed(&self) {
+    async fn pressed(&self) -> String {
         let Some(id) = self.bubble else { return std::future::pending().await };
-        while bubble_answer(id).is_none() {
+        loop {
+            if let Some(label) = bubble_answer(id) { return label; }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
@@ -667,7 +668,7 @@ impl ToolExecutor {
                 let event = tokio::select! {
                     Some(word) = words.recv() => Event::Said(word),
                     touch = touches.recv() => touch.map_or(Event::Said(Word::Stop), Event::Touched),
-                    _ = stage.pressed() => { stage.quiet(); Event::Said(if way == Way::Best { Word::Next } else { Word::Yes }) }
+                    label = stage.pressed() => { stage.quiet(); if label == "No" { continue; } Event::Said(if way == Way::Best { Word::Next } else { Word::Yes }) }
                     _ = &mut telling, if !has_told => {
                         has_told = true;
                         if only_seen { Event::Said(Word::Next) } else { Event::Told }
@@ -733,7 +734,7 @@ impl ToolExecutor {
                 match act {
                     Do::Nothing | Do::Press => {}
                     Do::Hint => stage.say("Not that one. It is the marked one.", Near::Mouse, &[], Some(Duration::from_millis(1800))),
-                    Do::Offer => stage.say("Want me to click it?", Near::Mouse, &["Yes, click it"], Some(Duration::from_secs(12))),
+                    Do::Offer => stage.say("Want me to click it?", Near::Bar, &["Yes", "No"], Some(Duration::from_secs(12))),
                     Do::Hold => {
                         voice.hush();
                         notch_line(live, "Holding. Click it to go on");

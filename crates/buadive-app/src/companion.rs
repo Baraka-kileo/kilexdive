@@ -447,7 +447,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             test_results: Vec::new(),
             test_running: false,
-            p: pages::Pages::new(buadive_core::activity::list(), buadive_core::shortcuts::list()),
+            p: pages::Pages::new({ buadive_core::chats::begin(); buadive_core::activity::list() }, buadive_core::shortcuts::list()),
             mem: memory::Page::default(),
             cfg_snapshot: cfg,
             deps: Some(deps),
@@ -829,6 +829,7 @@ impl CompanionState {
         if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
             self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
+            self.type_here();
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_partial(full, delta, word_count).in_session(self.text_session));
             }
@@ -852,12 +853,15 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
+        // An old chat stays in view until its new message is there. See `refresh_pages`.
+        let goes_on = self.tab == ActiveTab::Activity && self.p.task_open.is_some() && !self.live_status.running && self.deps.is_some();
         if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
+            self.type_here();
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
             }
         }
-        self.tab = ActiveTab::Home;
+        if !goes_on { self.tab = ActiveTab::Home; }
         self.text_session = buadive_voice::next_session();
         self.goal_edit = TextEdit::new("");
     }
@@ -1586,7 +1590,7 @@ impl CompanionState {
                 if let Err(e) = buadive_core::mine::forget_jobs() { tracing::warn!("{e}"); }
                 self.runs.clear();
                 self.p.earlier.clear();
-                self.p.talk_from = chrono::Utc::now();
+                buadive_core::chats::new_chat();
                 self.selected_run_id = None;
                 self.pending_clear_recent.clear();
                 self.toast = Some(
@@ -2620,7 +2624,7 @@ impl CompanionState {
         let report = vec![step("open_app", serde_json::json!({"app": "Excel"}), None, false), step("done", serde_json::json!({}), None, true), step("click", serde_json::json!({}), Some("Send"), false)];
         let task = |n: i64, hours: i64, goal: &str, ok: bool, ms: u64, answer: &str, steps: &[Step]| Task {
             id: format!("example-{n}"), at: chrono::Utc::now() - chrono::Duration::hours(hours), goal: goal.into(), ok: Some(ok), ms, answer: answer.into(), steps: steps.to_vec(),
-            rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, next: Vec::new(), how: Vec::new(),
+            rules: if n == 1 { vec!["When I open my morning pages, use the tabs that are open".into()] } else { Vec::new() }, next: Vec::new(), how: Vec::new(), chat: String::new(),
             done: steps.iter().enumerate().map(|(i, step)| { let mut one = chat::done_of(step); (one.id, one.ms) = (format!("shot-{}", i % 3), 1200 + 900 * i as u64); one }).collect(),
         };
         for (i, of) in [parts::Scene::Web, parts::Scene::Plan, parts::Scene::Doc].into_iter().enumerate() { self.p.shots.insert(format!("shot-{i}"), parts::scene_pixels(of).clone()); }
@@ -3641,13 +3645,16 @@ mod tests {
         rt.frame(0.);
         for id in &old { assert!(rt.find(&format!("talk-{id}")).is_some(), "{id}"); }
         rt.update(|s, _| {
-            // Newer ones of this chat are kept in their order, and a long pause begins a new chat.
-            let now = s.p.tasks[0].clone();
-            let at = |minutes: i64, id: &str| buadive_core::activity::Task { id: id.into(), at: now.at - chrono::Duration::minutes(minutes), ..s.p.tasks[0].clone() };
-            let from = now.at - chrono::Duration::days(1);
-            let ids = |all: Vec<buadive_core::activity::Task>| pages::said_since(from, Some(&now), all.into_iter()).into_iter().map(|t| t.id).collect::<Vec<_>>();
-            assert_eq!(ids(vec![at(5, "b"), at(20, "a"), at(5, "b"), at(200, "old")]), ["a", "b"]);
-            assert!(pages::said_since(now.at, Some(&now), vec![at(5, "b")].into_iter()).is_empty(), "New task begins with an empty page");
+            // Only messages of this chat are above, in their order, however long ago they were.
+            let now = buadive_core::activity::Task { chat: "a".into(), ..s.p.tasks[0].clone() };
+            let at = |minutes: i64, id: &str, chat: &str| buadive_core::activity::Task { id: id.into(), chat: chat.into(), at: now.at - chrono::Duration::minutes(minutes), ..now.clone() };
+            let all = vec![at(5, "b", "a"), at(5, "b", "a"), at(9, "other", ""), at(2000, "a", "")];
+            assert_eq!(pages::said_before_in(Some(&now), all.clone().into_iter()).into_iter().map(|t| t.id).collect::<Vec<_>>(), ["a", "b"]);
+            // The side list has one line for each chat, with its first words.
+            let mut list = all;
+            list.remove(1);
+            list[2].goal = "Asked first".into();
+            assert_eq!(chat::chats_of(&list).into_iter().map(|(t, name)| (t.id.as_str(), name)).collect::<Vec<_>>(), [("b", "Asked first"), ("other", now.goal.as_str())]);
             s.new_task();
             assert!(s.p.earlier.is_empty());
         });
@@ -3736,6 +3743,20 @@ mod tests {
     }
 
     #[test]
+    fn an_old_chat_opens_with_all_its_messages() {
+        let mut state = CompanionState::preview_demo();
+        state.show_example("home");
+        state.p.tasks[1].chat = "example-3".into();
+        let mut rt = preview_runtime(state, (1140., 1500.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("old-example-2").is_some() && rt.find("old-example-3").is_none(), "one line for the chat");
+        rt.click("old-example-2");
+        rt.frame(0.1);
+        assert!(rt.find("talk-example-3").is_some() && rt.find("talk-example-4").is_none());
+        assert!(rt.find("delete-example-3").is_some(), "the whole chat is deleted");
+    }
+
+    #[test]
     fn the_side_list_opens_old_tasks_and_starts_new_ones() {
         let mut state = CompanionState::preview_demo();
         state.show_example("home");
@@ -3744,7 +3765,7 @@ mod tests {
         rt.click("old-example-3");
         rt.frame(0.1);
         assert_eq!((rt.state.tab, rt.state.p.task_open.as_deref()), (ActiveTab::Activity, Some("example-3")));
-        rt.click("menu-New task");
+        rt.click("menu-New chat");
         rt.frame(0.2);
         assert_eq!(rt.state.tab, ActiveTab::Home);
         rt.click("menu-Saved");

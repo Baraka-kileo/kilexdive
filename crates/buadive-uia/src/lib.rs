@@ -2,11 +2,13 @@
 pub mod ax;
 #[cfg(windows)]
 pub mod chromium;
+pub mod behind;
 pub mod engine;
 pub mod helper;
 pub mod types;
 pub mod watcher;
 
+pub use behind::{behind, set_behind, work_window};
 pub use engine::{
     is_browser_process, is_self_process, is_self_window, score_browser_tab_match, UiaActionResult,
     UiaEngine,

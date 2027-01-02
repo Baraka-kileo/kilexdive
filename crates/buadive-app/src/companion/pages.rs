@@ -46,7 +46,6 @@ pub(super) struct Pages {
     /// Which parts of a path show every tool.
     pub folds: std::collections::HashMap<(String, usize), bool>,
     /// The chat on Home: since when, and what was said before the newest message. The oldest first.
-    pub talk_from: DateTime<Utc>,
     pub earlier: Vec<Task>,
     /// Steps without a picture.
     pub no_shot: std::collections::HashSet<String>,
@@ -72,7 +71,7 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, show: 0,
-            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folds: Default::default(), talk_from: Utc::now(), earlier: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folds: Default::default(), earlier: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
             shots: Default::default(), large: None, large_shot: None, cards: Default::default(), cards_asked: Default::default(), step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }
@@ -141,16 +140,15 @@ fn plan_words(plan: Option<Plan>) -> Option<String> {
     Some(format!("{days} at {:02}:{:02}", plan.hour, plan.minute))
 }
 
-/// The messages before the newest one in this chat, the oldest first. After an hour of quiet a new chat begins.
-pub(super) fn said_since(from: DateTime<Utc>, now: Option<&Task>, all: impl Iterator<Item = Task>) -> Vec<Task> {
+/// What was said before in the chat of `now`, the oldest first. At most the last twenty.
+pub(super) fn said_before_in(now: Option<&Task>, all: impl Iterator<Item = Task>) -> Vec<Task> {
     let Some(now) = now else { return Vec::new() };
-    let mut old: Vec<Task> = all.filter(|t| t.ok.is_some() && t.at >= from && t.at <= now.at && t.id != now.id && !t.goal.is_empty() && !t.only_told_a_rule()).collect();
+    let mut old: Vec<Task> = all.filter(|t| t.chat() == now.chat() && t.ok.is_some() && t.at <= now.at && t.id != now.id && !t.goal.is_empty() && !t.only_told_a_rule()).collect();
     old.sort_by(|a, b| b.at.cmp(&a.at));
     old.dedup_by(|a, b| a.id == b.id);
-    let mut next = now.at;
-    let mut kept: Vec<Task> = old.into_iter().take_while(|t| { let near = next - t.at < chrono::Duration::hours(1); next = t.at; near }).take(20).collect();
-    kept.reverse();
-    kept
+    old.truncate(20);
+    old.reverse();
+    old
 }
 
 impl CompanionState {
@@ -170,6 +168,11 @@ impl CompanionState {
         if running { self.p.picker = None; }
         // The steps of an old task that is being read stay open.
         if new { self.p.picture = None; }
+        let now = now.map(|mut t| { if self.deps.is_some() { t.chat = buadive_core::chats::of(&t); } t });
+        // A message typed in an old chat goes on in view, and not on a page of its own.
+        if new && self.tab == ActiveTab::Activity && self.p.task_open.as_ref().and_then(|id| self.task(id)).is_some_and(|open| now.as_ref().is_some_and(|t| t.chat() == open.chat())) {
+            (self.tab, self.p.task_open) = (ActiveTab::Home, None);
+        }
         self.p.now = now;
         self.p.watching |= running || new;
         // Previews and tests have no profile to keep anything in.
@@ -180,7 +183,7 @@ impl CompanionState {
         }
         if self.deps.is_some() {
             let same_run = self.runs.last().map(activity::tasks_of).unwrap_or_default();
-            self.p.earlier = said_since(self.p.talk_from, self.p.now.as_ref(), self.p.tasks.iter().cloned().chain(same_run));
+            self.p.earlier = said_before_in(self.p.now.as_ref(), self.p.tasks.iter().cloned().chain(same_run.into_iter().map(|mut t| { t.chat = buadive_core::chats::of(&t); t })));
         }
         if self.tab == ActiveTab::Home { self.load_shots(None); if !running { self.load_cards(None); } }
     }
@@ -497,7 +500,7 @@ fn shortcut_steps(s: &CompanionState, x: &Shortcut) -> El {
     let about = if x.steps.is_empty() { "The AI does this one from start to end." }
         else if x.needs_ai() { "The AI does the marked part. The rest repeats by itself." }
         else { "No AI needed, so it is fast and uses none of your plan. If something on the screen has changed, the AI finds the new way and it is saved here." };
-    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), done: Vec::new() };
+    let shown = Task { id: String::new(), at: Utc::now(), goal: x.goal.clone(), ok: Some(true), ms: 0, answer: String::new(), steps: x.steps.clone(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), chat: String::new(), done: Vec::new() };
     col().key(format!("steps-{}", x.name)).w_full().px(22.).py(18.).gap(10.).mb(22.).radius(20.).fill(bg_surface()).border(1., border_subtle())
         .child(row().w_full().items_center().child(quiet(if x.took_ms > 0 { format!("Took {} the last time", took(x.took_ms)) } else { "Its steps".to_owned() }).grow(1.))
             .child(delete(s, x.name.clone(), |s, name| {

@@ -18,6 +18,8 @@ pub enum Near {
     Mouse,
     /// Answers sit beside the thing they are about: left, top, right, bottom on the screen.
     Thing(i32, i32, i32, i32),
+    /// A yes or no always comes from the bar, so the user knows where to look.
+    Bar,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +263,8 @@ struct Scene {
     aim: Bounds,
     /// Beside a thing, not at the mouse.
     thing: bool,
+    /// The bar, when it belongs to that.
+    bar: Option<Bounds>,
     screen: Bounds,
     /// Screen positions per unit of size.
     unit: f32,
@@ -289,7 +293,8 @@ impl Scene {
         taken.extend(crate::slips::areas());
         taken.extend(crate::caption::area());
         // The notch, which is left out of captures.
-        taken.push(crate::slips::bar_room(screen, (208. * unit) as i32, (48. * unit) as i32));
+        let bar = crate::slips::bar_room(screen, (208. * unit) as i32, (48. * unit) as i32);
+        taken.push(bar);
         // Only the part of the thing that is on this screen. Beside something huge there is no room.
         let shown = thing.map(|(l, t, r, b)| (l.max(screen.0), t.max(screen.1), r.min(screen.2), b.min(screen.3)))
             .filter(|(l, t, r, b)| r > l && b > t && (r - l) as i64 * (b - t) as i64 * 2 < (screen.2 - screen.0) as i64 * (screen.3 - screen.1) as i64);
@@ -297,7 +302,7 @@ impl Scene {
         if shown.is_some() {
             taken.push(mouse);
         }
-        Self { aim: shown.unwrap_or(mouse), thing: shown.is_some(), screen, unit, taken }
+        Self { aim: shown.unwrap_or(mouse), thing: shown.is_some(), bar: (near == Near::Bar).then_some(bar), screen, unit, taken }
     }
 
     /// Places beside it, the best side first. All of them are on the screen.
@@ -346,11 +351,19 @@ impl Scene {
     /// Beside its aim if a side is blank, else anywhere on the screen. Returns the place and whether it
     /// covers something.
     fn place(&self, size: (i32, i32)) -> ((i32, i32), bool) {
+        if let Some(bar) = self.bar { return (self.at_bar(bar, size), false); }
         let (side, good) = self.spot(size, self.look(size).as_ref());
         if good {
             return (side, false);
         }
         self.screen_map().and_then(|map| self.anywhere(size, &map, self.aim, &[])).unwrap_or((side, true))
+    }
+
+    /// In the middle, right below the bar, or above it when the bar is at the bottom.
+    fn at_bar(&self, bar: Bounds, (w, h): (i32, i32)) -> (i32, i32) {
+        let gap = (8. * self.unit) as i32;
+        let low = bar.1 > (self.screen.1 + self.screen.3) / 2;
+        ((bar.0 + bar.2 - w) / 2, if low { bar.1 - gap - h } else { bar.3 + gap })
     }
 
     /// The whole screen as it is now.
@@ -376,6 +389,7 @@ impl Scene {
 
     /// The corner for the dot. None far from the aim, where it would claim to belong to something else.
     fn dot(&self, at: (i32, i32), size: (i32, i32)) -> Option<(bool, bool)> {
+        if self.bar.is_some() { return None; }
         let own = (at.0, at.1, at.0 + size.0, at.1 + size.1);
         let (a, b) = crate::placement::link(own, self.aim);
         let far = ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32);
@@ -738,7 +752,7 @@ mod tests {
             ("list", LIST, vec![]),
             ("undo", "3 photos are in Trip.", labels(&["Undo"])),
             ("two", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Send", "No"])),
-            ("three", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Send", "No", "Stop asking"])),
+            ("three", "Send this to **Ana Silva**?\n“I am running ten minutes late, please start without me…”", labels(&["Yes", "No"])),
             ("choice", "I found three trains that arrive before noon. Which one do you want?", labels(&["The 08:10", "The 09:25", "The 10:40 with one change"])),
         ]
     }
@@ -810,7 +824,7 @@ mod tests {
     const SIZE: (i32, i32) = (300, 120);
 
     fn scene(aim: Bounds, thing: bool, screen: Bounds, unit: f32) -> Scene {
-        Scene { aim, thing, screen, unit, taken: Vec::new() }
+        Scene { aim, thing, bar: None, screen, unit, taken: Vec::new() }
     }
 
     fn inside(own: Bounds, screen: Bounds) -> bool {
@@ -828,6 +842,19 @@ mod tests {
                 let own = (x, y, x + SIZE.0, y + SIZE.1);
                 assert!(inside(own, screen), "{own:?} on {screen:?}");
                 assert!(!touches(own, scene.aim, 0), "{own:?} covers the mouse at {mouse:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_yes_or_no_is_always_at_the_bar() {
+        let screen = (0, 0, 1920, 1080);
+        for (bar, top) in [((752, 0, 1168, 48), 56), ((752, 1032, 1168, 1080), 1032 - 8 - SIZE.1)] {
+            for mouse in [(5, 5), (960, 60), (1900, 1000)] {
+                let scene = Scene { bar: Some(bar), ..scene(mouse_box(mouse, 1.), false, screen, 1.) };
+                let ((x, y), _) = scene.place(SIZE);
+                assert_eq!((x + SIZE.0 / 2, y), (960, top));
+                assert!(scene.dot((x, y), SIZE).is_none());
             }
         }
     }

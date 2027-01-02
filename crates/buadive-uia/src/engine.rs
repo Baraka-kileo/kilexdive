@@ -238,7 +238,10 @@ impl UiaEngine {
                             // The watcher compares snapshots, so new words must not look like a change.
                             let words = if observe_only { Vec::new() } else { wanted_now.lock().clone() };
                             let captured_at = std::time::Instant::now();
-                            let snapshot = backend.snapshot(None, max_nodes, observe_only, &words).map(|mut snapshot| {
+                            // While the user writes in our own window, the one behind it is meant.
+                            let behind = crate::behind();
+                            let snapshot = backend.snapshot(behind.as_ref().map(|w| w.hwnd), max_nodes, observe_only, &words).map(|mut snapshot| {
+                                snapshot.window.is_foreground |= behind.is_some();
                                 snapshot.captured_at = Some(captured_at);
                                 snapshot
                             });
@@ -298,7 +301,7 @@ impl UiaEngine {
                             ));
                         }
                         UiaCommand::ForegroundWindow { reply } => {
-                            let _ = reply.send(backend.foreground_window_info());
+                            let _ = reply.send(crate::behind().map_or_else(|| backend.foreground_window_info(), Ok));
                         }
                     }
                 }

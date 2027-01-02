@@ -90,6 +90,8 @@ fn words_for(tool: &str, args: &Value) -> Option<String> {
 pub fn done_in(events: &[TraceEvent]) -> Vec<Done> {
     let mut all: Vec<Done> = Vec::new();
     let mut open: Option<(String, String, String)> = None;
+    // A step also took the time to think about it, or a job of 28 seconds would have steps of "under 1 s".
+    let mut since = events.first().map(|ev| ev.timestamp);
     for ev in events {
         match ev.kind {
             TraceEventKind::ToolCall | TraceEventKind::StreamAction => open = ev.tool_name.as_deref().zip(ev.tool_args.as_ref()).and_then(|(tool, args)| {
@@ -97,7 +99,8 @@ pub fn done_in(events: &[TraceEvent]) -> Vec<Done> {
                 words_for(tool, args).map(|say| (tool.to_owned(), say, app))
             }),
             TraceEventKind::ToolResult | TraceEventKind::Error => if let Some((tool, say, app)) = open.take() {
-                let (ok, ms) = (ev.kind == TraceEventKind::ToolResult, ev.duration_ms.unwrap_or(0));
+                let (ok, ms) = (ev.kind == TraceEventKind::ToolResult, since.map_or(0, |from| (ev.timestamp - from).num_milliseconds().max(0) as u64).max(ev.duration_ms.unwrap_or(0)));
+                since = Some(ev.timestamp);
                 match all.last_mut() {
                     // Scrolling five times is one line, with the newest picture.
                     Some(last) if last.say == say && last.ok == ok => { last.ms += ms; last.id = ev.id.clone(); }

@@ -800,7 +800,7 @@ impl Shown {
         let size = ((width * unit) as i32, (expected * unit) as i32);
         let ((x, y), covering) = match near {
             Near::Thing(..) => crate::bubble::place_near(near, size),
-            Near::Mouse => place((left, top, right, bottom), size, unit, None),
+            Near::Mouse | Near::Bar => place((left, top, right, bottom), size, unit, None),
         };
         let now = Instant::now();
         let mut ink = Ink::new(density_at(x, y) * grow)?;

@@ -35,7 +35,11 @@ fn takes_away(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// The question for the quick brain, if this request may be a single press on this screen.
-pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot) -> Option<QuickAsk> {
+pub(crate) fn ask(input: &SteerEvent, snap: &UiSnapshot, said_before: &str) -> Option<QuickAsk> {
+    // An answer, or going on with something, makes sense only to who knows what came before.
+    if said_before.contains('?') || crate::pen::goes_on_with_something(&input.text) {
+        return None;
+    }
     let words = input.text.split_whitespace().count();
     let spoken: Vec<String> = input.text.to_lowercase().split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty()).map(String::from).collect();
@@ -100,24 +104,25 @@ mod tests {
     #[test]
     fn short_requests_are_asked_about_and_longer_work_is_not() {
         let snap = screen(&[("e1", "btn", "Mute"), ("e2", "link", "Settings"), ("e3", "text", "Hello"), ("e4", "btn", "")]);
-        let q = ask(&said("stop the alerts please"), &snap).unwrap();
+        let q = ask(&said("stop the alerts please"), &snap, "").unwrap();
         assert_eq!(q.controls.len(), 2, "only named controls that can be pressed");
         assert_eq!(q.controls[1].what, "link \"Settings\"");
-        assert!(ask(&said("zima arifa"), &snap).is_some(), "any language");
+        assert!(ask(&said("zima arifa"), &snap, "Done.").is_some(), "any language");
+        assert!(ask(&said("yes do it"), &snap, "May I use the mouse? Say yes.").is_none() && ask(&said("contune wirting"), &snap, "").is_none());
         for text in ["what does this button do", "write a letter to my teacher", "click this", "open settings and then click save",
             "I would like you to find me three good laptops and put them all in a table for me"] {
-            assert!(ask(&said(text), &snap).is_none(), "{text}");
+            assert!(ask(&said(text), &snap, "").is_none(), "{text}");
         }
         let mut half = said("stop the");
         half.is_final = false;
-        assert!(ask(&half, &snap).is_none(), "still speaking");
+        assert!(ask(&half, &snap, "").is_none(), "still speaking");
     }
 
     #[test]
     fn a_protected_field_is_never_named() {
         let mut snap = screen(&[("e1", "btn", "Next"), ("e2", "btn", "Back"), ("e3", "edit", "PIN")]);
         snap.nodes[2].is_protected = true;
-        assert!(ask(&said("go on then"), &snap).unwrap().controls.iter().all(|c| c.id != "e3"));
+        assert!(ask(&said("go on then"), &snap, "").unwrap().controls.iter().all(|c| c.id != "e3"));
     }
 
     #[test]
@@ -131,8 +136,8 @@ mod tests {
     #[test]
     fn a_remark_presses_nothing_and_reset_has_to_be_said() {
         let snap = screen(&[("e1", "btn", "Reset"), ("e2", "btn", "Any time"), ("e3", "btn", "Close tab"), ("e4", "btn", "Restart later")]);
-        for text in ["I can departure anytime.", "My sister is coming", "We leave at five"] { assert!(ask(&said(text), &snap).is_none(), "{text}"); }
-        for text in ["I want the red one", "reset it"] { assert!(ask(&said(text), &snap).is_some(), "{text}"); }
+        for text in ["I can departure anytime.", "My sister is coming", "We leave at five"] { assert!(ask(&said(text), &snap, "").is_none(), "{text}"); }
+        for text in ["I want the red one", "reset it"] { assert!(ask(&said(text), &snap, "").is_some(), "{text}"); }
         assert!(press("e1", "so continue looking", &snap).is_none());
         assert!(press("e1", "clear the form please", &snap).is_some());
         assert!(press("e3", "the next one", &snap).is_none() && press("e3", "close it", &snap).is_some());

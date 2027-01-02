@@ -14,9 +14,11 @@ impl CompanionState {
         self.tab = ActiveTab::Home;
         (self.p.sure, self.p.picker) = (None, None);
         // A task that runs stays in view: it can be changed there, or stopped.
-        if !self.live_status.running { self.p.watching = false; }
-        self.p.talk_from = Utc::now();
-        self.p.earlier.clear();
+        if !self.live_status.running {
+            self.p.watching = false;
+            self.p.earlier.clear();
+            buadive_core::chats::new_chat();
+        }
         self.goal_edit.focused = true;
     }
 
@@ -26,7 +28,24 @@ impl CompanionState {
         self.p.find.focused = true;
     }
 
+    /// Back to the chat that goes on.
+    fn show_live(&mut self) {
+        (self.tab, self.p.watching) = (ActiveTab::Home, true);
+        (self.p.task_open, self.p.sure, self.p.picker) = (None, None, None);
+        self.load_shots(None);
+        self.load_cards(None);
+    }
+
+    /// What is typed now belongs to the chat on the screen. An old one goes on, and the AI hears what was said there.
+    pub(super) fn type_here(&mut self) {
+        let old = if self.tab == ActiveTab::Activity && !self.live_status.running { self.p.task_open.as_deref().and_then(|id| self.p.tasks.iter().find(|t| t.id == id)).map(|t| t.chat().to_owned()) } else { None };
+        if old.is_none() && self.tab == ActiveTab::Home && !self.p.watching && !self.live_status.running { return; }
+        buadive_core::chats::typed_in(old.as_deref(), self.text_session, || buadive_core::chats::said_in(self.p.tasks.iter(), old.as_deref().unwrap_or_default()));
+    }
+
     pub(super) fn open_task(&mut self, id: &str) {
+        let chat = self.p.tasks.iter().find(|t| t.id == id).map(|t| t.chat().to_owned());
+        if chat.is_some() && chat == buadive_core::chats::open() && self.p.now.as_ref().is_some_and(|t| chat.as_deref() == Some(t.chat())) { return self.show_live(); }
         self.tab = ActiveTab::Activity;
         (self.p.task_open, self.p.sure, self.p.picker, self.details) = (Some(id.to_owned()), None, None, false);
         // What is in view on Home stays, unless many pictures have come together.
@@ -93,7 +112,7 @@ pub(super) fn menu(s: &CompanionState) -> El {
     };
     let saved = matches!(s.tab, ActiveTab::Notes | ActiveTab::Shortcuts | ActiveTab::Learn);
     let top = col().w_full().gap(1.)
-        .child(item("New task", &I_PEN, "Ctrl N", s.tab == ActiveTab::Home && !s.live_status.running && !s.p.watching, |s| s.new_task()))
+        .child(item("New chat", &I_PEN, "Ctrl N", s.tab == ActiveTab::Home && !s.live_status.running && !s.p.watching, |s| s.new_task()))
         .child(item("Search", &I_SEARCH, "Ctrl K", s.tab == ActiveTab::Activity && s.p.task_open.is_none(), |s| s.search_tasks()))
         .child(item("Saved", &I_SAVED, "", saved, |s| { s.tab = ActiveTab::Notes; s.p.sure = None; }));
     let history = if slim { el().grow(1.) } else { history(s) };
@@ -102,6 +121,15 @@ pub(super) fn menu(s: &CompanionState) -> El {
         .children(set_up_card(s, slim))
         .child(talk_card(s, slim))
         .child(item("Settings", &I_GEAR, "", s.tab == ActiveTab::Settings, |s| s.open_settings(None)))
+}
+
+/// The newest task of each chat with the first words of that chat, the newest chat first.
+pub(super) fn chats_of(tasks: &[Task]) -> Vec<(&Task, &str)> {
+    let mut all: Vec<(&Task, &str)> = Vec::new();
+    for t in tasks {
+        match all.iter_mut().find(|(newest, _)| newest.chat() == t.chat()) { Some(one) => one.1 = &t.goal, None => all.push((t, &t.goal)) }
+    }
+    all
 }
 
 /// The tasks of before, by day. The one that runs is first.
@@ -114,17 +142,21 @@ fn history(s: &CompanionState) -> El {
     if s.live_status.running {
         last = "Today".into();
         let goal = s.live_status.goal.trim();
+        let goal = s.p.earlier.first().map_or(goal, |first| first.goal.as_str());
         let goal = if goal.is_empty() { i18n::say("Working") } else { goal };
-        all = all.child(head(last.clone())).child(one("old-now".into(), s.tab == ActiveTab::Home).label(goal.to_owned()).on_press(|s: &mut CompanionState| s.new_task())
+        all = all.child(head(last.clone())).child(one("old-now".into(), s.tab == ActiveTab::Home).label(goal.to_owned()).on_press(|s: &mut CompanionState| s.show_live())
             .child(spinner(14.)).child(say(goal, 14., 480., text_primary()).truncate().grow(1.).shrink().min_w(0.)));
     }
-    for t in s.p.tasks.iter().take(60) {
+    let live = s.p.now.as_ref().filter(|_| s.live_status.running).map(|t| t.chat().to_owned());
+    // One line for each chat, where its newest message is. Its name is what was asked first.
+    for (t, name) in chats_of(&s.p.tasks).into_iter().filter(|(t, _)| live.as_deref() != Some(t.chat())).take(60) {
         let of = day(t.at);
         if of != last { all = all.child(head(of.clone())); last = of; }
         let id = t.id.clone();
-        let on = s.tab == ActiveTab::Activity && s.p.task_open.as_ref() == Some(&t.id);
-        all = all.child(one(format!("old-{}", t.id), on).label(t.goal.clone()).on_press(move |s: &mut CompanionState| s.open_task(&id))
-            .child(say(t.goal.clone(), 14., 460., text_primary()).truncate().grow(1.).shrink().min_w(0.))
+        let shown = if s.tab == ActiveTab::Activity { s.p.task_open.as_ref().and_then(|id| s.p.tasks.iter().find(|o| o.id == *id)) } else if s.tab == ActiveTab::Home && s.p.watching { s.p.now.as_ref() } else { None };
+        let on = shown.is_some_and(|o| o.chat() == t.chat());
+        all = all.child(one(format!("old-{}", t.id), on).label(name.to_owned()).on_press(move |s: &mut CompanionState| s.open_task(&id))
+            .child(say(name.to_owned(), 14., 460., text_primary()).truncate().grow(1.).shrink().min_w(0.))
             .children((t.ok != Some(true)).then(|| if t.asks() { say("Asked you", 12., 480., text_dim()) } else { say("Not finished", 12., 480., bad()) })));
     }
     all
@@ -223,7 +255,7 @@ fn short_line(key: String, ic: &'static Icon, words: &str) -> El {
 
 pub(super) fn home(s: &CompanionState, k: &Kit) -> El {
     if s.live_status.running || s.p.watching {
-        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), done: Vec::new() };
+        let empty = Task { id: String::new(), at: Utc::now(), goal: s.live_status.goal.clone(), ok: None, ms: 0, answer: String::new(), steps: Vec::new(), rules: Vec::new(), next: Vec::new(), how: Vec::new(), chat: String::new(), done: Vec::new() };
         return talk(s, k, s.p.now.as_ref().unwrap_or(&empty), true);
     }
     let at = s.p.ideas.min(IDEAS.len() - 1);
@@ -378,7 +410,7 @@ fn tool_sign(tool: &str) -> &'static Icon {
 /// The program and the time of a step, in small letters.
 fn about_step(one: &Done, ms: u64) -> String {
     let app = one.app.split_whitespace().map(|w| { let mut c = w.chars(); c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect()) }).collect::<Vec<_>>().join(" ");
-    let time = if ms == 0 { String::new() } else { pages::took(ms) };
+    let time = if ms < 1000 { String::new() } else { pages::took(ms) };
     let all: Vec<String> = [if app.is_empty() { app } else { format!("in {app}") }, time, if one.ok { String::new() } else { "did not work".into() }].into_iter().filter(|p| !p.is_empty()).collect();
     all.join(", ")
 }
@@ -400,10 +432,16 @@ pub(super) fn large_picture(s: &CompanionState) -> Option<El> {
         .child(el().w_full().h_full().pixels_fit(picture, rune::SurfaceFit::Fit)))
 }
 
+/// The step that gives a place its name: what was done there, and not that it looked first.
+fn main_of(part: &[Done]) -> usize {
+    let looks = |d: &Done| matches!(d.tool.as_str(), "screenshot" | "snippet" | "inspect" | "read_page" | "wait" | "watch_dom" | "list_windows" | "list_apps" | "list_files" | "memory_search" | "memory_read");
+    if looks(&part[0]) { part.iter().position(|d| !looks(d)).unwrap_or(0) } else { 0 }
+}
+
 /// What else was done in this place, and how long all of it took. "Read the page, clicked “Reviews” · 14 s"
-fn about_part(part: &[Done]) -> String {
+fn about_part(part: &[Done], main: usize) -> String {
     let mut others: Vec<String> = Vec::new();
-    for one in &part[1..] {
+    for (_, one) in part.iter().enumerate().filter(|(n, _)| *n != main) {
         let mut c = one.say.chars();
         let words = if others.is_empty() { one.say.clone() } else { c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect()) };
         if !others.iter().any(|o| o.eq_ignore_ascii_case(&words)) { others.push(words); }
@@ -414,7 +452,7 @@ fn about_part(part: &[Done]) -> String {
     if more > 0 { words += &format!(" +{more}"); }
     let (ms, failed) = (part.iter().map(|d| d.ms).sum::<u64>(), part.iter().filter(|d| !d.ok).count());
     let failed = match failed { 0 => String::new(), _ if part.len() == 1 => "did not work".into(), n => format!("{n} did not work") };
-    [words, if ms == 0 { String::new() } else { took(ms) }, failed].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+    [words, if ms < 1000 { String::new() } else { took(ms) }, failed].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// The steps as a path inside the chat, one line for each place. A press on a line shows every tool used there.
@@ -431,9 +469,11 @@ fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
     };
     let mut all = col().key("path").w_full().px(8.);
     for (n, part) in parts.iter().enumerate() {
-        let (first, more) = (&part[0], &part[1..]);
+        let main = main_of(part);
+        let first = &part[main];
+        let more: Vec<&Done> = part.iter().enumerate().filter(|(n, _)| *n != main).map(|(_, d)| d).collect();
         let open = !more.is_empty() && s.p.folds.get(&(t.id.clone(), n)).copied().unwrap_or(false);
-        let about = about_part(part);
+        let about = about_part(part, main);
         let of = (t.id.clone(), n);
         let mut head = col().key(format!("step-{n}")).w_full().min_w(0.).pt(3.).child(say(first.say.clone(), 14.5, 560., if first.ok { text_primary() } else { bad() }).wrap())
             .children((!about.is_empty()).then(|| say(about, 13., 440., text_dim()).wrap()));
@@ -471,12 +511,12 @@ type Shot = (buadive_cursor::RawBgraFrame, buadive_uia::Rect);
 
 fn shot_of_work(cfg: &AppConfig, size: buadive_cursor::ScreenResolution) -> Option<Option<Shot>> {
     use buadive_cursor::{capture_raw_bgra_frame, ScreenshotScope};
-    let front = buadive_uia::foreground_window()?;
+    let front = buadive_uia::work_window()?;
     if buadive_uia::is_self_window(&front) { return None; }
     if cfg.is_app_excluded(&front.process_name, &front.title) { return Some(None); }
     let shot = capture_raw_bgra_frame(size, ScreenshotScope::Window).ok()?;
     // Another window or page may have come to the front in between, and that one could be private.
-    let now = buadive_uia::foreground_window()?;
+    let now = buadive_uia::work_window()?;
     if cfg.is_app_excluded(&now.process_name, &now.title) { return Some(None); }
     if now.hwnd != front.hwnd || now.process_name != front.process_name || now.title != front.title || now.rect != front.rect { return None; }
     Some(Some((shot, front.rect)))
@@ -521,9 +561,9 @@ pub fn keep_step_pictures(cfg: std::sync::Arc<parking_lot::RwLock<AppConfig>>) {
             // The page needs a moment to show what the step did.
             std::thread::sleep(std::time::Duration::from_millis(160));
             let cfg = cfg.read().clone();
-            if !cfg.step_pictures || buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
+            if !cfg.step_pictures || buadive_uia::work_window().is_none_or(|w| too_private(&w.title)) { continue; }
             let Some(Some((shot, area))) = shot_of_work(&cfg, buadive_cursor::ScreenResolution::P720) else { continue };
-            if buadive_uia::foreground_window().is_none_or(|w| too_private(&w.title)) { continue; }
+            if buadive_uia::work_window().is_none_or(|w| too_private(&w.title)) { continue; }
             let (wide, tall) = ((area.right - area.left).max(1) as f32, (area.bottom - area.top).max(1) as f32);
             let at = at.map(|(x, y)| ((x - area.left) as f32 / wide * shot.width as f32, (y - area.top) as f32 / tall * shot.height as f32));
             let Some(jpeg) = small_jpeg(shot, at) else { continue };
@@ -570,7 +610,7 @@ impl CompanionState {
     /// Brings the pictures of a task, or of the one on Home, without holding up the window.
     pub(super) fn load_shots(&mut self, task: Option<&str>) {
         let Some(app) = self.app_handle.clone() else { return };
-        let of: Vec<&Task> = match task { Some(id) => self.p.tasks.iter().filter(|t| t.id == id).collect(), None => self.p.now.iter().chain(self.p.earlier.iter().rev()).collect() };
+        let of: Vec<&Task> = match task { Some(id) => { let chat = self.p.tasks.iter().find(|t| t.id == id).map(|t| t.chat().to_owned()); self.p.tasks.iter().filter(|t| Some(t.chat()) == chat.as_deref()).collect() } None => self.p.now.iter().chain(self.p.earlier.iter().rev()).collect() };
         // Old ones may have no picture any more. They are not looked for again and again.
         // Large ones are sharper, and fewer, so they do not fill the memory.
         let (most, wide) = if self.cfg_snapshot.large_step_pictures { (60, 2 * SMALL_SHOT) } else { (120, SMALL_SHOT) };
@@ -621,7 +661,8 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let now = if now.trim().is_empty() { "Thinking" } else { now.trim() };
     let mut inside = col().w_full();
     // All that was said before in this chat is above, each with its path and its reply.
-    if live { for old in &s.p.earlier { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); } }
+    let before: Vec<&Task> = if live { s.p.earlier.iter().collect() } else { s.p.tasks.iter().rev().filter(|o| o.chat() == t.chat() && o.id != t.id && o.at <= t.at).collect() };
+    for old in &before { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); }
     inside = inside.child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
     if live {
         let told: Vec<El> = notices(s).into_iter().collect();
@@ -653,7 +694,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let dock = row().w_full().max_w(740.).pl(12.).pr(8.).py(7.).gap(3.).items_center().radius(27.).fill(bg_field()).border(1., border_subtle()).shadow(6., 24., Color::srgb(0).alpha(0.12))
         .child(el().grow(1.).shrink().min_w(0.).child(words_field(s, k, if running { "Add something, or change it" } else { "What next?" }, 38.))).child(talk_button(s)).child(end);
     col().w_full().grow(1.).shrink().min_h(0.).items_center()
-        .child(chat_sheet(if live { format!("page-job-{}", t.id) } else { "page-task".into() }, live && !s.p.earlier.is_empty(), 796., inside))
+        .child(chat_sheet(if live { format!("page-job-{}", t.id) } else { "page-task".into() }, !before.is_empty(), 796., inside))
         .child(col().w_full().items_center().px(28.).pt(6.).pb(if running { 12. } else { 20. }).gap(7.).child(dock)
             .children(running.then(|| say(i18n::say("You can keep using your computer. Press Esc to stop."), 12.5, 430., text_dim()))))
 }
@@ -686,12 +727,15 @@ fn actions(s: &CompanionState, t: &Task, live: bool) -> El {
         })))
         .children((t.ok == Some(true) && !t.steps.is_empty() && !shortcuts_has(s, &t.goal)).then(|| button(Kind::Bare, Some(&I_BOLT), "Make a shortcut", "job-save", move |s| s.begin_shortcut(Some(save.clone())))))
         .child(button(Kind::Bare, Some(&I_AGAIN), if t.ok == Some(true) { "Do it again" } else { "Try again" }, "task-again", move |s| { s.tab = ActiveTab::Home; s.send(&again); }))
-        .children((!live).then(|| delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.earlier.retain(|t| t.id != *id); s.p.tasks = activity::list(); s.p.task_open = None; })))
+        .children((!live).then(|| delete(s, t.chat().to_owned(), |s, chat| { activity::remove_chat(chat); s.p.earlier.retain(|t| t.chat() != chat); s.p.tasks = activity::list(); s.p.task_open = None; })))
 }
 
 /// A task of before, or the page where all of them can be searched.
 pub(super) fn past(s: &CompanionState, k: &Kit) -> El {
-    if let Some(t) = s.p.task_open.as_ref().and_then(|id| s.p.tasks.iter().chain(&s.p.now).find(|t| t.id == *id)) { return talk(s, k, t, false); }
+    if let Some(t) = s.p.task_open.as_ref().and_then(|id| s.p.tasks.iter().chain(&s.p.now).find(|t| t.id == *id)) {
+        // The whole chat is shown, so its newest message is the last one.
+        return talk(s, k, s.p.tasks.iter().find(|o| o.chat() == t.chat()).unwrap_or(t), false);
+    }
     let all = button(Kind::Bare, None, "Every run", "all-runs", |s| s.tab = ActiveTab::Timeline);
     if s.p.tasks.is_empty() {
         return sheet("page-search", 760., col().child(title("Search", "", all)).child(quiet("Your tasks will be here, so you can look back or do them again.")));

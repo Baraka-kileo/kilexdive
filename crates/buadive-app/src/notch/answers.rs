@@ -250,7 +250,7 @@ pub(super) fn update(st: &mut NotchWindowState) {
             }
             None => now.hear(News::Elsewhere),
         }
-        with_buttons(if on { question } else { text }.to_owned(), Near::Mouse, live.question.clone(), Some(WAITING))
+        with_buttons(if on { question } else { text }.to_owned(), Near::Bar, live.question.clone(), Some(WAITING))
     } else if live.undo {
         let short = on && fits_bubble(text);
         if on && !short {

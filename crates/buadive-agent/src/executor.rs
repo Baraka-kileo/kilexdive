@@ -168,6 +168,24 @@ pub(crate) enum ToolCue {
     Spatial,
 }
 
+/// Steps that neither click, type nor point in the user's window, so it can stay behind ours.
+fn can_stay_behind(tool: &str, args: &Value) -> bool {
+    match tool {
+        "clipboard_write" | "clipboard_copy_files" => args["paste"] != true,
+        "hotkey" => args["keys"].as_str().is_some_and(|k| { let k = k.to_lowercase(); k.contains("volume") || k.contains("media") }),
+        "done" | "memory_save" | "research" | "app_control" | "recycle_files" => true,
+        _ => tool_cue(tool) == ToolCue::Passive,
+    }
+}
+
+#[test]
+fn only_a_step_that_acts_brings_the_other_window_forward() {
+    let none = serde_json::json!({});
+    for tool in ["screenshot", "inspect", "read_page", "done", "research", "memory_search", "list_files", "wait"] { assert!(can_stay_behind(tool, &none), "{tool}"); }
+    for tool in ["click", "type_text", "scroll", "draw_strokes", "open_url", "open_app", "note", "draw", "highlight", "hotkey", "a_new_tool"] { assert!(!can_stay_behind(tool, &none), "{tool}"); }
+    assert!(can_stay_behind("hotkey", &serde_json::json!({"keys": "volumeup"})) && !can_stay_behind("clipboard_write", &serde_json::json!({"paste": true})));
+}
+
 pub(crate) fn tool_cue(tool: &str) -> ToolCue {
     match tool {
         "hotkey" | "hold_key" | "escape" | "press" | "press_key" | "keypress" | "key"
@@ -391,6 +409,17 @@ impl ToolExecutor {
         frame_follows_keys: bool,
         snapshot_is_current: bool,
     ) -> Result<ExecutedAction> {
+        // The user writes in our window. Their own one comes forward only for a step that needs it, or when it
+        // cannot be seen from where it is.
+        if let Some(window) = buadive_uia::behind() {
+            let unseen = || matches!(tool, "screenshot" | "snippet")
+                && buadive_cursor::capture_raw_bgra_frame(ScreenResolution::P240, ScreenshotScope::Window).is_err();
+            if !can_stay_behind(tool, args) || unseen() {
+                buadive_uia::set_behind(None);
+                focus_window_by_hwnd(window.hwnd)?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
         // Looking, remembering and waiting change nothing, so older marks can still be read.
         if !matches!(tool, "wait" | "watch_dom" | "inspect" | "read_page" | "list_windows" | "list_apps" | "list_files" | "memory_search"
             | "memory_read" | "memory_save" | "screenshot" | "research" | "done" | "note" | "draw" | "annotate_screen" | "highlight" | "show_numbers") {
