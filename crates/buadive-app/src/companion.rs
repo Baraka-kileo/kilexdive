@@ -1585,7 +1585,7 @@ impl CompanionState {
                 }
                 if let Err(e) = buadive_core::mine::forget_jobs() { tracing::warn!("{e}"); }
                 self.runs.clear();
-                self.p.before.clear();
+                self.p.earlier.clear();
                 self.p.talk_from = chrono::Utc::now();
                 self.selected_run_id = None;
                 self.pending_clear_recent.clear();
@@ -2679,10 +2679,10 @@ impl CompanionState {
                 let mut asked = self.p.tasks[2].clone();
                 (asked.goal, asked.ok, asked.ms, asked.steps, asked.done) = ("Which one has the longest battery?".into(), Some(true), 3900, Vec::new(), Vec::new());
                 asked.answer = "Model B has the longest battery, with 40 hours. Model A comes next with 30 hours, and it is also lighter. Model C has only 22 hours, but it charges fully in one hour. If you often travel, Model B is the better choice of the three.".into();
-                self.p.before = vec![self.p.tasks[1].clone(), asked];
+                self.p.earlier = vec![self.p.tasks[1].clone(), asked];
                 let mut stopped = self.p.tasks[3].clone();
                 (stopped.goal, stopped.ok, stopped.ms, stopped.steps, stopped.done, stopped.answer) = ("Put it in the".into(), Some(false), 1400, Vec::new(), Vec::new(), "Cancelled by user.".into());
-                self.p.before.push(stopped);
+                self.p.earlier.push(stopped);
                 self.p.now = Some(self.p.tasks[0].clone());
             }
             "answer" | "answer-links" => {
@@ -3636,7 +3636,7 @@ mod tests {
     fn a_chat_keeps_every_message_with_its_path() {
         let mut state = CompanionState::preview_demo();
         state.show_example("chat");
-        let old: Vec<String> = state.p.before.iter().map(|t| t.id.clone()).collect();
+        let old: Vec<String> = state.p.earlier.iter().map(|t| t.id.clone()).collect();
         let mut rt = preview_runtime(state, (1140., 1500.), 1.);
         rt.frame(0.);
         for id in &old { assert!(rt.find(&format!("talk-{id}")).is_some(), "{id}"); }
@@ -3649,7 +3649,7 @@ mod tests {
             assert_eq!(ids(vec![at(5, "b"), at(20, "a"), at(5, "b"), at(200, "old")]), ["a", "b"]);
             assert!(pages::said_since(now.at, Some(&now), vec![at(5, "b")].into_iter()).is_empty(), "New task begins with an empty page");
             s.new_task();
-            assert!(s.p.before.is_empty());
+            assert!(s.p.earlier.is_empty());
         });
     }
 

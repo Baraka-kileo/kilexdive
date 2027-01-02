@@ -16,7 +16,7 @@ impl CompanionState {
         // A task that runs stays in view: it can be changed there, or stopped.
         if !self.live_status.running { self.p.watching = false; }
         self.p.talk_from = Utc::now();
-        self.p.before.clear();
+        self.p.earlier.clear();
         self.goal_edit.focused = true;
     }
 
@@ -538,7 +538,7 @@ impl CompanionState {
     /// Brings the pictures of a task, or of the one on Home, without holding up the window.
     pub(super) fn load_shots(&mut self, task: Option<&str>) {
         let Some(app) = self.app_handle.clone() else { return };
-        let of: Vec<&Task> = match task { Some(id) => self.p.tasks.iter().filter(|t| t.id == id).collect(), None => self.p.now.iter().chain(self.p.before.iter().rev()).collect() };
+        let of: Vec<&Task> = match task { Some(id) => self.p.tasks.iter().filter(|t| t.id == id).collect(), None => self.p.now.iter().chain(self.p.earlier.iter().rev()).collect() };
         // Old ones may have no picture any more. They are not looked for again and again.
         let ids: Vec<String> = of.iter().flat_map(|t| &t.done).take(120).map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect();
         let ids: Vec<String> = if task.is_some() { ids } else { ids.into_iter().filter(|id| !self.p.no_shot.contains(id)).collect() };
@@ -593,7 +593,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let now = if now.trim().is_empty() { "Thinking" } else { now.trim() };
     let mut inside = col().w_full();
     // All that was said before in this chat is above, each with its path and its reply.
-    if live { for old in &s.p.before { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); } }
+    if live { for old in &s.p.earlier { inside = inside.child(col().key(format!("talk-{}", old.id)).w_full().pb(38.).child(said_before(s, old))); } }
     inside = inside.child(row().w_full().justify_end().pl(90.).pb(26.).child(asked(goal)));
     if live { inside = inside.child(col().w_full().gap(10.).pb(14.).children(notices(s))); }
     if running {
@@ -622,7 +622,7 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     let dock = row().w_full().max_w(740.).pl(12.).pr(8.).py(7.).gap(3.).items_center().radius(27.).fill(bg_field()).border(1., border_subtle()).shadow(6., 24., Color::srgb(0).alpha(0.12))
         .child(el().grow(1.).shrink().min_w(0.).child(words_field(s, k, if running { "Add something, or change it" } else { "What next?" }, 38.))).child(talk_button(s)).child(end);
     col().w_full().grow(1.).shrink().min_h(0.).items_center()
-        .child(chat_sheet(if live { format!("page-job-{}", t.id) } else { "page-task".into() }, live && !s.p.before.is_empty(), 796., inside))
+        .child(chat_sheet(if live { format!("page-job-{}", t.id) } else { "page-task".into() }, live && !s.p.earlier.is_empty(), 796., inside))
         .child(col().w_full().items_center().px(28.).pt(6.).pb(if running { 12. } else { 20. }).gap(7.).child(dock)
             .children(running.then(|| say(i18n::say("You can keep using your computer. Press Esc to stop."), 12.5, 430., text_dim()))))
 }
@@ -659,7 +659,7 @@ fn actions(s: &CompanionState, t: &Task, live: bool) -> El {
         })))
         .children((t.ok == Some(true) && !t.steps.is_empty() && !shortcuts_has(s, &t.goal)).then(|| button(Kind::Bare, Some(&I_BOLT), "Make a shortcut", "job-save", move |s| s.begin_shortcut(Some(save.clone())))))
         .child(button(Kind::Bare, Some(&I_AGAIN), if t.ok == Some(true) { "Do it again" } else { "Try again" }, "task-again", move |s| { s.tab = ActiveTab::Home; s.send(&again); }))
-        .children((!live).then(|| delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.before.retain(|t| t.id != *id); s.p.tasks = activity::list(); s.p.task_open = None; })))
+        .children((!live).then(|| delete(s, t.id.clone(), |s, id| { activity::remove(id); s.p.earlier.retain(|t| t.id != *id); s.p.tasks = activity::list(); s.p.task_open = None; })))
 }
 
 /// A task of before, or the page where all of them can be searched.

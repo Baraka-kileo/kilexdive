@@ -48,7 +48,7 @@ pub(super) struct Pages {
     pub folds: std::collections::HashMap<(String, usize), bool>,
     /// The chat on Home: since when, and what was said before the newest message. The oldest first.
     pub talk_from: DateTime<Utc>,
-    pub before: Vec<Task>,
+    pub earlier: Vec<Task>,
     /// Steps without a picture.
     pub no_shot: std::collections::HashSet<String>,
     /// Kept pictures of parts of the screen: how many and their size.
@@ -73,7 +73,7 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, show: 0,
-            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, closed: Default::default(), folds: Default::default(), talk_from: Utc::now(), before: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, closed: Default::default(), folds: Default::default(), talk_from: Utc::now(), earlier: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
             shots: Default::default(), large: None, large_shot: None, cards: Default::default(), cards_asked: Default::default(), step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }
@@ -181,7 +181,7 @@ impl CompanionState {
         }
         if self.deps.is_some() {
             let same_run = self.runs.last().map(activity::tasks_of).unwrap_or_default();
-            self.p.before = said_since(self.p.talk_from, self.p.now.as_ref(), self.p.tasks.iter().cloned().chain(same_run));
+            self.p.earlier = said_since(self.p.talk_from, self.p.now.as_ref(), self.p.tasks.iter().cloned().chain(same_run));
         }
         if self.tab == ActiveTab::Home { self.load_shots(None); if !running { self.load_cards(None); } }
     }
