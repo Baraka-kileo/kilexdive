@@ -1,7 +1,7 @@
 //! The list at the side, Home, and a task as a talk: what was asked, how it was done, and what came out.
 use super::pages::{clock, day, delete, details, mood, notices, shortcuts_has, sheet, title, took, IDEAS};
 use super::parts::*;
-use super::replies::{answer_of, copied, done_line, next_steps};
+use super::replies::{answer_of, copied, next_steps};
 use super::*;
 use buadive_core::activity::{self, Task};
 use buadive_core::done::Done;
@@ -346,7 +346,8 @@ fn parts_of(steps: &[Done]) -> Vec<&[Done]> {
     let opens = |s: &Done| matches!(s.tool.as_str(), "open_url" | "open_app" | "open_path" | "switch_tab" | "research");
     let (mut all, mut from) = (Vec::new(), 0);
     for at in 1..=steps.len() {
-        if at == steps.len() || opens(&steps[at]) { all.push(&steps[from..at]); from = at; }
+        // The same place again is no new line.
+        if at == steps.len() || opens(&steps[at]) && steps[at].say != steps[from].say { all.push(&steps[from..at]); from = at; }
     }
     all
 }
@@ -399,43 +400,61 @@ pub(super) fn large_picture(s: &CompanionState) -> Option<El> {
         .child(el().w_full().h_full().pixels_fit(picture, rune::SurfaceFit::Fit)))
 }
 
-/// The steps as a path. Each part opens and shows every tool that was used.
+/// What else was done in this place, and how long all of it took. "Read the page, clicked “Reviews” · 14 s"
+fn about_part(part: &[Done]) -> String {
+    let mut others: Vec<String> = Vec::new();
+    for one in &part[1..] {
+        let mut c = one.say.chars();
+        let words = if others.is_empty() { one.say.clone() } else { c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect()) };
+        if !others.iter().any(|o| o.eq_ignore_ascii_case(&words)) { others.push(words); }
+    }
+    let more = others.len().saturating_sub(2);
+    others.truncate(2);
+    let mut words = others.join(", ");
+    if more > 0 { words += &format!(" +{more}"); }
+    let (ms, failed) = (part.iter().map(|d| d.ms).sum::<u64>(), part.iter().filter(|d| !d.ok).count());
+    let failed = match failed { 0 => String::new(), _ if part.len() == 1 => "did not work".into(), n => format!("{n} did not work") };
+    [words, if ms == 0 { String::new() } else { took(ms) }, failed].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+/// The steps as a path inside the chat, one line for each place. A press on a line shows every tool used there.
 fn timeline_of(s: &CompanionState, t: &Task, now: Option<&str>) -> El {
     let steps = path_of(t);
     let parts = parts_of(&steps);
+    let large = s.cfg_snapshot.large_step_pictures;
     let count = parts.len() + usize::from(now.is_some());
+    let dot = |color: Color| el().size(10., 10.).radius(5.).fill(color);
     let path = |n: usize, sign: El, body: El| {
         let line = |on: bool| el().w(1.5).fill(if on { border_strong() } else { Color::TRANSPARENT });
-        row().w_full().gap(13.).items_stretch().child(col().w(22.).items_center().child(line(n > 0).h(9.)).child(row().size(22., 22.).center().child(sign)).child(line(n + 1 < count).grow(1.).min_h(4.)))
-            .child(col().grow(1.).shrink().min_w(0.).child(body))
+        row().w_full().gap(11.).items_stretch().child(col().w(18.).items_center().child(line(n > 0).h(5.)).child(row().size(18., 18.).center().child(sign)).child(line(n + 1 < count).grow(1.).min_h(4.)))
+            .child(col().grow(1.).shrink().min_w(0.).pb(if n + 1 == count { 2. } else { 14. }).child(body))
     };
-    let mut all = col().w_full();
+    let mut all = col().key("path").w_full().px(8.);
     for (n, part) in parts.iter().enumerate() {
-        let more = &part[1..];
-        // Everything is open, except in a very long path. There, the newest part is, while it works.
-        let open = !more.is_empty() && s.p.folds.get(&(t.id.clone(), n)).copied().unwrap_or(steps.len() <= 24 || now.is_some() && n + 1 == parts.len());
-        let whole: u64 = part.iter().map(|d| d.ms).sum();
-        let about = about_step(&part[0], if open { part[0].ms } else { whole });
-        let words = col().grow(1.).shrink().min_w(0.).child(say(part[0].say.clone(), 15., 500., if part[0].ok { text_primary() } else { bad() }).wrap()).children((!about.is_empty()).then(|| quiet(about)));
+        let (first, more) = (&part[0], &part[1..]);
+        let open = !more.is_empty() && s.p.folds.get(&(t.id.clone(), n)).copied().unwrap_or(false);
+        let about = about_part(part);
         let of = (t.id.clone(), n);
-        let mut head = row().key(format!("step-{n}")).w_full().min_h(40.).px(8.).py(3.).gap(12.).items_center().radius(10.).child(words);
+        let mut head = col().key(format!("step-{n}")).w_full().min_w(0.).pt(3.).child(say(first.say.clone(), 14.5, 560., if first.ok { text_primary() } else { bad() }).wrap())
+            .children((!about.is_empty()).then(|| say(about, 13., 440., text_dim()).wrap()));
         if !more.is_empty() {
-            head = head.child(say(format!("{} more", more.len()), 13., 430., text_dim())).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
-                .hover(bg_surface()).role("button").label(part[0].say.clone()).on_press(move |s: &mut CompanionState| { s.p.folds.insert(of.clone(), !open); });
+            head = head.role("button").label(first.say.clone()).help(if open { "Show less" } else { "Show every step here" }).on_press(move |s: &mut CompanionState| { s.p.folds.insert(of.clone(), !open); });
         }
-        // Folded, it shows how this part ended.
-        let seen = if open { &part[..1] } else { part };
-        let small = seen.iter().rev().find_map(|d| shot(s, &d.id, 116.));
-        let tools = open.then(|| col().w_full().pl(8.).pb(8.).children(more.iter().map(|one| {
+        // It shows how this part ended.
+        let picture = part.iter().rev().find_map(|d| shot(s, &d.id, if large { 380. } else { 104. }));
+        let tools = open.then(|| col().w_full().pt(6.).children(more.iter().map(|one| {
             let about = about_step(one, one.ms);
-            row().w_full().min_h(34.).py(3.).gap(10.).items_center().child(icon(tool_sign(&one.tool), 15.).color(if one.ok { text_dim() } else { bad() }))
-                .child(say(one.say.clone(), 14., 430., text_muted()).shrink().min_w(0.).wrap()).child(el().grow(1.)).children((!about.is_empty()).then(|| quiet(about))).children(shot(s, &one.id, 72.))
+            row().w_full().min_h(32.).py(3.).gap(10.).items_center().child(icon(tool_sign(&one.tool), 15.).color(if one.ok { text_dim() } else { bad() }))
+                .child(say(one.say.clone(), 13.5, 430., text_muted()).shrink().min_w(0.).wrap()).child(el().grow(1.)).children((!about.is_empty()).then(|| quiet(about)))
         })));
-        let sign = icon(tool_sign(&part[0].tool), 17.).color(if part.iter().all(|d| d.ok) && !matches!(part[0].tool.as_str(), "ai" | "stop") { good() } else { text_muted() });
-        all = all.child(path(n, sign, col().w_full().pb(10.).child(row().w_full().gap(10.).items_start().child(head.shrink().min_w(0.)).children(small)).children(tools)));
+        let body = if large { col().w_full().gap(9.).child(head).children(picture) } else { row().w_full().gap(14.).items_start().child(head.grow(1.).shrink()).children(picture) };
+        let color = if first.tool == "stop" { text_dim() } else if first.ok { good() } else { bad() };
+        all = all.child(path(n, dot(color), col().w_full().child(body).children(tools)));
     }
     if let Some(now) = now {
-        all = all.child(path(parts.len(), spinner(17.), row().w_full().min_h(40.).px(8.).items_center().child(alive(now, 15.).shrink().min_w(0.).wrap())));
+        // The window as it is now belongs to the step that is being done.
+        let live = s.p.picture.as_ref().map(|picture| el().key("live-picture").size(380., 214.).radius(12.).clip_rounded(12.).fill(bg_code()).border(1.5, accent()).pixels_fit(picture, rune::SurfaceFit::Fit));
+        all = all.child(path(parts.len(), dot(accent()), col().w_full().gap(9.).child(col().w_full().min_w(0.).pt(3.).child(alive(now, 14.5).wrap())).children(live)));
     }
     all
 }
@@ -526,6 +545,19 @@ fn pixels_of(jpeg: &[u8], most: u32) -> Option<rune::Pixels> {
 const SMALL_SHOT: u32 = 360;
 
 impl CompanionState {
+    /// Small pictures in the chat, or large ones.
+    pub(super) fn size_pictures(&mut self, large: bool) {
+        if self.cfg_snapshot.large_step_pictures == large { return; }
+        self.cfg_snapshot.large_step_pictures = large;
+        self.commit_config(true);
+        // They are read again in the new size. Examples have none to read.
+        if self.app_handle.is_some() && self.deps.is_some() {
+            self.p.shots.clear();
+            self.p.no_shot.clear();
+            self.load_shots(None);
+        }
+    }
+
     fn show_large(&mut self, id: &str) {
         self.p.large = Some(id.to_owned());
         let Some(app) = self.app_handle.clone() else { return };
@@ -540,13 +572,15 @@ impl CompanionState {
         let Some(app) = self.app_handle.clone() else { return };
         let of: Vec<&Task> = match task { Some(id) => self.p.tasks.iter().filter(|t| t.id == id).collect(), None => self.p.now.iter().chain(self.p.earlier.iter().rev()).collect() };
         // Old ones may have no picture any more. They are not looked for again and again.
-        let ids: Vec<String> = of.iter().flat_map(|t| &t.done).take(120).map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect();
+        // Large ones are sharper, and fewer, so they do not fill the memory.
+        let (most, wide) = if self.cfg_snapshot.large_step_pictures { (60, 2 * SMALL_SHOT) } else { (120, SMALL_SHOT) };
+        let ids: Vec<String> = of.iter().flat_map(|t| &t.done).take(most).map(|d| d.id.clone()).filter(|id| !self.p.shots.contains_key(id)).collect();
         let ids: Vec<String> = if task.is_some() { ids } else { ids.into_iter().filter(|id| !self.p.no_shot.contains(id)).collect() };
         if ids.is_empty() { return; }
         std::thread::spawn(move || {
             let (mut found, mut none) = (Vec::new(), Vec::new());
             for id in ids {
-                match buadive_core::done::read_picture(&id).and_then(|jpeg| pixels_of(&jpeg, SMALL_SHOT)) { Some(p) => found.push((id, p)), None => none.push(id) }
+                match buadive_core::done::read_picture(&id).and_then(|jpeg| pixels_of(&jpeg, wide)) { Some(p) => found.push((id, p)), None => none.push(id) }
             }
             if found.is_empty() && none.is_empty() { return; }
             app.update(move |s, _| {
@@ -558,23 +592,17 @@ impl CompanionState {
     }
 }
 
-/// The steps are there until this one task is closed by hand.
-fn shows_steps(s: &CompanionState, t: &Task) -> bool { !s.p.closed.contains(&t.id) }
-
-fn fold(s: &CompanionState, t: &Task, words: El, key: &'static str) -> El {
-    let (open, id) = (shows_steps(s, t), t.id.clone());
-    row().key(key).min_h(38.).px(8.).gap(8.).items_center().radius(10.).hover(bg_surface()).role("button").label("Show or hide the steps")
-        .on_press(move |s: &mut CompanionState| if !s.p.closed.remove(&id) { s.p.closed.insert(id.clone()); }).child(words).child(icon(if open { &I_UP_SMALL } else { &I_DOWN }, 14.).color(text_dim()))
+/// How long it worked, above its path.
+fn worked(t: &Task) -> El {
+    let good_end = t.ok == Some(true) || t.asks();
+    let words = format!("{} {}", i18n::say(if good_end { "Worked for" } else { "Stopped after" }), took(t.ms));
+    row().key("worked").w_full().h(34.).px(8.).gap(10.).items_center().child(row().w(18.).justify_center().child(if good_end { icon(&I_OK, 16.).color(good()) } else { icon(&I_STOP, 13.).color(bad()) }))
+        .child(say(words, 14., 460., if good_end { text_muted() } else { bad() }))
 }
 
-/// While it works: the live picture of the window, and below it the path so far.
+/// While it works: the path so far, with the live picture at the step that is being done.
 fn work(s: &CompanionState, t: &Task, now: &str) -> El {
-    let live = s.p.picture.as_ref().map(|picture| col().key("live-picture").w_full().radius(18.).clip_rounded(18.).fill(bg_surface())
-        .child(el().w_full().h(270.).fill(bg_code()).pixels_fit(picture, rune::SurfaceFit::Fit))
-        .child(row().w_full().px(16.).py(11.).gap(12.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive(now, 14.5).truncate().grow(1.).shrink().min_w(0.)).child(quiet("Live"))));
-    // The newest line is under the picture, so the path does not say it again.
-    let path = timeline_of(s, t, live.is_none().then_some(now));
-    col().w_full().gap(14.).children(live).child(path)
+    col().w_full().gap(6.).child(row().px(3.).gap(8.).items_center().child(pet::living(s, "pet-works", 28.)).child(say(i18n::say("Working"), 14., 460., text_muted()))).child(timeline_of(s, t, Some(now)))
 }
 
 /// What the user asked. A long one takes the whole width, because only then does it know where to break.
@@ -601,12 +629,12 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
     } else {
         let head = match t.ok {
             None if live => Some(row().gap(11.).px(8.).min_h(38.).items_center().child(pet::living(s, "pet-works", 30.)).child(alive("One moment", 15.))),
-            ok => Some(fold(s, t, say(format!("{} {}{}", if ok == Some(true) || t.asks() { "Worked for" } else { "Stopped after" }, took(t.ms), match t.done.len() { 0 | 1 => String::new(), n => format!(" · {n} {}", i18n::say("steps")) }), 14.5, 460., if ok == Some(true) || t.asks() { text_muted() } else { bad() }), "work-fold")),
+            _ => Some(worked(t)),
         };
         inside = inside.child(row().w_full().children(head));
         for rule in &t.rules { inside = inside.child(el().w_full().px(8.).pt(4.).child(quiet(format!("{}: {rule}", i18n::say("Used your rule"))).wrap())); }
-        if t.ok.is_some() && shows_steps(s, t) { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
-        if !t.answer.trim().is_empty() && !t.only_stopped() { inside = inside.child(el().w_full().px(8.).pt(14.).child(col().w_full().gap(8.).children(done_line(t)).child(answer_of(s, &t.answer)))); }
+        if t.ok.is_some() { inside = inside.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+        if !t.answer.trim().is_empty() && !t.only_stopped() { inside = inside.child(el().w_full().px(8.).pt(20.).child(answer_of(s, &t.answer))); }
         let sources = buadive_core::done::sources(&t.answer, &t.done);
         if !sources.is_empty() {
             inside = inside.child(row().w_full().flex_wrap().px(8.).pt(12.).gap(7.).items_center().child(quiet("Sources")).children(sources.into_iter().map(|site| row().h(26.).px(10.).items_center().radius(8.).fill(bg_surface()).child(say(site, 12.5, 470., text_muted())))));
@@ -628,14 +656,10 @@ fn talk(s: &CompanionState, k: &Kit, t: &Task, live: bool) -> El {
 }
 
 fn said_before(s: &CompanionState, t: &Task) -> El {
-    let good = t.ok == Some(true) || t.asks();
-    let head = format!("{} {}{}", if good { "Worked for" } else { "Stopped after" }, took(t.ms), match t.done.len() { 0 | 1 => String::new(), n => format!(" · {n} {}", i18n::say("steps")) });
-    let mut all = col().w_full().child(row().w_full().justify_end().pl(90.).pb(18.).child(asked(&t.goal)))
-        .child(row().w_full().child(fold(s, t, say(head, 14.5, 460., if good { text_muted() } else { bad() }), "work-fold")));
-    if shows_steps(s, t) { all = all.child(el().w_full().pt(4.).child(timeline_of(s, t, None))); }
+    let mut all = col().w_full().child(row().w_full().justify_end().pl(90.).pb(18.).child(asked(&t.goal))).child(worked(t)).child(el().w_full().pt(4.).child(timeline_of(s, t, None)));
     if !t.answer.trim().is_empty() && !t.only_stopped() {
         let words = copied(t);
-        all = all.child(el().w_full().px(8.).pt(12.).child(answer_of(s, &t.answer)))
+        all = all.child(el().w_full().px(8.).pt(20.).child(answer_of(s, &t.answer)))
             .child(row().w_full().pt(6.).child(button(Kind::Bare, Some(&I_COPY), "Copy", "job-copy", move |s| s.copy_text(&words, "the answer"))));
     }
     all

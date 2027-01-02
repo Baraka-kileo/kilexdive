@@ -2673,7 +2673,8 @@ impl CompanionState {
                 self.live_status.goal = "Open my morning pages".into();
                 self.live_status.tool_text = "Opening the calendar".into();
             }
-            "chat" => {
+            "chat" | "chat-large" => {
+                self.cfg_snapshot.large_step_pictures = screen == "chat-large";
                 self.tab = ActiveTab::Home;
                 self.p.watching = true;
                 let mut asked = self.p.tasks[2].clone();
@@ -2700,7 +2701,6 @@ impl CompanionState {
                     task.answer = "The maker's own site has it for free.\n- It needs 1.2 GB\n- It works on Windows 11\n~~~links\nExample Game | Free, 1.2 GB | https://game.example/download\n~~~\n| | Free | Full |\n|---|---|---|\n| Price | $0 | $12 |\n| Levels | 10 | 80 |\nWhich one do you want?".into();
                     task.ok = Some(false);
                 }
-                self.p.closed.insert(task.id.clone());
                 self.p.now = Some(task);
             }
             "welcome" => self.setup_page = Some(0),
@@ -2763,7 +2763,7 @@ pub fn render_headless_snap(out_path: &str, screen: &str, lang: Option<UiLanguag
     state.show_example(screen);
     let w_pt = 1180.0f32;
     // Long pages are shown whole.
-    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn" | "answer" | "chat") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
+    let h_pt = if matches!(screen.trim_end_matches("-light"), "control" | "settings-tabs" | "learn" | "answer" | "chat" | "chat-large") { 1500.0f32 } else if matches!(screen.trim_end_matches("-light"), "ai" | "look" | "add-account" | "settings-one" | "voice" | "trace-engine") { 2300.0f32 } else { 740.0 };
     let scale = 1.5f32;
     let (w_pt, h_pt, scale) = match std::env::var("BUADIVE_SNAP_SIZE") {
         Ok(value) => {
@@ -3687,9 +3687,14 @@ mod tests {
         rt.update(|s, tx| assert!(handle_key_capture(s, &Key::Escape.into(), tx)));
         rt.frame(0.2);
         assert!(rt.find("large-picture").is_none());
-        rt.click("work-fold");
-        rt.frame(0.2);
-        assert!(rt.find("step-0").is_none());
+        // A line with more in it shows every tool used there, and the path itself is never hidden.
+        assert!(rt.find("step-0").is_some() && rt.find("worked").is_some());
+        // Large pictures are a choice in Settings. Small ones are the default.
+        let wide = |rt: &rune::Runtime<CompanionState>| rt.elements().iter().find(|e| e.key.as_deref() == Some("shot-0")).map_or(0., |e| e.rect[2]);
+        let small = wide(&rt);
+        rt.update(|s, _| s.cfg_snapshot.large_step_pictures = true);
+        rt.frame(0.3);
+        assert!(small < 130. && wide(&rt) > 300., "{small} {}", wide(&rt));
     }
 
     #[test]

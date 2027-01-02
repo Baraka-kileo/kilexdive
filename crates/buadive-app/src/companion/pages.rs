@@ -43,8 +43,7 @@ pub(super) struct Pages {
     pub more_voices: bool,
     /// The newest picture of the work, only while it runs. It is never saved.
     pub picture: Option<rune::Pixels>,
-    /// Tasks whose path was closed by hand, and which parts of a path were opened or closed.
-    pub closed: std::collections::HashSet<String>,
+    /// Which parts of a path show every tool.
     pub folds: std::collections::HashMap<(String, usize), bool>,
     /// The chat on Home: since when, and what was said before the newest message. The oldest first.
     pub talk_from: DateTime<Utc>,
@@ -73,7 +72,7 @@ impl Pages {
             tasks, shortcuts, notes: Vec::new(), note_find: TextEdit::new(""), now: None, watching: false, ideas: 0, find: TextEdit::new(""), task_open: None, shortcut_open: None, adding: false,
             from: None, name: TextEdit::new(""), when: 0, minutes: 9 * 60, weekday: 0, sure: None, settings_find: TextEdit::new(""),
             private: TextEdit::new(""), more: false, before: None, show: 0,
-            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, closed: Default::default(), folds: Default::default(), talk_from: Utc::now(), earlier: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
+            picker: None, model_find: TextEdit::new(""), only: None, more_voices: false, picture: None, folds: Default::default(), talk_from: Utc::now(), earlier: Vec::new(), no_shot: Default::default(), cuttings: (0, 0), note_new: TextEdit::new(""),
             shots: Default::default(), large: None, large_shot: None, cards: Default::default(), cards_asked: Default::default(), step_shots: (0, 0), call_me: TextEdit::new(""),
         }
     }

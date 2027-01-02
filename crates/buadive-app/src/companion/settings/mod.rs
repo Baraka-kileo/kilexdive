@@ -45,7 +45,7 @@ const FIND: &[(&str, &str, usize)] = &[
     ("When to show the bar", "hide notch island speech only show", BAR), ("Where the bar is", "notch top bottom floating placement", BAR), ("How much the bar shows", "notch compact detailed steps", BAR),
     ("Theme", "dark light windows look", LOOK), ("Colour", "color pink accent", LOOK), ("Show the pointer", "mouse cursor", LOOK), ("Pointer shape", "mouse cursor arrow dot pen", LOOK),
     ("Pointer size", "mouse cursor big small", LOOK), ("When it clicks", "effect ripple ring spark", LOOK), ("Where answers appear", "screen bar notch reply bubbles messages", LOOK), ("Answer text", "letters font size big", LOOK),
-    ("See an example", "sample try answer show", LOOK), ("Greetings", "good morning hello home welcome", LOOK), ("What to call you", "my name greeting", LOOK), ("How Settings looks", "layout tabs side menu one page", LOOK),
+    ("Pictures in the chat", "timeline steps small large screenshots size", LOOK), ("See an example", "sample try answer show", LOOK), ("Greetings", "good morning hello home welcome", LOOK), ("What to call you", "my name greeting", LOOK), ("How Settings looks", "layout tabs side menu one page", LOOK),
     ("Language of this app", "interface chinese bengali turkish english words", LOOK),
     ("Apps it never looks at", "private bank password hide", PRIVACY), ("Forget everything", "memory history clear delete", PRIVACY), ("Start fresh", "new session conversation restart", PRIVACY), ("Permissions", "screen recording accessibility access mac windows", PRIVACY),
     ("Downloads", "storage disk space delete models", STORAGE), ("Pictures of each step", "timeline chat screenshots history steps save storage", STORAGE), ("Kept pictures of the screen", "screenshots snippets cuttings png delete", STORAGE),
@@ -279,6 +279,9 @@ fn look(s: &CompanionState, k: &Kit) -> El {
                 s.cfg_snapshot.reply_bubbles = i == 2;
                 s.commit_config(true);
             })),
+            setting("Pictures in the chat", "What each step looked like. Press one to see it in full.", tiles("chat-pictures", usize::from(c.large_step_pictures), 104., [
+                ("Small", drawn(&[(8., 12., 6., 6., true), (20., 12., 40., 5., false), (76., 9., 20., 12., true), (8., 36., 6., 6., true), (20., 36., 34., 5., false), (76., 33., 20., 12., true)])),
+                ("Large", drawn(&[(8., 9., 6., 6., true), (20., 9., 40., 5., false), (20., 20., 62., 34., true)]))], |s, i| s.size_pictures(i == 1))),
             setting("Answer text", "", tiles("letters", usize::from(c.large_answers), 72., [("Normal", say("Your summary is ready", 13., 560., text_primary())), ("Large", say("Summary ready", 17., 560., text_primary()))], |s, i| {
                 s.cfg_snapshot.large_answers = i == 1;
                 s.commit_config(true);

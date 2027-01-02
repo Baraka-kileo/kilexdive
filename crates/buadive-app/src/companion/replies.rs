@@ -129,13 +129,6 @@ pub(super) fn answer_of(s: &CompanionState, text: &str) -> El {
     all
 }
 
-/// The end of the work, before the answer. An answer that says so itself needs no line above it.
-pub(super) fn done_line(t: &Task) -> Option<El> {
-    let says_so = t.answer.trim_start_matches(['*', '#', ' ']).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("done"));
-    (t.ok == Some(true) && !says_so && !(t.steps.is_empty() && t.done.is_empty()))
-        .then(|| row().gap(8.).items_center().child(icon(&I_OK, 17.).color(good())).child(say(i18n::say("Done"), 14., 560., good())))
-}
-
 /// What could be done next. Nothing happens before one is pressed, and then it is asked for like any other job.
 pub(super) fn next_steps(t: &Task) -> Option<El> {
     (!t.next.is_empty()).then(|| row().w_full().flex_wrap().gap(8.).px(8.).pt(12.).children(t.next.iter().take(2).enumerate().map(|(n, words)| {

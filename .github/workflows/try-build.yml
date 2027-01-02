@@ -138,7 +138,7 @@ jobs:
         continue-on-error: true
         run: |
           New-Item -ItemType Directory -Force pictures
-          foreach ($tab in "home", "home-light", "slim", "model-picker", "speed-picker", "listening", "running", "running-light", "running-first", "finished", "answer", "answer-light", "answer-links", "chat", "chat-light", "step-large", "search", "activity", "activity-light", "notes", "notes-light", "shortcuts", "new-shortcut", "learn", "memory", "memory-light", "memory-rule", "memory-bring", "memory-keep", "look", "look-light", "voice", "ai", "ai-light", "bar", "control", "privacy", "storage", "settings-tabs", "settings-one", "start", "find-setting", "add-account", "welcome", "setup-ai", "setup-voice", "setup-download", "setup-careful", "setup-ready", "setup-ready-light") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
+          foreach ($tab in "home", "home-light", "slim", "model-picker", "speed-picker", "listening", "running", "running-light", "running-first", "finished", "answer", "answer-light", "answer-links", "chat", "chat-light", "chat-large", "step-large", "search", "activity", "activity-light", "notes", "notes-light", "shortcuts", "new-shortcut", "learn", "memory", "memory-light", "memory-rule", "memory-bring", "memory-keep", "look", "look-light", "voice", "ai", "ai-light", "bar", "control", "privacy", "storage", "settings-tabs", "settings-one", "start", "find-setting", "add-account", "welcome", "setup-ai", "setup-voice", "setup-download", "setup-careful", "setup-ready", "setup-ready-light") { ./target/release/buadive.exe snap --out "pictures/app-$tab.png" --tab $tab }
       - uses: actions/upload-artifact@v4
         with:
           name: app-pictures

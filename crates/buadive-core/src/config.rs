@@ -967,6 +967,9 @@ pub struct AppConfig {
     /// Keep a small picture of each step for the timeline
     #[serde(default = "default_true")]
     pub step_pictures: bool,
+    /// The pictures of steps in the chat are large. Small ones open large with a press
+    #[serde(default)]
+    pub large_step_pictures: bool,
     /// Another line on Home for each time of the day
     #[serde(default = "default_true")]
     pub greetings: bool,
@@ -1059,6 +1062,7 @@ impl Default for AppConfig {
             pointer_context: true,
             reply_bubbles: false,
             step_pictures: true,
+            large_step_pictures: false,
             greetings: true,
             call_me: String::new(),
             settings_layout: 0,
@@ -1391,8 +1395,9 @@ mod tests {
     #[test]
     fn settings_of_an_older_version_get_the_new_looks_by_default() {
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
-        for new in ["step_pictures", "greetings", "call_me", "settings_layout", "slim_menu"] { assert!(old.as_object_mut().unwrap().remove(new).is_some(), "{new}"); }
+        for new in ["step_pictures", "large_step_pictures", "greetings", "call_me", "settings_layout", "slim_menu"] { assert!(old.as_object_mut().unwrap().remove(new).is_some(), "{new}"); }
         let cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.large_step_pictures);
         assert_eq!((cfg.step_pictures, cfg.greetings, cfg.settings_layout, cfg.slim_menu), (true, true, 0, false));
     }
 
