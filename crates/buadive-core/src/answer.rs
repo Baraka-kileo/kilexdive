@@ -125,7 +125,7 @@ pub fn split_up(line: &str) -> Vec<String> {
     let mut fresh = true;
     for s in sentences {
         let part = out.last_mut().expect("the first is there");
-        if fresh || part.chars().count() + s.chars().count() > 190 { out.push(s.to_owned()); fresh = false; } else { part.push(' '); part.push_str(s); }
+        if fresh || part.chars().count() + s.chars().count() > 140 { out.push(s.to_owned()); fresh = false; } else { part.push(' '); part.push_str(s); }
     }
     out
 }
